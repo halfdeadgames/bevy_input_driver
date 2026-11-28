@@ -212,6 +212,13 @@ pub enum DriverStep {
         /// Value the check must return, if any.
         equals: Option<Value>,
     },
+    /// Call a Bevy Remote Protocol method in this world and record a failure.
+    RemoteCall {
+        /// Method name.
+        method: String,
+        /// Parameters handed to the method.
+        parameters: Option<Value>,
+    },
     /// Turn the command's targets into pixels, then queue the command's normal steps in front of
     /// everything else. The executor stops for the frame so nothing runs before that happens.
     ResolveTargets(DriverCommand),
@@ -530,6 +537,16 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
                 arguments: arguments.clone().unwrap_or_default(),
                 equals: equals.clone(),
             },
+        ],
+        // The first barrier lets the game react to earlier input before the call; the last lets
+        // game systems see the change next frame.
+        DriverCommand::Remote { method, parameters } => vec![
+            DriverStep::EndFrame,
+            DriverStep::RemoteCall {
+                method: method.clone(),
+                parameters: parameters.clone(),
+            },
+            DriverStep::EndFrame,
         ],
     }
 }
@@ -910,6 +927,21 @@ mod tests {
                     arguments: Value::Null,
                     equals: Some(Value::from(3)),
                 }
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_ends_the_frame_before_and_after_the_call() {
+        assert_eq!(
+            expand(r#"{"command":"remote","method":"game/set","params":{"a":1}}"#),
+            vec![
+                DriverStep::EndFrame,
+                DriverStep::RemoteCall {
+                    method: "game/set".to_owned(),
+                    parameters: Some(serde_json::json!({"a": 1})),
+                },
+                DriverStep::EndFrame
             ]
         );
     }

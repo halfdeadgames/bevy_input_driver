@@ -23,6 +23,12 @@
 //! either `[x, y]` or a target object. A target resolves right before its command runs. If it is
 //! unknown or returns an error, the command sends no input, the failure lands in `errors` and
 //! counts in `targets_failed`, and a `quit` exits with code 1.
+//!
+//! A script can call any BRP method the game serves with `{"command":"remote","method":"name",
+//! "params":<optional>}`, for example `world.mutate_resources` to set up state. Methods starting
+//! with `drive/` are refused when the command is parsed. An unknown or watching method, or one
+//! that returns an error, adds an entry to `errors` and counts in `remote_calls_failed`, and a
+//! `quit` exits with code 1.
 
 #![warn(missing_docs)]
 
@@ -36,6 +42,7 @@ pub mod injection;
 pub mod plugin;
 pub mod real_input;
 pub mod remote;
+pub mod remote_call;
 pub mod render_readiness;
 pub mod screenshot;
 pub mod script_file;

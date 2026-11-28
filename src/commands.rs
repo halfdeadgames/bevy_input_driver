@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     gamepad_injection::{GamepadSlot, deserialize_gamepad_axis, deserialize_gamepad_button},
+    remote::RESERVED_PREFIX,
     render_readiness::SETTLED_RENDER_FRAMES,
 };
 
@@ -462,6 +463,17 @@ pub enum DriverCommand {
         #[serde(default, deserialize_with = "deserialize_present_value")]
         equals: Option<Value>,
     },
+    /// Call a Bevy Remote Protocol method in the running game, as the HTTP transport would, in
+    /// the frame after everything before it. Failures land in `errors` and count in
+    /// `remote_calls_failed` of `drive/status`.
+    Remote {
+        /// Method name, such as `world.mutate_resources`. Must not be empty or start with
+        /// `drive/`.
+        method: String,
+        /// Parameters handed to the method. Absent or `null` means none, as over HTTP.
+        #[serde(default, rename = "params")]
+        parameters: Option<Value>,
+    },
 }
 
 // Plain `Option<Value>` turns a present `null` into `None`; a present field must stay `Some`.
@@ -516,6 +528,18 @@ fn window_size_problem(width: f32, height: f32) -> Option<String> {
         format!(
             "resize width and height must be finite numbers above 0 and at most \
              {MAXIMUM_WINDOW_SIZE}, got {width} by {height}"
+        )
+    })
+}
+
+fn remote_method_problem(method: &str) -> Option<String> {
+    if method.trim().is_empty() {
+        return Some("remote method must not be empty".to_owned());
+    }
+    method.starts_with(RESERVED_PREFIX).then(|| {
+        format!(
+            "remote: method \"{method}\" is reserved for the driver and cannot be called from a \
+             command"
         )
     })
 }
@@ -752,6 +776,7 @@ impl DriverCommand {
                 text,
                 cursor: Some(cursor),
             } => preedit_cursor_problem(text, *cursor),
+            Self::Remote { method, .. } => remote_method_problem(method),
             _ => None,
         }
     }
@@ -1270,6 +1295,52 @@ mod tests {
         );
         assert!(parse_command_text(r#"{"command":"expect"}"#).is_err());
         assert!(parse_command_text(r#"{"command":"expect","check":"a","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn parses_remote_with_and_without_parameters() {
+        assert_eq!(
+            parse(r#"{"command":"remote","method":"world.list_resources"}"#),
+            DriverCommand::Remote {
+                method: "world.list_resources".to_owned(),
+                parameters: None
+            }
+        );
+        assert_eq!(
+            parse(r#"{"command":"remote","method":"world.list_resources","params":null}"#),
+            DriverCommand::Remote {
+                method: "world.list_resources".to_owned(),
+                parameters: None
+            }
+        );
+        assert_eq!(
+            parse(r#"{"command":"remote","method":"game/set","params":{"a":[1,2]}}"#),
+            DriverCommand::Remote {
+                method: "game/set".to_owned(),
+                parameters: Some(serde_json::json!({"a": [1, 2]}))
+            }
+        );
+        assert!(parse_command_text(r#"{"command":"remote"}"#).is_err());
+        assert!(parse_command_text(r#"{"command":"remote","method":"a","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_and_reserved_remote_methods() {
+        for text in [
+            r#"{"command":"remote","method":""}"#,
+            r#"{"command":"remote","method":"  "}"#,
+        ] {
+            assert!(parse_command_text(text).is_err(), "{text}");
+        }
+        let message = parse_command_text(r#"{"command":"remote","method":"drive/clear"}"#)
+            .expect_err("a driver method should fail")
+            .to_string();
+        assert_eq!(
+            message,
+            "remote: method \"drive/clear\" is reserved for the driver and cannot be called from \
+             a command"
+        );
+        assert!(parse_command_text(r#"{"command":"remote","method":"drive/send"}"#).is_err());
     }
 
     #[test]

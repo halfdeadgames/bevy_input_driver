@@ -65,7 +65,7 @@ pub fn register_remote_method<Marker>(
         .push((name, system));
 }
 
-const RESERVED_PREFIX: &str = "drive/";
+pub(crate) const RESERVED_PREFIX: &str = "drive/";
 
 fn insert_game_method(methods: &mut RemoteMethods, name: String, system: RemoteMethodSystem) {
     let replaced = methods.insert(name.clone(), RemoteMethodSystemId::Instant(system));
@@ -321,6 +321,18 @@ mod tests {
         world.init_resource::<RealInputBlocking>();
         send_through_a_world(&mut world, json!([]));
         assert!(!world.resource::<RealInputBlocking>().is_blocked());
+    }
+
+    #[test]
+    fn a_remote_command_for_a_driver_method_rejects_the_whole_batch() {
+        let error = parse_send_parameters(Some(json!([
+            {"command": "quit"},
+            {"command": "remote", "method": "drive/clear"}
+        ])))
+        .expect_err("a reserved method should fail");
+        assert_eq!(error.code, error_codes::INVALID_PARAMS);
+        assert!(error.message.contains("command 1"), "{}", error.message);
+        assert!(error.message.contains("reserved"), "{}", error.message);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::{
     injection::{InjectionError, InputInjector},
     plugin::DriverSettings,
     real_input::RealInputBlocking,
+    remote_call::queue_remote_call,
     render_readiness::RenderReadiness,
     screenshot::request_screenshot,
     seed::queue_set_seed,
@@ -264,6 +265,9 @@ fn apply_step(
             arguments,
             equals,
         } => queue_check(commands, check.clone(), arguments.clone(), equals.clone()),
+        DriverStep::RemoteCall { method, parameters } => {
+            queue_remote_call(commands, method.clone(), parameters.clone());
+        }
         DriverStep::SetSeed(seed) => queue_set_seed(commands, *seed),
         DriverStep::Time(action) => queue_time_action(commands, *action),
         DriverStep::State { operation, path } => {

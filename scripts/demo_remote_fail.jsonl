@@ -1,0 +1,10 @@
+// Deliberately failing test for the remote command and examples/driver_demo.rs. Run from the crate
+// folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_remote_fail.jsonl --seed 42
+// Expected: the misspelled method name fails with an error listing the registered methods, the
+// score stays 0 so the last check fails too, and the process exits with code 1.
+{"command":"wait_until_drawn"}
+{"command":"expect","check":"demo_score","equals":0}
+{"command":"remote","method":"world.mutate_resource","params":{"resource":"driver_demo::DemoScore","path":".points","value":7}}
+{"command":"expect","check":"demo_score","equals":7}
+{"command":"quit"}

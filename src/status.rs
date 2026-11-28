@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::{
     checks::CheckResult,
+    remote_call::{RemoteCallError, failure_message},
     render_readiness::{FailedPipeline, RenderReadiness},
     steps::DriverQueue,
 };
@@ -110,6 +111,10 @@ pub struct DriverStatus {
     /// not sent. Never capped, and `drive/clear` does not reset it, because a `quit` turns any
     /// failure into exit code 1.
     pub targets_failed: u64,
+    /// `remote` commands that failed: unknown or watching method, a method that could not run, or
+    /// a method that returned an error. Never capped, and `drive/clear` does not reset it, because
+    /// a `quit` turns any failure into exit code 1.
+    pub remote_calls_failed: u64,
 }
 
 /// Logs an error and records it in [`DriverStatus`] from code that only has the world.
@@ -153,6 +158,16 @@ impl DriverStatus {
     pub fn note_target_failure(&mut self, message: String) {
         self.targets_failed += 1;
         self.record_error(message);
+    }
+}
+
+impl DriverStatus {
+    /// Counts a failed `remote` command in [`DriverStatus::remote_calls_failed`] and adds
+    /// `remote <method>: <error>` to [`DriverStatus::errors`], with control characters escaped
+    /// and cut to 1000 characters.
+    pub fn note_remote_call_failure(&mut self, method: &str, error: &RemoteCallError) {
+        self.remote_calls_failed += 1;
+        self.record_error(failure_message(method, error));
     }
 }
 

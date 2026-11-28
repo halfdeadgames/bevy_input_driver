@@ -48,6 +48,13 @@ impl Default for TypedText {
     }
 }
 
+/// Reflected so a script's `remote` command can change it with `world.mutate_resources`.
+#[derive(Resource, Reflect, Default)]
+#[reflect(Resource, Default)]
+struct DemoScore {
+    points: u32,
+}
+
 #[derive(Resource, Default)]
 struct InputTotals {
     scroll_y: f32,
@@ -72,11 +79,14 @@ fn main() -> AppExit {
         .set_driver_state_handlers(save_demo_state, load_demo_state)
         .add_driver_check("button_is_green", button_is_green)
         .add_driver_check("square_top_left", square_top_left)
+        .add_driver_check("demo_score", demo_score)
         .add_driver_target("node_center", node_center)
         .add_driver_remote_method("demo/typed_text", typed_text_method)
         .insert_resource(ClearColor(Color::srgb(0.15, 0.15, 0.15)))
         .init_resource::<TypedText>()
         .init_resource::<InputTotals>()
+        .init_resource::<DemoScore>()
+        .register_type::<DemoScore>()
         .add_systems(
             Startup,
             (
@@ -266,6 +276,10 @@ fn square_top_left(
     square: Single<&DraggableSquare>,
 ) -> Result<Value, String> {
     Ok(json!([square.top_left.x, square.top_left.y]))
+}
+
+fn demo_score(In(_arguments): In<Value>, score: Res<DemoScore>) -> Result<Value, String> {
+    Ok(json!(score.points))
 }
 
 /// Target `{"target":"node_center","name":"square"}`: the logical center of the named UI node,
