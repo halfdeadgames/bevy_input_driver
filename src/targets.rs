@@ -7,7 +7,9 @@ use bevy::{ecs::system::SystemId, prelude::*};
 use serde_json::Value;
 
 use crate::{
+    checks::truncate_message,
     commands::{DriverCommand, DriverTarget},
+    entity_names::{EntityNameError, resolve_entity_names},
     status::DriverStatus,
     steps::{DriverQueue, expand_command},
 };
@@ -54,6 +56,13 @@ pub enum TargetError {
         /// Every registered name, sorted.
         registered: Vec<String>,
     },
+    /// An `entity_named` marker in the arguments did not resolve to one entity.
+    EntityName {
+        /// Name of the target.
+        name: String,
+        /// Why the marker did not resolve.
+        problem: EntityNameError,
+    },
     /// Bevy could not run the registered system.
     CannotRun {
         /// Name of the target.
@@ -90,6 +99,9 @@ impl fmt::Display for TargetError {
                 "no target named \"{name}\"; registered targets: {}",
                 registered.join(", ")
             ),
+            Self::EntityName { name, problem } => {
+                write!(formatter, "target \"{name}\": {problem}")
+            }
             Self::CannotRun { name, problem } => {
                 write!(formatter, "target \"{name}\" cannot run: {problem}")
             }
@@ -110,8 +122,8 @@ impl std::error::Error for TargetError {}
 ///
 /// # Errors
 ///
-/// Returns [`TargetError`] when no target has that name, Bevy cannot run it, it returns an error,
-/// or its position is not finite.
+/// Returns [`TargetError`] when no target has that name, an `entity_named` marker in the arguments
+/// cannot be resolved, Bevy cannot run it, it returns an error, or its position is not finite.
 pub fn resolve_target(world: &mut World, target: &DriverTarget) -> Result<Vec2, TargetError> {
     let name = &target.target;
     let registered = world.get_resource::<DriverTargets>();
@@ -121,7 +133,16 @@ pub fn resolve_target(world: &mut World, target: &DriverTarget) -> Result<Vec2, 
             registered: registered.map(DriverTargets::names).unwrap_or_default(),
         });
     };
-    let arguments = Value::Object(target.arguments.clone());
+    let mut arguments = target.arguments.clone();
+    // Each value is resolved on its own so an argument that is itself named `entity_named` is
+    // not mistaken for a marker covering the whole map.
+    for value in arguments.values_mut() {
+        resolve_entity_names(world, value).map_err(|problem| TargetError::EntityName {
+            name: name.clone(),
+            problem,
+        })?;
+    }
+    let arguments = Value::Object(arguments);
     let position = world
         .run_system_with::<In<Value>, Result<Vec2, String>>(system, arguments)
         .map_err(|problem| TargetError::CannotRun {
@@ -169,7 +190,7 @@ fn resolve_in_world(world: &mut World, command: DriverCommand, generation: u64) 
             .push_steps_to_front(expand_command(&resolved)),
         Err(problem) => world
             .resource_mut::<DriverStatus>()
-            .note_target_failure(format!("{name}: {problem}")),
+            .note_target_failure(truncate_message(&format!("{name}: {problem}"))),
     }
 }
 
@@ -391,6 +412,116 @@ mod tests {
                 .is_empty()
         );
         assert!(app.world().resource::<Messages<TouchInput>>().is_empty());
+    }
+
+    fn entity_cell(In(arguments): In<Value>) -> Result<Vec2, String> {
+        let bits = arguments
+            .get("entity")
+            .and_then(Value::as_u64)
+            .ok_or("entity must be an ID number")?;
+        Ok(Vec2::new(bits as f32, 0.0))
+    }
+
+    #[test]
+    fn entity_markers_in_target_arguments_are_resolved() {
+        let mut app = driver_app();
+        register_driver_target(&mut app, "entity_cell".to_owned(), entity_cell);
+        let entity = app.world_mut().spawn(Name::new("node")).id();
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(
+            "entity".to_owned(),
+            serde_json::json!({"entity_named": "node"}),
+        );
+        let target = DriverTarget {
+            target: "entity_cell".to_owned(),
+            arguments,
+        };
+        let position = resolve_target(app.world_mut(), &target).expect("the name resolves");
+        assert_eq!(position, Vec2::new(entity.to_bits() as f32, 0.0));
+    }
+
+    fn needs_literal_marker_key(In(arguments): In<Value>) -> Result<Vec2, String> {
+        match arguments.get("entity_named").and_then(Value::as_str) {
+            Some("button") => Ok(Vec2::new(1.0, 2.0)),
+            other => Err(format!("entity_named was changed to {other:?}")),
+        }
+    }
+
+    #[test]
+    fn an_unknown_target_is_reported_before_a_missing_entity_name() {
+        let mut world = World::new();
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(
+            "entity".to_owned(),
+            serde_json::json!({"entity_named": "missing"}),
+        );
+        let target = DriverTarget {
+            target: "nowhere".to_owned(),
+            arguments,
+        };
+        let problem = resolve_target(&mut world, &target).expect_err("nothing is registered");
+        assert!(
+            matches!(problem, TargetError::Unknown { .. }),
+            "{problem:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_argument_key_named_entity_named_is_left_alone() {
+        let mut app = driver_app();
+        register_driver_target(&mut app, "literal".to_owned(), needs_literal_marker_key);
+        for arguments in [
+            serde_json::json!({"entity_named": "button"}),
+            serde_json::json!({"entity_named": "button", "x": 1}),
+        ] {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("the literals above are objects");
+            };
+            let target = DriverTarget {
+                target: "literal".to_owned(),
+                arguments,
+            };
+            assert_eq!(
+                resolve_target(app.world_mut(), &target),
+                Ok(Vec2::new(1.0, 2.0))
+            );
+        }
+    }
+
+    #[test]
+    fn a_very_long_target_failure_message_is_cut() {
+        let mut app = driver_app();
+        let long_name = "n".repeat(5000);
+        let line = format!(r#"{{"command":"click","at":{{"target":"{long_name}"}}}}"#);
+        run_script(&mut app, &[line.as_str()]);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.targets_failed, 1);
+        let message = &status.errors[0];
+        assert!(
+            message.chars().count() <= 1003,
+            "{}",
+            message.chars().count()
+        );
+        assert!(message.ends_with("..."));
+    }
+
+    #[test]
+    fn a_missing_entity_name_fails_the_target_without_input() {
+        let mut app = driver_app();
+        register_driver_target(&mut app, "entity_cell".to_owned(), entity_cell);
+        run_script(
+            &mut app,
+            &[
+                r#"{"command":"click","at":{"target":"entity_cell","entity":{"entity_named":"missing"}}}"#,
+            ],
+        );
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.targets_failed, 1);
+        assert_eq!(
+            status.errors,
+            vec![r#"click: target "entity_cell": no entity named "missing""#.to_owned()]
+        );
+        assert_eq!(status.cursor_position, None);
     }
 
     #[test]

@@ -6,7 +6,10 @@ use bevy::{app::AppExit, ecs::system::SystemId, prelude::*};
 use serde::Serialize;
 use serde_json::{Number, Value};
 
-use crate::status::DriverStatus;
+use crate::{
+    entity_names::{EntityNameError, resolve_entity_names},
+    status::DriverStatus,
+};
 
 /// One-shot system id of a check that receives the script's `arguments` and returns what it read.
 pub type CheckSystemId = SystemId<In<Value>, Result<Value, String>>;
@@ -93,6 +96,8 @@ pub enum CheckError {
         /// Every registered name, sorted.
         registered: Vec<String>,
     },
+    /// An `entity_named` marker in the arguments did not resolve to one entity.
+    EntityName(EntityNameError),
     /// Bevy could not run the registered system.
     CannotRun(String),
     /// The check ran and returned an error.
@@ -112,6 +117,7 @@ impl fmt::Display for CheckError {
                 "no check named \"{name}\"; registered checks: {}",
                 registered.join(", ")
             ),
+            Self::EntityName(problem) => write!(formatter, "{problem}"),
             Self::CannotRun(problem) => write!(formatter, "cannot run check: {problem}"),
             Self::Failed(problem) => write!(formatter, "{problem}"),
         }
@@ -124,8 +130,9 @@ impl std::error::Error for CheckError {}
 ///
 /// # Errors
 ///
-/// Returns [`CheckError`] when no check has that name, Bevy cannot run it, or it returns an error.
-pub fn run_check(world: &mut World, name: &str, arguments: Value) -> Result<Value, CheckError> {
+/// Returns [`CheckError`] when no check has that name, an `entity_named` marker in the arguments
+/// cannot be resolved, Bevy cannot run it, or it returns an error.
+pub fn run_check(world: &mut World, name: &str, mut arguments: Value) -> Result<Value, CheckError> {
     let system = world
         .get_resource::<DriverChecks>()
         .and_then(|checks| checks.get(name))
@@ -136,6 +143,7 @@ pub fn run_check(world: &mut World, name: &str, arguments: Value) -> Result<Valu
                 .map(DriverChecks::names)
                 .unwrap_or_default(),
         })?;
+    resolve_entity_names(world, &mut arguments).map_err(CheckError::EntityName)?;
     world
         .run_system_with::<In<Value>, Result<Value, String>>(system, arguments)
         .map_err(|problem| CheckError::CannotRun(problem.to_string()))?
@@ -403,6 +411,64 @@ mod tests {
         assert_eq!(
             status.errors,
             vec!["expect five: expected 6, got 5".to_owned()]
+        );
+    }
+
+    #[test]
+    fn entity_markers_in_arguments_are_resolved_before_the_check_runs() {
+        let mut world = world_with_checks();
+        let entity = world.spawn(Name::new("button")).id();
+        expect(
+            &mut world,
+            "echo",
+            json!({"entity": {"entity_named": "button"}}),
+            Some(json!({"entity": entity.to_bits()})),
+        );
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 0);
+        assert!(status.checks[0].passed);
+    }
+
+    #[test]
+    fn a_missing_entity_name_fails_the_check() {
+        let mut world = world_with_checks();
+        expect(
+            &mut world,
+            "echo",
+            json!({"entity": {"entity_named": "missing"}}),
+            None,
+        );
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 1);
+        assert_eq!(
+            status.checks[0].message.as_deref(),
+            Some(r#"no entity named "missing""#)
+        );
+        assert_eq!(
+            status.errors,
+            vec![r#"expect echo: no entity named "missing""#.to_owned()]
+        );
+    }
+
+    #[test]
+    fn an_unknown_check_is_reported_before_a_missing_entity_name() {
+        let mut world = world_with_checks();
+        let error = run_check(&mut world, "nope", json!({"entity_named": "missing"}))
+            .expect_err("an unknown check should fail");
+        assert!(matches!(error, CheckError::Unknown { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn several_entities_with_one_name_fail_the_check() {
+        let mut world = world_with_checks();
+        world.spawn(Name::new("twin"));
+        world.spawn(Name::new("twin"));
+        expect(&mut world, "echo", json!({"entity_named": "twin"}), None);
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 1);
+        assert_eq!(
+            status.checks[0].message.as_deref(),
+            Some(r#"2 entities are named "twin"; give each a unique Name"#)
         );
     }
 

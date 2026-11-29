@@ -35,6 +35,7 @@
 pub mod checks;
 pub mod clipboard_injection;
 pub mod commands;
+pub mod entity_names;
 pub mod executor;
 pub mod gamepad_injection;
 mod hover_check;

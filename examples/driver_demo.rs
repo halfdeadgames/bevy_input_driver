@@ -23,7 +23,9 @@ const BRIGHT_GREEN: Color = Color::srgb(0.1, 0.95, 0.2);
 const ORANGE: Color = Color::srgb(1.0, 0.5, 0.0);
 const TEXT_SIZE: f32 = 18.0;
 
-#[derive(Component)]
+/// Reflected so a script's `remote` command can set `.is_green` with `world.mutate_components`.
+#[derive(Component, Reflect)]
+#[reflect(Component)]
 struct ToggleButton {
     is_green: bool,
 }
@@ -80,13 +82,16 @@ fn main() -> AppExit {
         .add_driver_check("button_is_green", button_is_green)
         .add_driver_check("square_top_left", square_top_left)
         .add_driver_check("demo_score", demo_score)
+        .add_driver_check("entity_name", entity_name)
         .add_driver_target("node_center", node_center)
+        .add_driver_target("entity_center", entity_center)
         .add_driver_remote_method("demo/typed_text", typed_text_method)
         .insert_resource(ClearColor(Color::srgb(0.15, 0.15, 0.15)))
         .init_resource::<TypedText>()
         .init_resource::<InputTotals>()
         .init_resource::<DemoScore>()
         .register_type::<DemoScore>()
+        .register_type::<ToggleButton>()
         .add_systems(
             Startup,
             (
@@ -296,7 +301,40 @@ fn node_center(
         .iter()
         .find(|(node_name, _, _)| node_name.as_str() == name)
         .ok_or_else(|| format!("no UI node named {name:?}"))?;
-    Ok(transform.translation * computed.inverse_scale_factor())
+    Ok(logical_center(transform, computed))
+}
+
+fn logical_center(transform: &UiGlobalTransform, computed: &ComputedNode) -> Vec2 {
+    transform.translation * computed.inverse_scale_factor()
+}
+
+fn entity_from_arguments(arguments: &Value) -> Result<Entity, String> {
+    let bits = arguments
+        .get("entity")
+        .and_then(Value::as_u64)
+        .ok_or("needs an \"entity\" ID number")?;
+    Entity::try_from_bits(bits).ok_or_else(|| format!("{bits} is not a valid entity ID"))
+}
+
+/// Check `entity_name` with `{"entity": <id>}`: the entity's `Name` as a string.
+fn entity_name(In(arguments): In<Value>, names: Query<&Name>) -> Result<Value, String> {
+    let entity = entity_from_arguments(&arguments)?;
+    let name = names
+        .get(entity)
+        .map_err(|_| format!("entity {entity} has no Name"))?;
+    Ok(Value::String(name.as_str().to_owned()))
+}
+
+/// Target `{"target":"entity_center","entity":<id>}`: the logical center of that UI node.
+fn entity_center(
+    In(arguments): In<Value>,
+    nodes: Query<(&UiGlobalTransform, &ComputedNode)>,
+) -> Result<Vec2, String> {
+    let entity = entity_from_arguments(&arguments)?;
+    let (transform, computed) = nodes
+        .get(entity)
+        .map_err(|_| format!("entity {entity} is not a UI node"))?;
+    Ok(logical_center(transform, computed))
 }
 
 fn typed_text_method(In(_parameters): In<Option<Value>>, typed: Res<TypedText>) -> BrpResult {

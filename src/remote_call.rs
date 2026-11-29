@@ -8,7 +8,11 @@ use bevy::{
 };
 use serde_json::Value;
 
-use crate::{checks::truncate_message, status::DriverStatus};
+use crate::{
+    checks::truncate_message,
+    entity_names::{EntityNameError, resolve_entity_names},
+    status::DriverStatus,
+};
 
 /// Why a `remote` command did not get a value from its method.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +28,8 @@ pub enum RemoteCallError {
     },
     /// The method is a watching method, which streams updates to a client.
     WatchingMethod,
+    /// An `entity_named` marker in the parameters did not resolve to one entity.
+    EntityName(EntityNameError),
     /// Bevy could not run the method's system.
     CannotRun(String),
     /// The method ran and returned a `BrpError`.
@@ -54,6 +60,7 @@ impl fmt::Display for RemoteCallError {
                 formatter,
                 "watching methods stream updates and cannot run from a command"
             ),
+            Self::EntityName(problem) => write!(formatter, "{problem}"),
             Self::CannotRun(problem) => write!(formatter, "cannot run method: {problem}"),
             Self::Failed {
                 code,
@@ -71,6 +78,12 @@ impl fmt::Display for RemoteCallError {
 }
 
 impl std::error::Error for RemoteCallError {}
+
+impl From<EntityNameError> for RemoteCallError {
+    fn from(problem: EntityNameError) -> Self {
+        Self::EntityName(problem)
+    }
+}
 
 /// The `errors` line for a failed call: `remote <method>: <error>`, with control characters
 /// escaped so a name or message cannot start a fake log line, and cut to the failure message
@@ -105,11 +118,12 @@ fn sorted_method_names(methods: &RemoteMethods) -> Vec<String> {
 /// # Errors
 ///
 /// Returns [`RemoteCallError`] when remote methods are disabled, no method has that name, the
-/// method is a watching method, Bevy cannot run it, or it returns a `BrpError`.
+/// method is a watching method, an `entity_named` marker in the parameters cannot be resolved,
+/// Bevy cannot run it, or it returns a `BrpError`.
 pub fn run_remote_call(
     world: &mut World,
     method: &str,
-    parameters: Option<Value>,
+    mut parameters: Option<Value>,
 ) -> Result<Value, RemoteCallError> {
     let methods = world
         .get_resource::<RemoteMethods>()
@@ -124,6 +138,9 @@ pub fn run_remote_call(
             });
         }
     };
+    if let Some(parameters) = parameters.as_mut() {
+        resolve_entity_names(world, parameters)?;
+    }
     world
         .run_system_with(system, parameters)
         .map_err(|problem| RemoteCallError::CannotRun(problem.to_string()))?
@@ -370,6 +387,65 @@ mod tests {
                 "{name}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_missing_entity_name_fails_the_call_and_is_recorded() {
+        let mut app = app_with_methods();
+        call(
+            app.world_mut(),
+            "test/echo",
+            Some(json!({"entity": {"entity_named": "missing"}})),
+        );
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.remote_calls_failed, 1);
+        assert_eq!(
+            status.errors,
+            vec![r#"remote test/echo: no entity named "missing""#.to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_resolved_entity_name_reaches_the_method_as_bits() {
+        let mut app = app_with_methods();
+        let entity = app.world_mut().spawn(Name::new("button")).id();
+        let value = run_remote_call(
+            app.world_mut(),
+            "test/echo",
+            Some(json!({"entity": {"entity_named": "button"}})),
+        );
+        assert_eq!(value, Ok(json!({"entity": entity.to_bits()})));
+    }
+
+    #[test]
+    fn an_unknown_method_is_reported_before_a_missing_entity_name() {
+        let mut app = app_with_methods();
+        let error = run_remote_call(
+            app.world_mut(),
+            "test/nope",
+            Some(json!({"entity": {"entity_named": "missing"}})),
+        )
+        .expect_err("an unknown method should fail");
+        assert!(
+            matches!(error, RemoteCallError::UnknownMethod { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_marker_that_is_not_a_string_is_counted_and_recorded() {
+        let mut app = app_with_methods();
+        call(
+            app.world_mut(),
+            "test/echo",
+            Some(json!({"entity": {"entity_named": 5}})),
+        );
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.remote_calls_failed, 1);
+        assert_eq!(
+            status.errors,
+            vec!["remote test/echo: entity_named must be a string, got 5".to_owned()]
+        );
     }
 
     #[test]

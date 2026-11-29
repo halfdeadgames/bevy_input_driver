@@ -275,17 +275,36 @@ A target fails when no target has that name, your system returns an error, or it
 
 ## Remote calls
 
-`remote` lets a script call any BRP method the game serves, such as Bevy's built-in `world.mutate_resources`, or a method you added with `add_driver_remote_method`. The driver calls the method inside the game, the same way a BRP request over HTTP would, so a script can set up game state that no input could reach. `params` is handed to the method unchanged. Leaving it out or writing `null` both give the method no params.
+`remote` lets a script call any BRP method the game serves, such as Bevy's built-in `world.mutate_resources`, or a method you added with `add_driver_remote_method`. The driver calls the method inside the game, the same way a BRP request over HTTP would, so a script can set up game state that no input could reach. `params` is handed to the method unchanged, except that entity names are replaced by IDs (see [Entities by name](#entities-by-name)). Leaving it out or writing `null` both give the method no params.
 
 The command ends the frame, calls the method, and ends the frame again. The game has reacted to every earlier command before the call, and game systems see the change from the next command on. The call's result is not recorded or compared. To read a value, use `expect` with a check.
 
 - Refused when the script is read: an empty `method`, and any method starting with `drive/`, because a script that called `drive/clear` would erase itself. In a launch file, this stops the run with exit code 2. In `drive/send`, the whole batch is rejected.
 - Failures when the command runs: no method has that name (the error lists the registered names), the method is a watching method such as `world.get_components+watch` (these send updates continuously and never finish), the remote methods are not set up (`enable_remote` is false and the game added no `RemotePlugin`), or the method returns an error. A failure is recorded in `errors` as `remote <method>: <message>`, with the BRP error code where there is one. It adds 1 to `remote_calls_failed` in `drive/status`, and the queue continues. `quit` exits with code 1 if `remote_calls_failed` is above 0. `drive/clear` does not reset it.
 - A method that panics is not caught. The game crashes with a non-zero exit code, and nothing is recorded in `errors` or `remote_calls_failed`. In your own methods, return an error instead of panicking.
-- Entity IDs: methods such as `world.mutate_components` need an entity ID, which a script cannot know before the game runs. IDs depend on spawn order, so a script with a fixed ID in it can change the wrong entity after the game changes what it spawns. Prefer resources, or add a game method that finds the entity itself (for example by its `Name`).
+- Entity IDs: methods such as `world.mutate_components` need an entity ID, which a script cannot know before the game runs. Write `{"entity_named":"..."}` in its place (see [Entities by name](#entities-by-name)). Don't write a fixed ID: IDs depend on spawn order, so a fixed ID can change the wrong entity after the game changes what it spawns.
 - Resource and component names are full type paths, such as `my_game::Score`. The type must derive `Reflect` with `#[reflect(Resource)]` or `#[reflect(Component)]`.
 
 Try `cargo run --example driver_demo -- --input-script scripts/demo_remote.jsonl` (exits 0) and `scripts/demo_remote_fail.jsonl` (exits 1).
+
+## Entities by name
+
+A script cannot know entity IDs before the game runs, and IDs change when the game spawns things in a different order. Instead, write an object with the single key `entity_named` where an entity ID goes:
+
+```json
+{"command":"remote","method":"world.mutate_components","params":{"entity":{"entity_named":"button"},"component":"my_game::ToggleButton","path":".is_green","value":true}}
+```
+
+The driver replaces it with the ID of the entity whose `Name` is exactly that text, as a number in the form Bevy's remote protocol uses (`Entity::to_bits`).
+
+- Where it works: anywhere in `remote` params, in `expect` check `arguments`, and in the values of a target object's other keys, at any depth inside objects and arrays. It does not work in the `equals` value of `expect`.
+- When: just before the command runs, not when the script is read, so an entity spawned by an earlier command is found.
+- Matching is exact and case-sensitive: `"Button"` does not match an entity named `button`.
+- Only an object with no other keys is replaced. `{"entity_named":"button","note":1}` reaches the method, check, or target unchanged. Markers do not nest: `{"entity_named":{"entity_named":"button"}}` fails because the outer value is not a string.
+- Disabled entities are found too, so a script can look up an entity with Bevy's `Disabled` component to enable it again. A disabled entity and an enabled entity with the same name count as several matches.
+- Failures: no entity has that name (`no entity named "button"`), several entities have it (`3 entities are named "button"; give each a unique Name`), or the value is not a string (`entity_named must be a string, got 5`). The command does not run. The failure is counted the same way as other failures of that command: in `remote_calls_failed` for `remote`, as a failed check in `checks_failed` for `expect`, and in `targets_failed` for a target, so `quit` exits with code 1.
+
+Give each entity that your scripts look up by name a unique `Name`. Try `cargo run --example driver_demo -- --input-script scripts/demo_entity_named.jsonl` (exits 0) and `scripts/demo_entity_named_fail.jsonl` (exits 1).
 
 ## Game BRP methods
 
