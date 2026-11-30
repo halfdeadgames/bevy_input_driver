@@ -6,10 +6,10 @@ use bevy::{ecs::system::SystemId, prelude::*, remote::BrpResult};
 use serde_json::Value;
 
 use crate::{
-    checks::register_driver_check,
+    checks::{IntoDriverCheck, register_driver_check},
     remote::register_remote_method,
     status::{DriverStatus, record_error_in_world},
-    targets::register_driver_target,
+    targets::{IntoDriverTarget, register_driver_target},
 };
 
 /// One-shot system id of a hook that receives the file path from the command.
@@ -149,35 +149,66 @@ pub trait InputDriverAppExt {
 
     /// Registers a check the `expect` command can run by `name`.
     ///
-    /// The system receives the command's `arguments` as `In<Value>` (`null` when absent) and returns
-    /// the value it read, or an error message when the check fails by itself. Registering a name
-    /// twice replaces the first check. Works before or after adding [`InputDriverPlugin`].
+    /// The check is an ordinary Bevy system (see [`IntoDriverCheck`]). It takes either no `In`, or
+    /// `In<T>` where `T` implements `Deserialize` and is read from the command's `arguments`
+    /// (`In<Value>` takes them as they are). It returns any `Serialize` value, or bevy's
+    /// `Result<T>`, where an `Err` fails the check with the error's message:
     ///
-    /// A check should return `Err` rather than panic: a panic crashes the game with a non-zero
-    /// exit code and is not recorded as a failed check.
+    /// ```ignore
+    /// fn player_health(player: Single<&Health, With<Player>>) -> u32 { player.0 }
+    /// fn cell_color(In(cell): In<Cell>, grid: Res<Grid>) -> Result<String> { /* ... */ }
+    /// app.add_driver_check("player_health", player_health)
+    ///     .add_driver_check("cell_color", cell_color);
+    /// ```
+    ///
+    /// A check without `In` fails with "check NAME takes no arguments, got ARGUMENTS" when the
+    /// script gives it arguments other than `null`, nothing, or `{}`. Arguments that do not deserialize into `T`, and a system whose
+    /// parameters cannot be fetched (a `Single` with no match, or several), fail the check with
+    /// a message naming it; nothing panics.
+    ///
+    /// Returning `Result<T, String>` does not compile ("type annotations needed"), because that
+    /// type is itself serializable and would silently become `{"Ok": ...}`. Return bevy's
+    /// `Result<T>`, or convert with `.map_err(BevyError::from)`.
+    ///
+    /// Registering a name twice replaces the first check and logs a warning naming it. Works before or after adding
+    /// [`InputDriverPlugin`]. A check should return `Err` rather than panic: a panic crashes the
+    /// game with a non-zero exit code and is not recorded as a failed check.
     ///
     /// [`InputDriverPlugin`]: crate::InputDriverPlugin
+    /// [`IntoDriverCheck`]: crate::checks::IntoDriverCheck
     fn add_driver_check<Marker>(
         &mut self,
         name: impl Into<String>,
-        check_system: impl IntoSystem<In<Value>, Result<Value, String>, Marker> + 'static,
+        check: impl IntoDriverCheck<Marker>,
     ) -> &mut Self;
 
     /// Registers a target that `click`, `mouse_move`, `touch`, `drag`, and `touch_drag` can aim
     /// at by `name`, such as `{"command":"click","at":{"target":"cell","column":3,"row":5}}`.
     ///
-    /// The system receives every key of the `at` object except `target` as an `In<Value>` JSON
-    /// object, and returns a logical window position (origin top left), or an error message. It
-    /// runs right before its command's input is sent, so it sees the layout as earlier commands
-    /// left it. On an error, or an unknown name, the command sends no input and the failure is
-    /// recorded in `errors` and `targets_failed` of `drive/status`. Registering a name twice
-    /// replaces the first target. Works before or after adding [`InputDriverPlugin`].
+    /// The target is an ordinary Bevy system (see [`IntoDriverTarget`]). It takes either no `In`,
+    /// or `In<T>` where `T` implements `Deserialize` and is read from every key of the `at`
+    /// object except `target` (`In<Value>` takes the object as it is). It returns a logical window
+    /// position (origin top left) as `Vec2`, or bevy's `Result<Vec2>`:
+    ///
+    /// ```ignore
+    /// fn cell(In(cell): In<Cell>, grid: Res<Grid>) -> Result<Vec2> { /* ... */ }
+    /// app.add_driver_target("cell", cell);
+    /// ```
+    ///
+    /// A target without `In` fails with `target "NAME" takes no arguments, got ARGUMENTS` when
+    /// `at` has keys other than `target`. It runs right before its command's input is sent, so it sees the layout as
+    /// earlier commands left it. On an error, bad arguments, or an unknown name, the command
+    /// sends no input and the failure is recorded in `errors` and `targets_failed` of
+    /// `drive/status`. Registering a name twice replaces the first target and logs a warning naming
+    /// it. Works before or after
+    /// adding [`InputDriverPlugin`].
     ///
     /// [`InputDriverPlugin`]: crate::InputDriverPlugin
+    /// [`IntoDriverTarget`]: crate::targets::IntoDriverTarget
     fn add_driver_target<Marker>(
         &mut self,
         name: impl Into<String>,
-        target_system: impl IntoSystem<In<Value>, Result<Vec2, String>, Marker> + 'static,
+        target: impl IntoDriverTarget<Marker>,
     ) -> &mut Self;
 
     /// Registers a BRP method served next to the `drive/*` methods, such as `game/score`.
@@ -205,18 +236,18 @@ impl InputDriverAppExt for App {
     fn add_driver_check<Marker>(
         &mut self,
         name: impl Into<String>,
-        check_system: impl IntoSystem<In<Value>, Result<Value, String>, Marker> + 'static,
+        check: impl IntoDriverCheck<Marker>,
     ) -> &mut Self {
-        register_driver_check(self, name.into(), check_system);
+        register_driver_check(self, name.into(), check);
         self
     }
 
     fn add_driver_target<Marker>(
         &mut self,
         name: impl Into<String>,
-        target_system: impl IntoSystem<In<Value>, Result<Vec2, String>, Marker> + 'static,
+        target: impl IntoDriverTarget<Marker>,
     ) -> &mut Self {
-        register_driver_target(self, name.into(), target_system);
+        register_driver_target(self, name.into(), target);
         self
     }
 

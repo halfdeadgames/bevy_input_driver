@@ -201,20 +201,37 @@ fn save_game_state(In(path): In<PathBuf>, player: Single<&Transform, With<Player
 
 ## Checks
 
-A check reads a value from the game. Register it by name as a one-shot system that takes the command's `arguments` as `In<serde_json::Value>` (null when `arguments` is left out) and returns the value it read, or an error message:
+A check reads a value from the game. Register an ordinary Bevy system by name. It takes either no `In` at all, or `In<T>` where `T` implements `serde::Deserialize` and is read from the command's `arguments` (`In<serde_json::Value>` takes them as they are). It returns any `serde::Serialize` value, or bevy's `Result<T>`, where an `Err` fails the check with the error's message:
 
 ```rust
 use bevy_input_driver::InputDriverAppExt;
-use serde_json::{Value, json};
 
-app.add_driver_check("score", read_score);
+app.add_driver_check("player_hp", player_hp)
+    .add_driver_check("cell_color", cell_color);
 
-fn read_score(In(_args): In<Value>, score: Res<Score>) -> Result<Value, String> {
-    Ok(json!(score.0))
+fn player_hp(player: Single<&Health, With<Player>>) -> u32 {
+    player.0
+}
+
+#[derive(serde::Deserialize)]
+struct Cell { column: u32, row: u32 }
+
+fn cell_color(In(cell): In<Cell>, grid: Res<Grid>) -> Result<String> {
+    Ok(grid.color_at(cell.column, cell.row).ok_or("no such cell")?.to_string())
 }
 ```
 
-The game needs its own `serde_json = "1"` dependency for `Value` and `json!`. `BrpResult` (below) is `bevy::remote::BrpResult`.
+The game needs its own `serde = { version = "1", features = ["derive"] }` dependency to derive `Deserialize` and `Serialize`. `BrpResult` (below) is `bevy::remote::BrpResult`.
+
+Mistakes become failed checks with a clear message, never a panic:
+
+- a check without `In` that gets `arguments` other than `null`, nothing, or `{}` fails with `check <name> takes no arguments, got <arguments>`, such as `check five takes no arguments, got {"x":1}`,
+- `arguments` that do not deserialize into `T` fail with `check <name> has bad arguments: <serde message>`,
+- a system whose parameters cannot be fetched (for example a `Single` that matches no entity, or several) fails with `cannot run check: "<name>": <Bevy's reason>`.
+
+Register checks and targets through the `InputDriverAppExt` methods `add_driver_check` and `add_driver_target`. The free functions `register_driver_check` and `register_driver_target` are lower-level and take an `&mut App` and a `String` name. Registering a name twice replaces the first one and logs a warning naming it.
+
+A check cannot return `Result<T, String>`. That type is itself serializable and would silently become `{"Ok": ...}`, so it is a compile error ("type annotations needed"). Return bevy's `Result<T>`, or convert the error with `.map_err(BevyError::from)`.
 
 `expect` ends the current frame, then runs the check at the start of the next one, so the check sees how the game reacted to every command before it. The check fails when:
 
@@ -262,20 +279,22 @@ The driver registers one check itself, `hovered_entities`. It reads bevy_picking
 
 A target lets a script name a position by what is there, such as "grid cell 3, 5", instead of by pixel coordinates. Scripts that use targets keep working when the window size, font size, or layout changes.
 
-Register a target by name as a one-shot system. It receives the target object's other keys as `In<serde_json::Value>` and returns either a logical window position or an error message:
+Register an ordinary Bevy system by name. It takes either no `In`, or `In<T>` where `T` implements `serde::Deserialize` and is read from the target object's other keys (`In<serde_json::Value>` takes them as they are). It returns a logical window position as `Vec2`, or bevy's `Result<Vec2>`:
 
 ```rust
 use bevy_input_driver::InputDriverAppExt;
-use serde_json::Value;
 
 app.add_driver_target("cell", cell_center);
 
-fn cell_center(In(arguments): In<Value>, grid: Res<GridLayout>) -> Result<Vec2, String> {
-    let column = arguments.get("column").and_then(Value::as_u64).ok_or("needs a column")?;
-    let row = arguments.get("row").and_then(Value::as_u64).ok_or("needs a row")?;
-    grid.cell_center(column, row).ok_or_else(|| format!("no cell {column}, {row}"))
+#[derive(serde::Deserialize)]
+struct Cell { column: u32, row: u32 }
+
+fn cell_center(In(cell): In<Cell>, grid: Res<GridLayout>) -> Result<Vec2> {
+    Ok(grid.cell_center(cell.column, cell.row).ok_or("no such cell")?)
 }
 ```
+
+A target without `In` fails with `target "<name>" takes no arguments, got <arguments>` when the target object has keys other than `target`, so a script's `drive/status` error reads `click: target "origin" takes no arguments, got {"size":3}`. Arguments that do not deserialize into `T` fail with `click: target "<name>" has bad arguments: <serde message>`. As with checks, `Result<Vec2, String>` is not accepted: return bevy's `Result<Vec2>`.
 
 Then write a target object where a position goes:
 

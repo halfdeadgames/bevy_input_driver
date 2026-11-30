@@ -1,13 +1,24 @@
 //! Game-provided targets: named systems that turn JSON arguments into a logical window position,
 //! so a script can say where to point by meaning (a board cell) instead of by pixel.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
-use bevy::{ecs::system::SystemId, prelude::*};
+use bevy::{
+    ecs::{
+        error::BevyError,
+        system::{
+            Adapt, AdapterSystem, FunctionSystem, IsFunctionSystem, RunSystemError, System,
+            SystemId, SystemIn, SystemParamFunction,
+        },
+    },
+    log::warn,
+    prelude::*,
+};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    checks::truncate_message,
+    checks::{bevy_error_message, truncate_message},
     commands::{DriverCommand, DriverTarget},
     entity_names::{EntityNameError, resolve_entity_names},
     status::DriverStatus,
@@ -86,6 +97,13 @@ pub enum TargetError {
     },
 }
 
+const NO_ARGUMENTS_PREFIX: &str = "takes no arguments";
+const BAD_ARGUMENTS_PREFIX: &str = "has bad arguments";
+
+fn is_argument_problem(problem: &str) -> bool {
+    problem.starts_with(NO_ARGUMENTS_PREFIX) || problem.starts_with(BAD_ARGUMENTS_PREFIX)
+}
+
 impl fmt::Display for TargetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -104,6 +122,11 @@ impl fmt::Display for TargetError {
             }
             Self::CannotRun { name, problem } => {
                 write!(formatter, "target \"{name}\" cannot run: {problem}")
+            }
+            // The driver's own argument problems read as a sentence about the target; a message
+            // from the game's system follows a colon.
+            Self::Failed { name, problem } if is_argument_problem(problem) => {
+                write!(formatter, "target \"{name}\" {problem}")
             }
             Self::Failed { name, problem } => write!(formatter, "target \"{name}\": {problem}"),
             Self::NotFinite { name, position } => write!(
@@ -203,21 +226,199 @@ pub fn queue_target_resolution(commands: &mut Commands, command: DriverCommand, 
     commands.queue(move |world: &mut World| resolve_in_world(world, command, generation));
 }
 
+/// What a target system may return: a [`Vec2`] logical window position, or bevy's
+/// `Result<Vec2>` where an `Err` fails the target with the error's message.
+///
+/// `Result<Vec2, String>` is not accepted; return bevy's `Result<Vec2>`, or map the error with
+/// `.map_err(BevyError::from)`.
+///
+/// [`BevyError`]: bevy::ecs::error::BevyError
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be the output of a driver target",
+    label = "a target returns a `Vec2` or bevy's `Result<Vec2>`",
+    note = "`Result<Vec2, String>` is not accepted: return bevy's `Result<Vec2>` instead"
+)]
+pub trait TargetOutput {
+    /// The position, or the failure message.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure message when the target returned an error.
+    fn into_target_position(self) -> Result<Vec2, String>;
+}
+
+impl TargetOutput for Vec2 {
+    fn into_target_position(self) -> Result<Vec2, String> {
+        Ok(self)
+    }
+}
+
+impl TargetOutput for Result<Vec2, BevyError> {
+    fn into_target_position(self) -> Result<Vec2, String> {
+        self.map_err(|problem| bevy_error_message(&problem))
+    }
+}
+
+/// Marker for targets whose system takes no `In` input.
+#[doc(hidden)]
+pub struct WithoutArguments;
+
+/// Marker for targets whose system takes `In<T>`.
+#[doc(hidden)]
+pub struct WithArguments;
+
+/// Runs a target system that takes no `In`: an `at` object with only `target` is fine, and so is
+/// `null`.
+#[doc(hidden)]
+pub struct WithoutArgumentsAdapter;
+
+impl<S> Adapt<S> for WithoutArgumentsAdapter
+where
+    S: System<In = ()>,
+    S::Out: TargetOutput,
+{
+    type In = In<Value>;
+    type Out = Result<Vec2, String>;
+
+    fn adapt(
+        &mut self,
+        input: Value,
+        run_system: impl FnOnce(SystemIn<'_, S>) -> Result<S::Out, RunSystemError>,
+    ) -> Result<Self::Out, RunSystemError> {
+        let has_arguments = match &input {
+            Value::Null => false,
+            Value::Object(fields) => !fields.is_empty(),
+            _ => true,
+        };
+        if has_arguments {
+            return Ok(Err(format!("{NO_ARGUMENTS_PREFIX}, got {input}")));
+        }
+        Ok(run_system(())?.into_target_position())
+    }
+}
+
+/// Runs a target system that takes `In<T>`, deserializing `T` from the `at` object.
+#[doc(hidden)]
+pub struct WithArgumentsAdapter<Arguments> {
+    arguments: PhantomData<fn() -> Arguments>,
+}
+
+impl<S, Arguments> Adapt<S> for WithArgumentsAdapter<Arguments>
+where
+    S: System<In = In<Arguments>>,
+    S::Out: TargetOutput,
+    Arguments: DeserializeOwned + 'static,
+{
+    type In = In<Value>;
+    type Out = Result<Vec2, String>;
+
+    fn adapt(
+        &mut self,
+        input: Value,
+        run_system: impl FnOnce(SystemIn<'_, S>) -> Result<S::Out, RunSystemError>,
+    ) -> Result<Self::Out, RunSystemError> {
+        let arguments = match serde_json::from_value::<Arguments>(input) {
+            Ok(arguments) => arguments,
+            Err(problem) => {
+                return Ok(Err(format!("{BAD_ARGUMENTS_PREFIX}: {problem}")));
+            }
+        };
+        Ok(run_system(arguments)?.into_target_position())
+    }
+}
+
+/// An ordinary Bevy system that [`InputDriverAppExt::add_driver_target`] accepts.
+///
+/// Its input is either no `In` at all (the target takes no arguments) or `In<T>` where `T`
+/// implements [`DeserializeOwned`]; its output is a [`Vec2`] or bevy's `Result<Vec2>`. The
+/// `Marker` type parameter only tells the two shapes apart; callers never name it. Only plain
+/// functions and closures qualify, not piped or chained systems.
+///
+/// [`InputDriverAppExt::add_driver_target`]: crate::InputDriverAppExt::add_driver_target
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be registered as a driver target",
+    label = "not a plain function or closure the driver can use as a target",
+    note = "a target is a plain fn or closure with no `In` or `In<T>` where `T: DeserializeOwned`",
+    note = "it returns a `Vec2` or bevy's `Result<Vec2>`, not `Result<Vec2, String>`"
+)]
+pub trait IntoDriverTarget<Marker>: Sized + 'static {
+    /// The erased system the driver stores.
+    type System: System<In = In<Value>, Out = Result<Vec2, String>>;
+
+    /// Wraps the system so it reads the `at` object as JSON.
+    fn into_driver_target_system(self) -> Self::System;
+}
+
+impl<F, SystemMarker> IntoDriverTarget<(WithoutArguments, SystemMarker)> for F
+where
+    F: SystemParamFunction<SystemMarker, In = ()>,
+    F::Out: TargetOutput + 'static,
+    SystemMarker: 'static,
+{
+    type System =
+        AdapterSystem<WithoutArgumentsAdapter, FunctionSystem<SystemMarker, (), F::Out, F>>;
+
+    fn into_driver_target_system(self) -> Self::System {
+        // The output type is pinned to the function's own: bevy_ecs would also accept
+        // `Result<T, BevyError>` as an unwrapped `T`, which makes inference ambiguous.
+        let system =
+            <F as IntoSystem<(), F::Out, (IsFunctionSystem, SystemMarker)>>::into_system(self);
+        let debug_name = system.name();
+        AdapterSystem::new(WithoutArgumentsAdapter, system, debug_name)
+    }
+}
+
+impl<F, Arguments, SystemMarker> IntoDriverTarget<(WithArguments, Arguments, SystemMarker)> for F
+where
+    F: SystemParamFunction<SystemMarker, In = In<Arguments>>,
+    Arguments: DeserializeOwned + 'static,
+    F::Out: TargetOutput + 'static,
+    SystemMarker: 'static,
+{
+    type System = AdapterSystem<
+        WithArgumentsAdapter<Arguments>,
+        FunctionSystem<SystemMarker, In<Arguments>, F::Out, F>,
+    >;
+
+    fn into_driver_target_system(self) -> Self::System {
+        let system =
+            <F as IntoSystem<In<Arguments>, F::Out, (IsFunctionSystem, SystemMarker)>>::into_system(
+                self,
+            );
+        let debug_name = system.name();
+        let adapter = WithArgumentsAdapter {
+            arguments: PhantomData,
+        };
+        AdapterSystem::new(adapter, system, debug_name)
+    }
+}
+
+/// Stores the target under `name` in `world`, creating [`DriverTargets`] if it does not exist yet.
+pub(crate) fn register_driver_target_in_world<Marker>(
+    world: &mut World,
+    name: String,
+    target: impl IntoDriverTarget<Marker>,
+) {
+    let system = target.into_driver_target_system();
+    let system_id: TargetSystemId = world.register_system(system);
+    let replaced_name = name.clone();
+    let replaced_system = world
+        .get_resource_or_insert_with(DriverTargets::default)
+        .insert(name, system_id);
+    if let Some(replaced_system) = replaced_system {
+        warn!("driver target \"{replaced_name}\" registered twice; the new one replaces the old");
+        // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
+        let _already_unregistered = world.unregister_system(replaced_system);
+    }
+}
+
 /// Stores the target under `name`, creating [`DriverTargets`] if it does not exist yet.
 pub fn register_driver_target<Marker>(
     app: &mut App,
     name: String,
-    target_system: impl IntoSystem<In<Value>, Result<Vec2, String>, Marker> + 'static,
+    target: impl IntoDriverTarget<Marker>,
 ) {
-    let system = app.register_system(target_system);
-    let replaced_system = app
-        .world_mut()
-        .get_resource_or_insert_with(DriverTargets::default)
-        .insert(name, system);
-    if let Some(replaced_system) = replaced_system {
-        // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
-        let _already_unregistered = app.world_mut().unregister_system(replaced_system);
-    }
+    register_driver_target_in_world(app.world_mut(), name, target);
 }
 
 /// Creates [`DriverTargets`] when no target was registered before the plugin was added.
@@ -248,21 +449,22 @@ mod tests {
         plugin::DriverSettings, real_input::RealInputBlocking,
     };
 
-    fn cell_position(In(arguments): In<Value>) -> Result<Vec2, String> {
-        let coordinate = |key: &str| {
-            arguments
-                .get(key)
-                .and_then(Value::as_f64)
-                .ok_or_else(|| format!("missing {key}"))
-        };
-        Ok(Vec2::new(
-            coordinate("column")? as f32 * 10.0,
-            coordinate("row")? as f32 * 10.0,
-        ))
+    #[derive(serde::Deserialize)]
+    struct Cell {
+        column: f32,
+        row: f32,
     }
 
-    fn always_fails(In(_arguments): In<Value>) -> Result<Vec2, String> {
-        Err("the board is not shown".to_owned())
+    fn cell_position(In(cell): In<Cell>) -> Vec2 {
+        Vec2::new(cell.column * 10.0, cell.row * 10.0)
+    }
+
+    fn always_fails() -> Result<Vec2> {
+        Err("the board is not shown".into())
+    }
+
+    fn board_origin() -> Vec2 {
+        Vec2::new(5.0, 6.0)
     }
 
     /// Every cursor move seen, kept because messages expire after two frames.
@@ -414,7 +616,7 @@ mod tests {
         assert!(app.world().resource::<Messages<TouchInput>>().is_empty());
     }
 
-    fn entity_cell(In(arguments): In<Value>) -> Result<Vec2, String> {
+    fn entity_cell(In(arguments): In<Value>) -> Result<Vec2> {
         let bits = arguments
             .get("entity")
             .and_then(Value::as_u64)
@@ -440,10 +642,10 @@ mod tests {
         assert_eq!(position, Vec2::new(entity.to_bits() as f32, 0.0));
     }
 
-    fn needs_literal_marker_key(In(arguments): In<Value>) -> Result<Vec2, String> {
+    fn needs_literal_marker_key(In(arguments): In<Value>) -> Result<Vec2> {
         match arguments.get("entity_named").and_then(Value::as_str) {
             Some("button") => Ok(Vec2::new(1.0, 2.0)),
-            other => Err(format!("entity_named was changed to {other:?}")),
+            other => Err(format!("entity_named was changed to {other:?}").into()),
         }
     }
 
@@ -524,6 +726,93 @@ mod tests {
         assert_eq!(status.cursor_position, None);
     }
 
+    fn target_named(name: &str, arguments: Value) -> DriverTarget {
+        let Value::Object(arguments) = arguments else {
+            unreachable!("the callers pass objects");
+        };
+        DriverTarget {
+            target: name.to_owned(),
+            arguments,
+        }
+    }
+
+    #[test]
+    fn a_target_without_input_works_with_no_arguments() {
+        let mut app = driver_app();
+        register_driver_target(&mut app, "origin".to_owned(), board_origin);
+        let target = target_named("origin", serde_json::json!({}));
+        assert_eq!(
+            resolve_target(app.world_mut(), &target),
+            Ok(Vec2::new(5.0, 6.0))
+        );
+    }
+
+    #[test]
+    fn a_target_without_input_rejects_arguments() {
+        let mut app = driver_app();
+        register_driver_target(&mut app, "origin".to_owned(), board_origin);
+        let target = target_named("origin", serde_json::json!({"column": 1}));
+        let problem = resolve_target(app.world_mut(), &target).expect_err("arguments are refused");
+        assert_eq!(
+            problem,
+            TargetError::Failed {
+                name: "origin".to_owned(),
+                problem: r#"takes no arguments, got {"column":1}"#.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_final_status_text_names_the_target_once() {
+        let mut app = driver_app();
+        register_driver_target(&mut app, "origin".to_owned(), board_origin);
+        run_script(
+            &mut app,
+            &[
+                r#"{"command":"click","at":{"target":"origin","size":3}}"#,
+                r#"{"command":"click","at":{"target":"cell","column":"left","row":1}}"#,
+            ],
+        );
+        let errors = &app.world().resource::<DriverStatus>().errors;
+        assert_eq!(
+            errors[0],
+            r#"click: target "origin" takes no arguments, got {"size":3}"#
+        );
+        assert!(
+            errors[1].starts_with(r#"click: target "cell" has bad arguments: "#),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unparsable_target_arguments_name_the_target_and_the_serde_message() {
+        let mut app = driver_app();
+        let target = target_named("cell", serde_json::json!({"column": "left", "row": 1}));
+        let TargetError::Failed { problem, .. } =
+            resolve_target(app.world_mut(), &target).expect_err("the column is not a number")
+        else {
+            unreachable!("the target ran and failed");
+        };
+        assert!(problem.starts_with("has bad arguments: "), "{problem}");
+        assert!(problem.contains("invalid type: string"), "{problem}");
+    }
+
+    #[test]
+    fn a_target_with_missing_parameters_names_itself_instead_of_panicking() {
+        fn needs_a_marker(_marker: Single<&Name, With<Window>>) -> Vec2 {
+            Vec2::ZERO
+        }
+        let mut app = driver_app();
+        register_driver_target(&mut app, "marker".to_owned(), needs_a_marker);
+        let target = target_named("marker", serde_json::json!({}));
+        let problem = resolve_target(app.world_mut(), &target).expect_err("no window has a name");
+        let TargetError::CannotRun { name, problem } = problem else {
+            unreachable!("the system could not run");
+        };
+        assert_eq!(name, "marker");
+        assert!(problem.contains("parameter validation"), "{problem}");
+    }
+
     #[test]
     fn a_missing_registry_counts_as_no_target() {
         let mut world = World::new();
@@ -541,9 +830,7 @@ mod tests {
         let mut world = World::new();
         world.init_resource::<DriverStatus>();
         world.init_resource::<DriverQueue>();
-        let mut targets = DriverTargets::default();
-        targets.insert("cell".to_owned(), world.register_system(cell_position));
-        world.insert_resource(targets);
+        register_driver_target_in_world(&mut world, "cell".to_owned(), cell_position);
         let command =
             parse_command_text(r#"{"command":"click","at":{"target":"cell","column":3,"row":5}}"#)
                 .expect("command should parse");

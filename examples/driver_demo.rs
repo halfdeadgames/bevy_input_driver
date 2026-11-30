@@ -16,7 +16,8 @@ use bevy::{
     window::{PrimaryWindow, WindowResolution},
 };
 use bevy_input_driver::{DriverSeed, InputDriverAppExt, InputDriverPlugin};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::Value;
 
 const DARK_BLUE: Color = Color::srgb(0.05, 0.1, 0.45);
 const BRIGHT_GREEN: Color = Color::srgb(0.1, 0.95, 0.2);
@@ -269,37 +270,33 @@ fn show_status(
     );
 }
 
-fn button_is_green(
-    In(_arguments): In<Value>,
-    button: Single<&ToggleButton>,
-) -> Result<Value, String> {
-    Ok(Value::Bool(button.is_green))
+fn button_is_green(button: Single<&ToggleButton>) -> bool {
+    button.is_green
 }
 
-fn square_top_left(
-    In(_arguments): In<Value>,
-    square: Single<&DraggableSquare>,
-) -> Result<Value, String> {
-    Ok(json!([square.top_left.x, square.top_left.y]))
+fn square_top_left(square: Single<&DraggableSquare>) -> [f32; 2] {
+    [square.top_left.x, square.top_left.y]
 }
 
-fn demo_score(In(_arguments): In<Value>, score: Res<DemoScore>) -> Result<Value, String> {
-    Ok(json!(score.points))
+fn demo_score(score: Res<DemoScore>) -> u32 {
+    score.points
+}
+
+#[derive(Deserialize)]
+struct NodeName {
+    name: String,
 }
 
 /// Target `{"target":"node_center","name":"square"}`: the logical center of the named UI node,
 /// read from the layout as it is now, so it follows the node after it moves.
 fn node_center(
-    In(arguments): In<Value>,
+    In(node_name): In<NodeName>,
     nodes: Query<(&Name, &UiGlobalTransform, &ComputedNode)>,
-) -> Result<Vec2, String> {
-    let name = arguments
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or("node_center needs a \"name\" string")?;
+) -> Result<Vec2> {
+    let name = &node_name.name;
     let (_, transform, computed) = nodes
         .iter()
-        .find(|(node_name, _, _)| node_name.as_str() == name)
+        .find(|(candidate, _, _)| candidate.as_str() == name)
         .ok_or_else(|| format!("no UI node named {name:?}"))?;
     Ok(logical_center(transform, computed))
 }
@@ -308,28 +305,31 @@ fn logical_center(transform: &UiGlobalTransform, computed: &ComputedNode) -> Vec
     transform.translation * computed.inverse_scale_factor()
 }
 
-fn entity_from_arguments(arguments: &Value) -> Result<Entity, String> {
-    let bits = arguments
-        .get("entity")
-        .and_then(Value::as_u64)
-        .ok_or("needs an \"entity\" ID number")?;
-    Entity::try_from_bits(bits).ok_or_else(|| format!("{bits} is not a valid entity ID"))
+/// The `{"entity": <id>}` arguments of the entity check and target.
+#[derive(Deserialize)]
+struct EntityArguments {
+    entity: u64,
+}
+
+fn entity_from_arguments(arguments: &EntityArguments) -> Result<Entity> {
+    let bits = arguments.entity;
+    Ok(Entity::try_from_bits(bits).ok_or_else(|| format!("{bits} is not a valid entity ID"))?)
 }
 
 /// Check `entity_name` with `{"entity": <id>}`: the entity's `Name` as a string.
-fn entity_name(In(arguments): In<Value>, names: Query<&Name>) -> Result<Value, String> {
+fn entity_name(In(arguments): In<EntityArguments>, names: Query<&Name>) -> Result<String> {
     let entity = entity_from_arguments(&arguments)?;
     let name = names
         .get(entity)
         .map_err(|_| format!("entity {entity} has no Name"))?;
-    Ok(Value::String(name.as_str().to_owned()))
+    Ok(name.as_str().to_owned())
 }
 
 /// Target `{"target":"entity_center","entity":<id>}`: the logical center of that UI node.
 fn entity_center(
-    In(arguments): In<Value>,
+    In(arguments): In<EntityArguments>,
     nodes: Query<(&UiGlobalTransform, &ComputedNode)>,
-) -> Result<Vec2, String> {
+) -> Result<Vec2> {
     let entity = entity_from_arguments(&arguments)?;
     let (transform, computed) = nodes
         .get(entity)

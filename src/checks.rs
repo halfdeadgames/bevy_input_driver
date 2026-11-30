@@ -1,9 +1,20 @@
 //! Game-provided checks, run by the `expect` command, and the exit code they decide.
 
-use std::{cmp::Ordering, collections::BTreeMap, fmt};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, marker::PhantomData};
 
-use bevy::{app::AppExit, ecs::system::SystemId, prelude::*};
-use serde::Serialize;
+use bevy::{
+    app::AppExit,
+    ecs::{
+        error::BevyError,
+        system::{
+            Adapt, AdapterSystem, FunctionSystem, IsFunctionSystem, RunSystemError, System,
+            SystemId, SystemIn, SystemParamFunction,
+        },
+    },
+    log::warn,
+    prelude::*,
+};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Number, Value};
 
 use crate::{
@@ -147,7 +158,7 @@ pub fn run_check(world: &mut World, name: &str, mut arguments: Value) -> Result<
     resolve_entity_names(world, &mut arguments).map_err(CheckError::EntityName)?;
     world
         .run_system_with::<In<Value>, Result<Value, String>>(system, arguments)
-        .map_err(|problem| CheckError::CannotRun(problem.to_string()))?
+        .map_err(|problem| CheckError::CannotRun(format!("\"{name}\": {problem}")))?
         .map_err(CheckError::Failed)
 }
 
@@ -274,21 +285,255 @@ pub fn queue_quit(commands: &mut Commands) {
     });
 }
 
+/// The text of a [`BevyError`] without the trailing newline Bevy's `Display` adds.
+pub(crate) fn bevy_error_message(error: &BevyError) -> String {
+    error.to_string().trim().to_owned()
+}
+
+/// Marker for checks whose system takes no `In` input.
+#[doc(hidden)]
+pub struct WithoutArguments;
+
+/// Marker for checks whose system takes `In<T>`.
+#[doc(hidden)]
+pub struct WithArguments;
+
+/// Marker for check outputs that are any [`Serialize`] value.
+#[doc(hidden)]
+pub struct SerializedOutput;
+
+/// Marker for check outputs that are bevy's `Result<T>`.
+#[doc(hidden)]
+pub struct FallibleOutput;
+
+/// Marker that only exists so `Result<T, String>` outputs are ambiguous and fail to compile.
+#[doc(hidden)]
+pub struct UnsupportedStringErrorOutput;
+
+/// What a check system may return: any [`Serialize`] value, or bevy's `Result<T>` where `T` is
+/// [`Serialize`] and an `Err` makes the check fail with the error's message.
+///
+/// `Result<T, String>` is deliberately not accepted: it is itself [`Serialize`], so it would
+/// silently turn into `{"Ok": ...}`. Returning it is a compile error ("type annotations needed");
+/// return bevy's `Result<T>` instead, or map the error with `.map_err(BevyError::from)`.
+///
+/// [`BevyError`]: bevy::ecs::error::BevyError
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be the output of a driver check",
+    label = "a check returns a `Serialize` value or bevy's `Result<T>`",
+    note = "`Result<T, String>` is not accepted: return bevy's `Result<T>` instead"
+)]
+pub trait CheckOutput<Marker> {
+    /// The JSON value of a passing check, or the failure message. `name` is the check's name.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure message when the check returned an error or the value cannot be
+    /// serialized.
+    fn into_check_value(self, name: &str) -> Result<Value, String>;
+}
+
+fn serialize_check_value<T: Serialize>(value: &T, name: &str) -> Result<Value, String> {
+    serde_json::to_value(value)
+        .map_err(|problem| format!("check {name}: cannot serialize the result: {problem}"))
+}
+
+impl<T: Serialize> CheckOutput<SerializedOutput> for T {
+    fn into_check_value(self, name: &str) -> Result<Value, String> {
+        serialize_check_value(&self, name)
+    }
+}
+
+impl<T: Serialize> CheckOutput<FallibleOutput> for Result<T, BevyError> {
+    fn into_check_value(self, name: &str) -> Result<Value, String> {
+        match self {
+            Ok(value) => serialize_check_value(&value, name),
+            Err(problem) => Err(bevy_error_message(&problem)),
+        }
+    }
+}
+
+impl<T> CheckOutput<UnsupportedStringErrorOutput> for Result<T, String> {
+    fn into_check_value(self, _name: &str) -> Result<Value, String> {
+        self.map(|_| Value::Null)
+    }
+}
+
+/// Runs a check system that takes no `In`: `null` or an empty object are fine, others fail.
+#[doc(hidden)]
+pub struct WithoutArgumentsAdapter<OutputMarker> {
+    name: String,
+    output: PhantomData<fn() -> OutputMarker>,
+}
+
+impl<S, OutputMarker> Adapt<S> for WithoutArgumentsAdapter<OutputMarker>
+where
+    S: System<In = ()>,
+    S::Out: CheckOutput<OutputMarker>,
+    OutputMarker: 'static,
+{
+    type In = In<Value>;
+    type Out = Result<Value, String>;
+
+    fn adapt(
+        &mut self,
+        input: Value,
+        run_system: impl FnOnce(SystemIn<'_, S>) -> Result<S::Out, RunSystemError>,
+    ) -> Result<Self::Out, RunSystemError> {
+        let has_arguments = match &input {
+            Value::Null => false,
+            Value::Object(fields) => !fields.is_empty(),
+            _ => true,
+        };
+        if has_arguments {
+            return Ok(Err(format!(
+                "check {} takes no arguments, got {input}",
+                self.name
+            )));
+        }
+        Ok(run_system(())?.into_check_value(&self.name))
+    }
+}
+
+/// Runs a check system that takes `In<T>`, deserializing `T` from the script's arguments.
+#[doc(hidden)]
+pub struct WithArgumentsAdapter<Arguments, OutputMarker> {
+    name: String,
+    types: PhantomData<fn() -> (Arguments, OutputMarker)>,
+}
+
+impl<S, Arguments, OutputMarker> Adapt<S> for WithArgumentsAdapter<Arguments, OutputMarker>
+where
+    S: System<In = In<Arguments>>,
+    S::Out: CheckOutput<OutputMarker>,
+    Arguments: DeserializeOwned + 'static,
+    OutputMarker: 'static,
+{
+    type In = In<Value>;
+    type Out = Result<Value, String>;
+
+    fn adapt(
+        &mut self,
+        input: Value,
+        run_system: impl FnOnce(SystemIn<'_, S>) -> Result<S::Out, RunSystemError>,
+    ) -> Result<Self::Out, RunSystemError> {
+        let arguments = match serde_json::from_value::<Arguments>(input) {
+            Ok(arguments) => arguments,
+            Err(problem) => {
+                return Ok(Err(format!(
+                    "check {} has bad arguments: {problem}",
+                    self.name
+                )));
+            }
+        };
+        Ok(run_system(arguments)?.into_check_value(&self.name))
+    }
+}
+
+/// An ordinary Bevy system that [`InputDriverAppExt::add_driver_check`] accepts.
+///
+/// Its input is either no `In` at all (the check takes no arguments) or `In<T>` where `T`
+/// implements [`DeserializeOwned`]; its output is a [`Serialize`] value or bevy's `Result<T>`. The
+/// `Marker` type parameter only tells the two shapes apart; callers never name it. Only plain
+/// functions and closures qualify, not piped or chained systems.
+///
+/// [`InputDriverAppExt::add_driver_check`]: crate::InputDriverAppExt::add_driver_check
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be registered as a driver check",
+    label = "not a plain function or closure the driver can use as a check",
+    note = "a check is a plain fn or closure with no `In` or `In<T>` where `T: DeserializeOwned`",
+    note = "it returns a `Serialize` value or bevy's `Result<T>`, not `Result<T, String>`"
+)]
+pub trait IntoDriverCheck<Marker>: Sized + 'static {
+    /// The erased system the driver stores.
+    type System: System<In = In<Value>, Out = Result<Value, String>>;
+
+    /// Wraps the system so it reads the script's arguments as JSON and returns JSON, using
+    /// `name` in failure messages.
+    fn into_driver_check_system(self, name: &str) -> Self::System;
+}
+
+impl<F, SystemMarker, OutputMarker> IntoDriverCheck<(WithoutArguments, SystemMarker, OutputMarker)>
+    for F
+where
+    F: SystemParamFunction<SystemMarker, In = ()>,
+    F::Out: CheckOutput<OutputMarker> + 'static,
+    SystemMarker: 'static,
+    OutputMarker: 'static,
+{
+    type System = AdapterSystem<
+        WithoutArgumentsAdapter<OutputMarker>,
+        FunctionSystem<SystemMarker, (), F::Out, F>,
+    >;
+
+    fn into_driver_check_system(self, name: &str) -> Self::System {
+        // The output type is pinned to the function's own: bevy_ecs would also accept
+        // `Result<T, BevyError>` as an unwrapped `T`, which makes inference ambiguous.
+        let system =
+            <F as IntoSystem<(), F::Out, (IsFunctionSystem, SystemMarker)>>::into_system(self);
+        let debug_name = system.name();
+        let adapter = WithoutArgumentsAdapter {
+            name: name.to_owned(),
+            output: PhantomData,
+        };
+        AdapterSystem::new(adapter, system, debug_name)
+    }
+}
+
+impl<F, Arguments, SystemMarker, OutputMarker>
+    IntoDriverCheck<(WithArguments, Arguments, SystemMarker, OutputMarker)> for F
+where
+    F: SystemParamFunction<SystemMarker, In = In<Arguments>>,
+    Arguments: DeserializeOwned + 'static,
+    F::Out: CheckOutput<OutputMarker> + 'static,
+    SystemMarker: 'static,
+    OutputMarker: 'static,
+{
+    type System = AdapterSystem<
+        WithArgumentsAdapter<Arguments, OutputMarker>,
+        FunctionSystem<SystemMarker, In<Arguments>, F::Out, F>,
+    >;
+
+    fn into_driver_check_system(self, name: &str) -> Self::System {
+        let system =
+            <F as IntoSystem<In<Arguments>, F::Out, (IsFunctionSystem, SystemMarker)>>::into_system(
+                self,
+            );
+        let debug_name = system.name();
+        let adapter = WithArgumentsAdapter {
+            name: name.to_owned(),
+            types: PhantomData,
+        };
+        AdapterSystem::new(adapter, system, debug_name)
+    }
+}
+
+/// Stores the check under `name` in `world`, creating [`DriverChecks`] if it does not exist yet.
+pub(crate) fn register_driver_check_in_world<Marker>(
+    world: &mut World,
+    name: String,
+    check: impl IntoDriverCheck<Marker>,
+) {
+    let system = check.into_driver_check_system(&name);
+    let system_id: CheckSystemId = world.register_system(system);
+    let replaced_name = name.clone();
+    let replaced_system = world
+        .get_resource_or_insert_with(DriverChecks::default)
+        .insert(name, system_id);
+    if let Some(replaced_system) = replaced_system {
+        warn!("driver check \"{replaced_name}\" registered twice; the new one replaces the old");
+        // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
+        let _already_unregistered = world.unregister_system(replaced_system);
+    }
+}
+
 /// Stores the check under `name`, creating [`DriverChecks`] if it does not exist yet.
 pub fn register_driver_check<Marker>(
     app: &mut App,
     name: String,
-    check_system: impl IntoSystem<In<Value>, Result<Value, String>, Marker> + 'static,
+    check: impl IntoDriverCheck<Marker>,
 ) {
-    let system = app.register_system(check_system);
-    let replaced_system = app
-        .world_mut()
-        .get_resource_or_insert_with(DriverChecks::default)
-        .insert(name, system);
-    if let Some(replaced_system) = replaced_system {
-        // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
-        let _already_unregistered = app.world_mut().unregister_system(replaced_system);
-    }
+    register_driver_check_in_world(app.world_mut(), name, check);
 }
 
 /// Creates [`DriverChecks`] when no check was registered before the plugin was added.
@@ -302,31 +547,141 @@ impl Plugin for DriverChecksPlugin {
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
     use serde_json::json;
 
     use super::*;
 
-    fn returns_five(In(_arguments): In<Value>) -> Result<Value, String> {
-        Ok(json!(5))
+    fn returns_five() -> u32 {
+        5
     }
 
-    fn echoes_arguments(In(arguments): In<Value>) -> Result<Value, String> {
-        Ok(arguments)
+    fn echoes_arguments(In(arguments): In<Value>) -> Value {
+        arguments
     }
 
-    fn always_fails(In(_arguments): In<Value>) -> Result<Value, String> {
-        Err("health is wrong".to_owned())
+    fn always_fails() -> Result<u32> {
+        Err("health is wrong".into())
     }
 
     fn world_with_checks() -> World {
         let mut world = World::new();
         world.init_resource::<DriverStatus>();
-        let mut checks = DriverChecks::default();
-        checks.insert("five".to_owned(), world.register_system(returns_five));
-        checks.insert("echo".to_owned(), world.register_system(echoes_arguments));
-        checks.insert("fail".to_owned(), world.register_system(always_fails));
-        world.insert_resource(checks);
+        register_driver_check_in_world(&mut world, "five".to_owned(), returns_five);
+        register_driver_check_in_world(&mut world, "echo".to_owned(), echoes_arguments);
+        register_driver_check_in_world(&mut world, "fail".to_owned(), always_fails);
         world
+    }
+
+    #[derive(Resource)]
+    struct Health(u32);
+
+    #[derive(Component)]
+    struct Player;
+
+    #[derive(Deserialize)]
+    struct Bonus {
+        extra: u32,
+    }
+
+    fn health_with_bonus(In(bonus): In<Bonus>, health: Res<Health>) -> u32 {
+        health.0 + bonus.extra
+    }
+
+    fn player_health(player: Single<&Name, With<Player>>) -> String {
+        player.to_string()
+    }
+
+    fn checked_division(In(divisor): In<u32>) -> Result<u32> {
+        100_u32
+            .checked_div(divisor)
+            .ok_or_else(|| BevyError::from("cannot divide by zero"))
+    }
+
+    fn run(world: &mut World, name: &str, arguments: Value) -> Result<Value, CheckError> {
+        run_check(world, name, arguments)
+    }
+
+    #[test]
+    fn a_typed_check_without_input_returns_its_value() {
+        let mut world = world_with_checks();
+        assert_eq!(run(&mut world, "five", Value::Null), Ok(json!(5)));
+    }
+
+    #[test]
+    fn a_typed_check_receives_its_deserialized_arguments() {
+        let mut world = world_with_checks();
+        world.insert_resource(Health(7));
+        register_driver_check_in_world(&mut world, "health".to_owned(), health_with_bonus);
+        assert_eq!(
+            run(&mut world, "health", json!({"extra": 3})),
+            Ok(json!(10))
+        );
+    }
+
+    #[test]
+    fn a_check_returning_bevy_result_fails_with_the_error_message() {
+        let mut world = world_with_checks();
+        register_driver_check_in_world(&mut world, "divide".to_owned(), checked_division);
+        assert_eq!(run(&mut world, "divide", json!(4)), Ok(json!(25)));
+        assert_eq!(
+            run(&mut world, "divide", json!(0)),
+            Err(CheckError::Failed("cannot divide by zero".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_check_without_input_rejects_arguments() {
+        let mut world = world_with_checks();
+        assert_eq!(
+            run(&mut world, "five", json!({"x": 1})),
+            Err(CheckError::Failed(
+                r#"check five takes no arguments, got {"x":1}"#.to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_check_without_input_accepts_null_and_an_empty_object() {
+        let mut world = world_with_checks();
+        assert_eq!(run(&mut world, "five", json!({})), Ok(json!(5)));
+        assert_eq!(run(&mut world, "five", Value::Null), Ok(json!(5)));
+    }
+
+    #[test]
+    fn registering_a_name_twice_replaces_the_first_check() {
+        let mut world = world_with_checks();
+        register_driver_check_in_world(&mut world, "five".to_owned(), returns_null);
+        assert_eq!(run(&mut world, "five", Value::Null), Ok(Value::Null));
+    }
+
+    #[test]
+    fn unparsable_arguments_name_the_check_and_the_serde_message() {
+        let mut world = world_with_checks();
+        world.insert_resource(Health(1));
+        register_driver_check_in_world(&mut world, "health".to_owned(), health_with_bonus);
+        let Err(CheckError::Failed(message)) = run(&mut world, "health", json!({"extra": "many"}))
+        else {
+            unreachable!("the arguments are not a number");
+        };
+        assert!(
+            message.starts_with("check health has bad arguments: "),
+            "{message}"
+        );
+        assert!(message.contains("invalid type: string"), "{message}");
+    }
+
+    #[test]
+    fn a_missing_single_names_the_check_instead_of_panicking() {
+        let mut world = world_with_checks();
+        register_driver_check_in_world(&mut world, "player".to_owned(), player_health);
+        let Err(CheckError::CannotRun(message)) = run(&mut world, "player", Value::Null) else {
+            unreachable!("no player exists");
+        };
+        assert!(message.starts_with("\"player\": "), "{message}");
+        assert!(message.contains("parameter validation"), "{message}");
+        world.spawn((Player, Name::new("hero")));
+        assert_eq!(run(&mut world, "player", Value::Null), Ok(json!("hero")));
     }
 
     fn expect(world: &mut World, name: &str, arguments: Value, equals: Option<Value>) {
@@ -568,17 +923,14 @@ mod tests {
         );
     }
 
-    fn returns_null(In(_arguments): In<Value>) -> Result<Value, String> {
-        Ok(Value::Null)
+    fn returns_null() -> Value {
+        Value::Null
     }
 
     #[test]
     fn equals_null_fails_for_a_value_and_passes_for_null() {
         let mut world = world_with_checks();
-        let null_check = world.register_system(returns_null);
-        world
-            .resource_mut::<DriverChecks>()
-            .insert("null".to_owned(), null_check);
+        register_driver_check_in_world(&mut world, "null".to_owned(), returns_null);
         expect(&mut world, "five", Value::Null, Some(Value::Null));
         expect(&mut world, "null", Value::Null, Some(Value::Null));
         let status = world.resource::<DriverStatus>();

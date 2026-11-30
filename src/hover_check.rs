@@ -121,11 +121,11 @@ fn hovered_entities(
     hover_map: Option<Res<HoverMap>>,
     pointers: Query<&PointerId>,
     labels: LabelQuery,
-) -> Result<Value, String> {
+) -> Result<Value> {
     let requested = parse_pointer(&arguments)?;
     let hover_map = hover_map.ok_or(NO_PICKING_MESSAGE)?;
     if !pointers.iter().any(|pointer| *pointer == requested) {
-        return Err(unknown_pointer_message(requested, &pointers));
+        return Err(unknown_pointer_message(requested, &pointers).into());
     }
     let hovered = hover_map
         .get(&requested)
@@ -141,17 +141,14 @@ mod tests {
     use super::*;
     use crate::{
         InputDriverAppExt,
-        checks::{DriverChecks, run_check},
+        checks::{register_driver_check_in_world, run_check},
     };
 
     fn world_with_check() -> World {
         let mut world = World::new();
         world.init_resource::<PointerMap>();
         world.insert_resource(HoverMap::default());
-        let system = world.register_system(hovered_entities);
-        let mut checks = DriverChecks::default();
-        checks.insert(CHECK_NAME.to_owned(), system);
-        world.insert_resource(checks);
+        register_driver_check_in_world(&mut world, CHECK_NAME.to_owned(), hovered_entities);
         world.spawn(PointerId::Mouse);
         world
     }
@@ -252,10 +249,7 @@ mod tests {
         let mut world = World::new();
         world.init_resource::<PointerMap>();
         world.insert_resource(HoverMap::default());
-        let system = world.register_system(hovered_entities);
-        let mut checks = DriverChecks::default();
-        checks.insert(CHECK_NAME.to_owned(), system);
-        world.insert_resource(checks);
+        register_driver_check_in_world(&mut world, CHECK_NAME.to_owned(), hovered_entities);
         assert_eq!(
             run(&mut world, Value::Null),
             Err("no pointer mouse; pointers: none".to_owned())
@@ -297,8 +291,8 @@ mod tests {
         }
     }
 
-    fn game_hover_check(In(_arguments): In<Value>) -> Result<Value, String> {
-        Ok(json!("from the game"))
+    fn game_hover_check() -> Value {
+        json!("from the game")
     }
 
     #[test]

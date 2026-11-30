@@ -8,8 +8,11 @@
 //!
 //! Add [`InputDriverPlugin`] to the app, typically behind a cargo feature.
 //!
-//! A game can make a launch script check itself. Register a check with
-//! [`InputDriverAppExt::add_driver_check`], then write `{"command":"expect","check":"name",
+//! A game can make a launch script check itself. Register an ordinary Bevy system as a check with
+//! [`InputDriverAppExt::add_driver_check`], for example `app.add_driver_check("player_hp",
+//! player_hp)` for `fn player_hp(player: Single<&Health, With<Player>>) -> u32`. The system takes
+//! no `In` or `In<T>` with a deserializable `T`, and returns a serializable value or bevy's
+//! `Result<T>`. Then write `{"command":"expect","check":"name",
 //! "arguments":<optional>,"equals":<optional>}` in the script or in `drive/send`. Instead of
 //! `equals`, one of `not_equals`, `less_than`, `at_most`, `greater_than`, or `at_least` compares
 //! the returned value, and `"equals":[14,3.25],"within":0.5` accepts values within that
@@ -19,9 +22,10 @@
 //! [`InputDriverAppExt::add_driver_remote_method`] adds the game's own BRP methods.
 //!
 //! A script can also point by meaning instead of by pixel. Register a target with
-//! [`InputDriverAppExt::add_driver_target`], a system that turns JSON arguments into a logical
-//! window position, then write `{"command":"click","at":{"target":"name","column":3}}`. The
-//! system receives every key of `at` except `target` as a JSON object. `click`, `mouse_move`,
+//! [`InputDriverAppExt::add_driver_target`], a system that turns arguments into a logical
+//! window position (a `Vec2` or bevy's `Result<Vec2>`), then write
+//! `{"command":"click","at":{"target":"name","column":3}}`. The system takes no `In` or `In<T>`
+//! with a deserializable `T`, read from every key of `at` except `target`. `click`, `mouse_move`,
 //! and `touch` take `at` instead of `x` and `y`, and the ends of `drag` and `touch_drag` take
 //! either `[x, y]` or a target object. A target resolves right before its command runs. If it is
 //! unknown or returns an error, the command sends no input, the failure lands in `errors` and
@@ -59,7 +63,7 @@ pub mod targets;
 pub mod time_control;
 pub mod window_control;
 
-pub use checks::{CheckResult, DriverChecks};
+pub use checks::{CheckOutput, CheckResult, DriverChecks, IntoDriverCheck};
 pub use commands::{CommandParseError, DriverCommand, DriverTarget, PointerPosition};
 pub use comparison::{Comparison, ComparisonKeys};
 pub use gamepad_injection::{DriverGamepads, GamepadSlot};
@@ -70,4 +74,4 @@ pub use seed::DriverSeed;
 pub use state_handlers::{DriverStateHandlers, InputDriverAppExt};
 pub use status::DriverStatus;
 pub use steps::{DriverQueue, DriverStep};
-pub use targets::{DriverTargets, TargetError};
+pub use targets::{DriverTargets, IntoDriverTarget, TargetError, TargetOutput};
