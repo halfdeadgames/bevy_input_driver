@@ -64,7 +64,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `real_input` | `{"command":"real_input","blocked":false}` (`blocked` is required; see [Blocking real input](#blocking-real-input)) |
 | `release_all` | `{"command":"release_all"}` |
 | `quit` | `{"command":"quit"}` (exit code 1 if any `expect` check or target failed, otherwise 0) |
-| `expect` | `{"command":"expect","check":"score","arguments":{"player":1},"equals":5}` (runs your registered check; `arguments` and `equals` are optional; see [Checks](#checks); `hovered_entities` is built in) |
+| `expect` | `{"command":"expect","check":"score","arguments":{"player":1},"equals":5}` (runs your registered check; `arguments` and the comparison are optional, and `not_equals`, `less_than`, `at_most`, `greater_than`, `at_least`, and `within` can replace or extend `equals`; see [Checks](#checks); `hovered_entities` is built in) |
 | `set_seed` | `{"command":"set_seed","seed":42}` (sets `DriverSeed`) |
 | `time_pause` / `time_resume` | `{"command":"time_pause"}` (pauses or resumes `Time<Virtual>`) |
 | `time_speed` | `{"command":"time_speed","factor":0.5}` (factor must be finite and above 0) |
@@ -219,8 +219,25 @@ The game needs its own `serde_json = "1"` dependency for `Value` and `json!`. `B
 `expect` ends the current frame, then runs the check at the start of the next one, so the check sees how the game reacted to every command before it. The check fails when:
 
 - it returns an error,
-- `equals` is given and does not match the returned value (numbers match by value, so `5` equals `5.0`, at any depth inside arrays and objects; everything else must match exactly; `"equals": null` expects null), or
+- the comparison you gave does not hold for the returned value (see below), or
 - no check has that name (the message lists the registered names).
+
+Give at most one comparison key per `expect`; with none, any returned value passes. Two comparison keys are a parse error naming both.
+
+| Key | Passes when the returned value | Failure message |
+| --- | --- | --- |
+| `equals` | equals it (numbers match by value, so `5` equals `5.0`, at any depth inside arrays and objects; everything else must match exactly; `"equals": null` expects null) | `expected 5, got 3` |
+| `not_equals` | does not equal it, by the same rule (`"not_equals": null` is allowed) | `expected not 0, got 0` |
+| `less_than`, `at_most`, `greater_than`, `at_least` | is a number that is below, at or below, above, or at or above the number given | `expected at least 3, got 2` |
+| `within` (only together with `equals`) | is at most this straight-line distance from `equals`: for one number, the difference; for equal-length lists of numbers, the square root of the summed squared differences | `expected within 0.5 of [14,3.25], got [14.9,3.25] (distance 0.9)` |
+
+The ordering keys need numbers on both sides: a bound that is not a number is a parse error, and a returned value that is not a number fails with `(ordering needs numbers)`. `within` must be finite and at least 0, and lists of different lengths or non-numbers fail. For example:
+
+```jsonl
+{"command":"expect","check":"player_hp","at_least":3}
+{"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}
+{"command":"expect","check":"enemy_count","not_equals":0}
+```
 
 Each result is added to `checks` in `drive/status` with `check`, `passed`, `value` (the value the check returned, if any), and `message` (why it failed, at most 1000 characters, such as `expected 5, got 3`). A failure is also recorded in `errors` as `expect <name>: <message>`, adds 1 to `checks_failed`, and the queue continues, so one run reports every failure. `drive/clear` does not reset `checks_failed`.
 

@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::{
     clipboard_injection::ClipboardAction,
     commands::{DriverCommand, PointerPosition, ScrollUnit, TouchCommandPhase},
+    comparison::Comparison,
     gamepad_injection::{GamepadAction, GamepadSlot},
     injection::{FileDragAction, ImeAction},
     state_handlers::StateOperation,
@@ -209,8 +210,10 @@ pub enum DriverStep {
         check: String,
         /// Input handed to the check.
         arguments: Value,
-        /// Value the check must return, if any.
-        equals: Option<Value>,
+        /// What the returned value must satisfy: `Ok(None)` accepts any value, and an error
+        /// message fails the check without running it (only a hand-built `Expect` command that
+        /// skipped parsing can carry one).
+        comparison: Result<Option<Comparison>, String>,
     },
     /// Call a Bevy Remote Protocol method in this world and record a failure.
     RemoteCall {
@@ -527,15 +530,13 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
         DriverCommand::LoadState { path } => state_steps(StateOperation::Load, path),
         // The barrier first lets game systems react to every earlier input before the check reads.
         DriverCommand::Expect {
-            check,
-            arguments,
-            equals,
+            check, arguments, ..
         } => vec![
             DriverStep::EndFrame,
             DriverStep::Check {
                 check: check.clone(),
                 arguments: arguments.clone().unwrap_or_default(),
-                equals: equals.clone(),
+                comparison: command.expect_comparison(),
             },
         ],
         // The first barrier lets the game react to earlier input before the call; the last lets
@@ -925,7 +926,7 @@ mod tests {
                 DriverStep::Check {
                     check: "hp".to_owned(),
                     arguments: Value::Null,
-                    equals: Some(Value::from(3)),
+                    comparison: Ok(Some(Comparison::Equals(Value::from(3)))),
                 }
             ]
         );

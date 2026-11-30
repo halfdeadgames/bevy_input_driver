@@ -14,6 +14,7 @@ use serde::{Deserialize, de::Error as _};
 use serde_json::{Map, Value};
 
 use crate::{
+    comparison::{Comparison, ComparisonKeys},
     gamepad_injection::{GamepadSlot, deserialize_gamepad_axis, deserialize_gamepad_button},
     remote::RESERVED_PREFIX,
     render_readiness::SETTLED_RENDER_FRAMES,
@@ -452,6 +453,11 @@ pub enum DriverCommand {
     },
     /// Run a check the game registered with `add_driver_check` in the frame after everything
     /// before it, and record whether it passed in `drive/status`.
+    ///
+    /// At most one comparison key may be given; with none, any returned value passes. Examples:
+    /// `{"command":"expect","check":"player_hp","at_least":3}`,
+    /// `{"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}`, and
+    /// `{"command":"expect","check":"enemy_count","not_equals":0}`.
     Expect {
         /// Name the check was registered under.
         check: String,
@@ -459,9 +465,29 @@ pub enum DriverCommand {
         #[serde(default)]
         arguments: Option<Value>,
         /// Value the check must return. Numbers compare by numeric value, everything else
-        /// exactly. An explicit `null` expects null. Without it, any returned value passes.
+        /// exactly. An explicit `null` expects null.
         #[serde(default, deserialize_with = "deserialize_present_value")]
         equals: Option<Value>,
+        /// Value the check must not return, compared like `equals`. An explicit `null` is
+        /// allowed.
+        #[serde(default, deserialize_with = "deserialize_present_value")]
+        not_equals: Option<Value>,
+        /// The check must return a number below this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        less_than: Option<f64>,
+        /// The check must return a number at or below this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        at_most: Option<f64>,
+        /// The check must return a number above this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        greater_than: Option<f64>,
+        /// The check must return a number at or above this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        at_least: Option<f64>,
+        /// With `equals`: the largest straight-line distance from it that still passes, for one
+        /// number or a list of numbers. Finite and at least 0. Not valid without `equals`.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        within: Option<f64>,
     },
     /// Call a Bevy Remote Protocol method in the running game, as the HTTP transport would, in
     /// the frame after everything before it. Failures land in `errors` and count in
@@ -484,6 +510,16 @@ where
     DeserializerType: serde::Deserializer<'de>,
 {
     Value::deserialize(deserializer).map(Some)
+}
+
+// A present `null` or non-number must be an error, not silently the same as an absent key.
+fn deserialize_present_number<'de, DeserializerType>(
+    deserializer: DeserializerType,
+) -> Result<Option<f64>, DeserializerType::Error>
+where
+    DeserializerType: serde::Deserializer<'de>,
+{
+    f64::deserialize(deserializer).map(Some)
 }
 
 /// Why a command could not be parsed.
@@ -766,6 +802,38 @@ impl DriverCommand {
         }
     }
 
+    /// The comparison an `expect` command asks for: none when it gives no comparison key, and
+    /// none for every other command.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message of [`ComparisonKeys::comparison`] when the keys conflict or `within`
+    /// is unusable. Parsing already rejects these, so only a hand-built command can fail here.
+    pub fn expect_comparison(&self) -> Result<Option<Comparison>, String> {
+        match self {
+            Self::Expect {
+                equals,
+                not_equals,
+                less_than,
+                at_most,
+                greater_than,
+                at_least,
+                within,
+                ..
+            } => ComparisonKeys {
+                equals: equals.clone(),
+                not_equals: not_equals.clone(),
+                less_than: *less_than,
+                at_most: *at_most,
+                greater_than: *greater_than,
+                at_least: *at_least,
+                within: *within,
+            }
+            .comparison(),
+            _ => Ok(None),
+        }
+    }
+
     fn argument_problem(&self) -> Option<String> {
         match self {
             Self::Resize { width, height } => window_size_problem(*width, *height),
@@ -777,6 +845,7 @@ impl DriverCommand {
                 cursor: Some(cursor),
             } => preedit_cursor_problem(text, *cursor),
             Self::Remote { method, .. } => remote_method_problem(method),
+            Self::Expect { .. } => self.expect_comparison().err(),
             _ => None,
         }
     }
@@ -1255,46 +1324,123 @@ mod tests {
     fn parses_expect_with_and_without_arguments_and_equals() {
         assert_eq!(
             parse(r#"{"command":"expect","check":"alive"}"#),
-            DriverCommand::Expect {
-                check: "alive".to_owned(),
-                arguments: None,
-                equals: None
-            }
+            expect_with_equals("alive", None, None)
         );
         assert_eq!(
             parse(r#"{"command":"expect","check":"hp","arguments":{"who":1},"equals":[5,6.5]}"#),
-            DriverCommand::Expect {
-                check: "hp".to_owned(),
-                arguments: Some(serde_json::json!({"who": 1})),
-                equals: Some(serde_json::json!([5, 6.5]))
-            }
+            expect_with_equals(
+                "hp",
+                Some(serde_json::json!({"who": 1})),
+                Some(serde_json::json!([5, 6.5]))
+            )
         );
         assert_eq!(
             parse(r#"{"command":"expect","check":"flag","equals":false}"#),
-            DriverCommand::Expect {
-                check: "flag".to_owned(),
-                arguments: None,
-                equals: Some(Value::Bool(false))
-            }
+            expect_with_equals("flag", None, Some(Value::Bool(false)))
         );
         assert_eq!(
             parse(r#"{"command":"expect","check":"flag","equals":null}"#),
-            DriverCommand::Expect {
-                check: "flag".to_owned(),
-                arguments: None,
-                equals: Some(Value::Null)
-            }
+            expect_with_equals("flag", None, Some(Value::Null))
         );
         assert_eq!(
             parse(r#"{"command":"expect","check":"flag","equals":5}"#),
-            DriverCommand::Expect {
-                check: "flag".to_owned(),
-                arguments: None,
-                equals: Some(serde_json::json!(5))
-            }
+            expect_with_equals("flag", None, Some(serde_json::json!(5)))
         );
         assert!(parse_command_text(r#"{"command":"expect"}"#).is_err());
         assert!(parse_command_text(r#"{"command":"expect","check":"a","extra":1}"#).is_err());
+    }
+
+    fn expect_with_equals(
+        check: &str,
+        arguments: Option<Value>,
+        equals: Option<Value>,
+    ) -> DriverCommand {
+        DriverCommand::Expect {
+            check: check.to_owned(),
+            arguments,
+            equals,
+            not_equals: None,
+            less_than: None,
+            at_most: None,
+            greater_than: None,
+            at_least: None,
+            within: None,
+        }
+    }
+
+    fn parsed_comparison(text: &str) -> Option<Comparison> {
+        parse(text)
+            .expect_comparison()
+            .expect("the comparison should be valid")
+    }
+
+    #[test]
+    fn parses_each_expect_comparison_key() {
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a","not_equals":0}"#),
+            Some(Comparison::NotEquals(serde_json::json!(0)))
+        );
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a","not_equals":null}"#),
+            Some(Comparison::NotEquals(Value::Null))
+        );
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a","less_than":3}"#),
+            Some(Comparison::LessThan(3.0))
+        );
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a","at_most":3.5}"#),
+            Some(Comparison::AtMost(3.5))
+        );
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a","greater_than":-1}"#),
+            Some(Comparison::GreaterThan(-1.0))
+        );
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a","at_least":3}"#),
+            Some(Comparison::AtLeast(3.0))
+        );
+        assert_eq!(
+            parsed_comparison(
+                r#"{"command":"expect","check":"a","equals":[14,3.25],"within":0.5}"#
+            ),
+            Some(Comparison::Within {
+                expected: serde_json::json!([14, 3.25]),
+                tolerance: 0.5
+            })
+        );
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_unusable_expect_comparisons() {
+        let rejected = |text: &str| {
+            parse_command_text(text)
+                .expect_err("the command should be rejected")
+                .to_string()
+        };
+        let two = rejected(r#"{"command":"expect","check":"a","equals":1,"less_than":2}"#);
+        assert!(two.contains("`equals`") && two.contains("`less_than`"));
+        assert!(rejected(r#"{"command":"expect","check":"a","within":1}"#).contains("within"));
+        assert!(
+            rejected(r#"{"command":"expect","check":"a","at_least":1,"within":1}"#)
+                .contains("within")
+        );
+        assert!(
+            rejected(r#"{"command":"expect","check":"a","equals":1,"within":-1}"#)
+                .contains("at least 0")
+        );
+        assert!(parse_command_text(r#"{"command":"expect","check":"a","at_least":"3"}"#).is_err());
+        assert!(
+            parse_command_text(r#"{"command":"expect","check":"a","less_than":null}"#).is_err()
+        );
+        assert!(
+            parse_command_text(r#"{"command":"expect","check":"a","equals":1,"within":"x"}"#)
+                .is_err()
+        );
     }
 
     #[test]

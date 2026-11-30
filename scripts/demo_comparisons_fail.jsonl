@@ -1,0 +1,12 @@
+// Deliberately failing test of the expect comparison keys for examples/driver_demo.rs. Run from
+// the crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_comparisons_fail.jsonl --seed 42
+// Expected: three checks fail (an at_least, a not_equals, and a within that is too far) and the
+// process exits with code 1. The score stays 0 and the square stays at (400, 250).
+{"command":"wait_until_drawn"}
+{"command":"expect","check":"demo_score","at_least":0}
+{"command":"expect","check":"demo_score","at_least":3}
+{"command":"expect","check":"demo_score","not_equals":0}
+{"command":"expect","check":"square_top_left","equals":[400,250],"within":1}
+{"command":"expect","check":"square_top_left","equals":[410,250],"within":5}
+{"command":"quit"}

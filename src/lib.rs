@@ -10,7 +10,10 @@
 //!
 //! A game can make a launch script check itself. Register a check with
 //! [`InputDriverAppExt::add_driver_check`], then write `{"command":"expect","check":"name",
-//! "arguments":<optional>,"equals":<optional>}` in the script or in `drive/send`. Each result lands in
+//! "arguments":<optional>,"equals":<optional>}` in the script or in `drive/send`. Instead of
+//! `equals`, one of `not_equals`, `less_than`, `at_most`, `greater_than`, or `at_least` compares
+//! the returned value, and `"equals":[14,3.25],"within":0.5` accepts values within that
+//! straight-line distance. Each result lands in
 //! the `checks` list of `drive/status`, every failure also adds an entry to `errors` and counts
 //! in `checks_failed`, and a `quit` exits with code 1 when `checks_failed` is above 0.
 //! [`InputDriverAppExt::add_driver_remote_method`] adds the game's own BRP methods.
@@ -35,6 +38,7 @@
 pub mod checks;
 pub mod clipboard_injection;
 pub mod commands;
+pub mod comparison;
 pub mod entity_names;
 pub mod executor;
 pub mod gamepad_injection;
@@ -57,6 +61,7 @@ pub mod window_control;
 
 pub use checks::{CheckResult, DriverChecks};
 pub use commands::{CommandParseError, DriverCommand, DriverTarget, PointerPosition};
+pub use comparison::{Comparison, ComparisonKeys};
 pub use gamepad_injection::{DriverGamepads, GamepadSlot};
 pub use plugin::InputDriverPlugin;
 pub use real_input::DriverGamepad;

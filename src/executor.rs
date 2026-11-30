@@ -263,8 +263,13 @@ fn apply_step(
         DriverStep::Check {
             check,
             arguments,
-            equals,
-        } => queue_check(commands, check.clone(), arguments.clone(), equals.clone()),
+            comparison,
+        } => queue_check(
+            commands,
+            check.clone(),
+            arguments.clone(),
+            comparison.clone(),
+        ),
         DriverStep::RemoteCall { method, parameters } => {
             queue_remote_call(commands, method.clone(), parameters.clone());
         }

@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Number, Value};
 
 use crate::{
+    comparison::Comparison,
     entity_names::{EntityNameError, resolve_entity_names},
     status::DriverStatus,
 };
@@ -47,7 +48,7 @@ impl DriverChecks {
 pub struct CheckResult {
     /// Name of the check.
     pub check: String,
-    /// True when the check ran, returned a value, and matched `equals` if one was given.
+    /// True when the check ran, returned a value, and satisfied the comparison if one was given.
     pub passed: bool,
     /// The value the check returned, when it returned one.
     pub value: Option<Value>,
@@ -206,29 +207,38 @@ fn floats_equal(left: Option<f64>, right: Option<f64>) -> bool {
     )
 }
 
-/// Runs the check and judges it against `equals`.
+/// Runs the check and judges the value it returns against `comparison`; without one, any
+/// returned value passes.
 pub fn evaluate_check(
     world: &mut World,
     name: &str,
     arguments: Value,
-    equals: Option<&Value>,
+    comparison: Option<&Comparison>,
 ) -> CheckResult {
     match run_check(world, name, arguments) {
         Err(problem) => CheckResult::failed(name, None, &problem.to_string()),
-        Ok(value) => match equals {
-            Some(expected) if !json_values_equal(expected, &value) => {
-                let message = format!("expected {expected}, got {value}");
-                CheckResult::failed(name, Some(value), &message)
-            }
-            _ => CheckResult::passed(name, value),
+        Ok(value) => match comparison.map(|comparison| comparison.judge(&value)) {
+            Some(Err(message)) => CheckResult::failed(name, Some(value), &message),
+            Some(Ok(())) | None => CheckResult::passed(name, value),
         },
     }
 }
 
 /// Queues a world command that runs the check and records the result in [`DriverStatus`].
-pub fn queue_check(commands: &mut Commands, name: String, arguments: Value, equals: Option<Value>) {
+///
+/// An `Err` comparison (a command that skipped parsing) records a failure without running the
+/// check.
+pub fn queue_check(
+    commands: &mut Commands,
+    name: String,
+    arguments: Value,
+    comparison: Result<Option<Comparison>, String>,
+) {
     commands.queue(move |world: &mut World| {
-        let result = evaluate_check(world, &name, arguments, equals.as_ref());
+        let result = match &comparison {
+            Ok(comparison) => evaluate_check(world, &name, arguments, comparison.as_ref()),
+            Err(message) => CheckResult::failed(&name, None, message),
+        };
         world
             .resource_mut::<DriverStatus>()
             .note_check_result(result);
@@ -320,8 +330,94 @@ mod tests {
     }
 
     fn expect(world: &mut World, name: &str, arguments: Value, equals: Option<Value>) {
-        queue_check(&mut world.commands(), name.to_owned(), arguments, equals);
+        expect_comparison(world, name, arguments, Ok(equals.map(Comparison::Equals)));
+    }
+
+    fn expect_comparison(
+        world: &mut World,
+        name: &str,
+        arguments: Value,
+        comparison: Result<Option<Comparison>, String>,
+    ) {
+        queue_check(
+            &mut world.commands(),
+            name.to_owned(),
+            arguments,
+            comparison,
+        );
         world.flush();
+    }
+
+    fn last_result(world: &World) -> CheckResult {
+        world
+            .resource::<DriverStatus>()
+            .checks
+            .last()
+            .cloned()
+            .expect("a check result was recorded")
+    }
+
+    #[test]
+    fn comparisons_pass_and_fail_through_a_check() {
+        let mut world = world_with_checks();
+        expect_comparison(
+            &mut world,
+            "five",
+            Value::Null,
+            Ok(Some(Comparison::AtLeast(5.0))),
+        );
+        assert!(last_result(&world).passed);
+        expect_comparison(
+            &mut world,
+            "five",
+            Value::Null,
+            Ok(Some(Comparison::AtLeast(6.0))),
+        );
+        let failed = last_result(&world);
+        assert!(!failed.passed);
+        assert_eq!(failed.value, Some(json!(5)));
+        assert_eq!(
+            failed.message.as_deref(),
+            Some("expected at least 6, got 5")
+        );
+        expect_comparison(
+            &mut world,
+            "five",
+            Value::Null,
+            Ok(Some(Comparison::NotEquals(json!(5)))),
+        );
+        assert_eq!(
+            last_result(&world).message.as_deref(),
+            Some("expected not 5, got 5")
+        );
+        expect_comparison(
+            &mut world,
+            "five",
+            Value::Null,
+            Ok(Some(Comparison::Within {
+                expected: json!(5.4),
+                tolerance: 0.5,
+            })),
+        );
+        assert!(last_result(&world).passed);
+    }
+
+    #[test]
+    fn an_invalid_comparison_fails_without_running_the_check() {
+        let mut world = world_with_checks();
+        expect_comparison(
+            &mut world,
+            "five",
+            Value::Null,
+            Err("expect takes one comparison".to_owned()),
+        );
+        let failed = last_result(&world);
+        assert!(!failed.passed);
+        assert_eq!(failed.value, None);
+        assert_eq!(
+            failed.message.as_deref(),
+            Some("expect takes one comparison")
+        );
     }
 
     #[test]
@@ -574,7 +670,7 @@ mod tests {
             &mut world.commands(),
             "five".to_owned(),
             Value::Null,
-            Some(json!(6)),
+            Ok(Some(Comparison::Equals(json!(6)))),
         );
         queue_quit(&mut world.commands());
         world.flush();
