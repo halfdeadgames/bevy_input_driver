@@ -1,0 +1,414 @@
+# The `.drive` text script format (design spec)
+
+Status: design approved pending final review. There is no parser yet. This document adds a format and breaks nothing.
+
+## 1. Goal and audience
+
+Add a second script format next to JSON Lines: plain text, one command per line, meant to be typed and read by people.
+
+It is for three readers:
+
+- Script writers, who write scripts by hand and want less punctuation than JSON.
+- The AI agent, which writes short scripts and reads them back. Fewer quotes and braces means fewer typos.
+- Test runners, which only see the result: exit codes, errors, and screenshots. They need a parse error that names the file and line.
+
+JSON Lines stays. It is the wire format for client tools (the `drive/*` BRP methods, the Rust and Python harnesses). The text format is only a nicer way to write the same commands. Every text line maps one to one onto the same `DriverCommand` enum, so there is one set of semantics and no behavior that exists in only one format.
+
+Files ending in `.drive` use the text format. Files ending in `.jsonl` stay JSON Lines. The launch flag `--input-script <path>` picks the parser from the extension.
+
+## 2. Design decisions this spec follows
+
+- D1. Command words are exactly the JSON command names (`key_tap`, `click`, `wait_frames`, `expect`, and so on). One command per line.
+- E1. Main values are positional, in a fixed order per command. Optional fields are `name=value`, using the exact JSON field names.
+- F1. One value grammar everywhere: `[x, y]` is a pixel position, `"Quoted text"` is an entity by `Name`, and `word(key=value, ...)` is a game-registered target or check.
+- G1. `expect` takes at most one comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`, or `within N of VALUE`.
+
+## 3. Lexical rules
+
+### Lines and comments
+
+- A script is UTF-8 text. Lines end with a line feed or a carriage return plus line feed.
+- A blank line is ignored. A line with only spaces and tabs is blank.
+- `#` starts a comment, either as the first non-blank character of a line or after a command. A `#` inside a quoted string does not start a comment.
+- The JSON Lines loader also skips `//` comment lines. The text format does not: only `#` starts a comment, so there is one way to do it.
+- A command never spans lines. A long line stays long. Continuation lines are not supported (see Settled question 4).
+
+### Whitespace
+
+Spaces and tabs separate tokens. The amount does not matter. Inside `[...]`, `(...)`, and `{...}` whitespace around commas and brackets is optional. The comparison operators `==`, `!=`, `<=`, `>=`, `<`, and `>` always need whitespace on both sides. `expect hp>=3` is an error; write `expect hp >= 3`.
+
+### Tokens
+
+| Token | Form | Notes |
+| --- | --- | --- |
+| Bare word | letters, digits, `_`, `-`, `.`, `/`, `:`, `\` after the first character, starting with a letter or `_` | A string with no quotes: `Space`, `Left`, `started`, `button_is_green`. Case matters. |
+| Quoted string | `"..."` | Any text. Needed for spaces, an empty string, `#`, or anything that is not a bare word. |
+| Integer | `42`, `-7` | Optional leading `-`. No `+`, no thousands separators. |
+| Float | `0.5`, `-3.25`, `1e3` | Needs digits on both sides of the point: `.5` and `5.` are errors. |
+| Boolean | `true`, `false` | Lowercase only. |
+| Null | `null` | Lowercase only. |
+| Duration | `5s`, `250ms`, `1.5s` | A number followed at once by `s` or `ms`. See below. |
+| List | `[a, b, c]` | JSON brackets, commas between items. Items can be any value. |
+| Object | `{"key": value}` | Raw JSON object, parsed as JSON. See below. |
+| Call | `word(key=value, ...)` | A target or a check with arguments. |
+
+### Quoted strings and escapes
+
+A quoted string ends at the next unescaped `"`. The escapes are exactly the JSON ones: `\"`, `\\`, `\/`, `\n`, `\r`, `\t`, `\b`, `\f`, and `\uXXXX`. Any other backslash sequence is an error. A raw line break inside quotes is an error, since a command never spans lines.
+
+### Bare words and where they become something else
+
+A bare word is a string unless the field's type says otherwise. `true`, `false`, and `null` are never strings when bare; write `"true"` to get the text. A word that parses as a number is a number, so `type_text 123` types the number as text `123` because that field is a string, while `expect build == 007` is an error (leading zeros are rejected, quote it as `"007"`).
+
+The type of the field decides what a number or word becomes. When a string field receives an integer or float token, the original source text is used (`type_text 42` types `42`). When a number field receives a bare word, it is an error.
+
+### Objects
+
+Raw JSON object literals `{...}` are allowed as a value anywhere a value is allowed. They are parsed with the JSON rules (double-quoted keys, JSON escapes) and may span only one line. Their main uses are `remote` params and check arguments that need nesting, which `word(key=value)` cannot express. They are allowed everywhere; see Settled question 1.
+
+### Durations
+
+A duration token (`5s`, `250ms`) is accepted only where the field is a time in seconds or milliseconds. Elsewhere it is an error.
+
+| Field | Unit of the JSON number | Duration accepted | Conversion |
+| --- | --- | --- | --- |
+| `wait_seconds` `seconds` | seconds, `f32` | `5s`, `250ms` | `250ms` becomes `0.25` |
+| `wait_until_drawn` `timeout_seconds` | seconds, `f32` | `30s`, `500ms` | `500ms` becomes `0.5` |
+| `time_fixed_step` `milliseconds` | milliseconds, `f64` | `16ms`, `0.016s` | `0.016s` becomes `16.0` |
+
+A plain number in these fields is allowed and means the field's own unit, exactly as in JSON: `wait_seconds 5` equals `wait_seconds 5s`. Frame counts are never durations. Conversion is plain division or multiplication by 1000 in `f64`, then narrowed to the field type; a result that falls outside the field's rules (for example `timeout_seconds` of `0s`) is rejected by the same check JSON uses.
+
+## 4. Value grammar (F1)
+
+### Positions
+
+A position slot is any of: `at` (on `mouse_move`, `click`, `touch`) and `from` and `to` (on `drag` and `touch_drag`).
+
+| Text | Meaning | JSON |
+| --- | --- | --- |
+| `[140, 80]` | Pixel position, logical pixels | `{"x":140,"y":80}` for `click`, `mouse_move`, `touch`; `[140,80]` for `from` and `to` |
+| `"Start"` | Entity with `Name` "Start", its center. Needs the built-in `Name` target (future todo "Add built-in Name targets") | `{"target":"name","name":"Start"}` for an `at`, `from`, or `to` slot (provisional, see Settled question 2) |
+| `cell(column=3, row=5)` | Game-registered target `cell` with arguments | `{"target":"cell","column":3,"row":5}` |
+| `cell` | Target with no arguments (bare word in a position slot) | `{"target":"cell"}` |
+
+Dependency: the `"Quoted text"` position form cannot work until the todo "Add built-in Name targets" lands. Until then the parser may accept the syntax but the run reports "no target named name is registered" through the normal target failure. Pixel and `word(...)` forms need nothing new.
+
+Because JSON has two spellings for a pixel position (`x` and `y` keys on `click`, `mouse_move`, and `touch`; an `[x, y]` array on `drag` and `touch_drag`), the text format has one: `[x, y]`. The parser fills `x` and `y` for the first group and the array for the second. The JSON rule "exactly one of `at` or `x` and `y`" holds automatically, because there is one slot.
+
+### Call form
+
+`word(key=value, key=value)` is a name plus named arguments. The keys become a JSON object. Order is kept as written. Empty parentheses `word()` equal the bare `word`. Values inside a call are the same values as everywhere else: numbers, bare words, quoted strings, booleans, null, lists, and objects. Nested calls are not allowed (a call inside a call is an error; use a raw object).
+
+For a position, the word is the `target` name and the arguments are flattened beside it, because `DriverTarget` flattens its arguments. The key `target` inside parentheses is an error, since the JSON format reserves it.
+
+For a check, the word is the `check` name and the arguments become the `arguments` object.
+
+### Entities by name inside arguments
+
+The built-in `entity_named` lookup replaces `{"entity_named":"Square"}` with the entity ID right before the command runs, at any depth in `remote` params, check arguments, and target arguments. In text, write the raw object:
+
+```
+expect entity_name(entity={"entity_named": "square"}) == "square"
+click entity_center(entity={"entity_named": "button"})
+```
+
+A shorter sugar for this is possible; see Settled question 3. It is not part of this version.
+
+### Values in `name=value` fields
+
+Optional fields use the same values: `frames=30`, `button=Right`, `hold_frames=3`, `text="a"`, `cursor=[0, 2]`, `params={"resource": "game::Score"}`.
+
+## 5. The 51 commands (E1)
+
+Rules for every table:
+
+- Positional fields come first, in the listed order. Each is required unless marked optional.
+- Any field, positional or optional, may also be written as `name=value`. This lets a writer skip a middle field. A field is never given twice.
+- Optional fields are `name=value` with the exact JSON field name.
+- Key names are Bevy `KeyCode` names (`KeyA`, `Digit1`, `Space`, `Enter`, `ArrowLeft`, `ShiftLeft`). Mouse buttons are `Left`, `Right`, `Middle` (the JSON spelling). Gamepad buttons and axes are snake_case (`south`, `d_pad_up`, `left_stick_x`). Touch phases are snake_case (`started`, `moved`, `ended`, `canceled`). Scroll units are `line` and `pixel`.
+- Defaults are the JSON defaults. A missing optional field behaves as a missing JSON key.
+
+### Keyboard
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `key_down` | `key` | `text` | `key_down ShiftLeft` | `{"command":"key_down","key":"ShiftLeft"}` |
+| `key_up` | `key` | | `key_up ShiftLeft` | `{"command":"key_up","key":"ShiftLeft"}` |
+| `key_tap` | `key` | `text`, `hold_frames` (default 1) | `key_tap Space hold_frames=3` | `{"command":"key_tap","key":"Space","hold_frames":3}` |
+| `type_text` | `text` | | `type_text "Hero 1"` | `{"command":"type_text","text":"Hero 1"}` |
+
+### Mouse
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `mouse_move` | position | | `mouse_move [10, 20]` | `{"command":"mouse_move","x":10,"y":20}` |
+| `mouse_down` | | `button` (default `Left`) | `mouse_down button=Right` | `{"command":"mouse_down","button":"Right"}` |
+| `mouse_up` | | `button` | `mouse_up` | `{"command":"mouse_up"}` |
+| `click` | position (optional) | `button` | `click cell(column=3, row=5)` | `{"command":"click","at":{"target":"cell","column":3,"row":5}}` |
+| `drag` | `from`, `to` | `button`, `frames` (default 10) | `drag [10, 20] [200, 20] frames=30 button=Right` | `{"command":"drag","from":[10,20],"to":[200,20],"button":"Right","frames":30}` |
+| `scroll` | `x`, `y` (both optional, default 0) | `unit` (default `line`) | `scroll 0 -3 unit=pixel` | `{"command":"scroll","x":0,"y":-3,"unit":"pixel"}` |
+
+`click` with no position clicks where the cursor is, as JSON does with no `at`, `x`, or `y`. `scroll y=-3` skips `x`.
+
+### Touch and gestures
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `touch` | `phase`, position | `id` (default 0) | `touch started [5, 6] id=1` | `{"command":"touch","phase":"started","x":5,"y":6,"id":1}` |
+| `touch_drag` | `from`, `to` | `id`, `frames` (default 10) | `touch_drag [0, 0] [90, 90] frames=20` | `{"command":"touch_drag","from":[0,0],"to":[90,90],"frames":20}` |
+| `pinch` | `delta` | | `pinch 0.5` | `{"command":"pinch","delta":0.5}` |
+| `rotate` | `delta` | | `rotate -0.25` | `{"command":"rotate","delta":-0.25}` |
+| `pan` | `x`, `y` | | `pan 10 -4` | `{"command":"pan","x":10,"y":-4}` |
+| `double_tap` | | | `double_tap` | `{"command":"double_tap"}` |
+
+### Gamepad
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `gamepad_connect` | `gamepad` | | `gamepad_connect 0` | `{"command":"gamepad_connect","gamepad":0}` |
+| `gamepad_disconnect` | `gamepad` | | `gamepad_disconnect 0` | `{"command":"gamepad_disconnect","gamepad":0}` |
+| `gamepad_button` | `gamepad`, `button`, `value` | | `gamepad_button 0 south 1.0` | `{"command":"gamepad_button","gamepad":0,"button":"south","value":1.0}` |
+| `gamepad_axis` | `gamepad`, `axis`, `value` | | `gamepad_axis 0 left_stick_x -0.5` | `{"command":"gamepad_axis","gamepad":0,"axis":"left_stick_x","value":-0.5}` |
+
+### Waiting
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `wait_frames` | `frames` | | `wait_frames 120` | `{"command":"wait_frames","frames":120}` |
+| `wait_seconds` | `seconds` (number or duration) | | `wait_seconds 250ms` | `{"command":"wait_seconds","seconds":0.25}` |
+| `wait_until_drawn` | | `timeout_seconds` (default 60, number or duration), `settle_frames` (default 3) | `wait_until_drawn timeout_seconds=30s` | `{"command":"wait_until_drawn","timeout_seconds":30.0}` |
+
+### Window
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `screenshot` | `path` | | `screenshot shots/menu.png` | `{"command":"screenshot","path":"shots/menu.png"}` |
+| `window_minimize` | | | `window_minimize` | `{"command":"window_minimize"}` |
+| `window_restore` | | | `window_restore` | `{"command":"window_restore"}` |
+| `focus` | `focused` | | `focus false` | `{"command":"focus","focused":false}` |
+| `resize` | `width`, `height` | | `resize 800 600` | `{"command":"resize","width":800,"height":600}` |
+
+A path with a space, `#`, or a character outside the bare-word set must be quoted. `shots/menu.png` is a bare word because `/` and `.` are allowed in bare words.
+
+### Files and IME
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `file_hover` | `path` | | `file_hover "my save.json"` | `{"command":"file_hover","path":"my save.json"}` |
+| `file_drop` | `path` | | `file_drop saves/a.json` | `{"command":"file_drop","path":"saves/a.json"}` |
+| `file_hover_cancel` | | | `file_hover_cancel` | `{"command":"file_hover_cancel"}` |
+| `ime_enable` | | | `ime_enable` | `{"command":"ime_enable"}` |
+| `ime_preedit` | `text` | `cursor` (list of two byte offsets, or `null`) | `ime_preedit "ni" cursor=[0, 2]` | `{"command":"ime_preedit","text":"ni","cursor":[0,2]}` |
+| `ime_commit` | `text` | | `ime_commit "你"` | `{"command":"ime_commit","text":"你"}` |
+| `ime_disable` | | | `ime_disable` | `{"command":"ime_disable"}` |
+
+### Clipboard
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `clipboard_set` | `text` | | `clipboard_set "pasted text"` | `{"command":"clipboard_set","text":"pasted text"}` |
+| `clipboard_restore` | | | `clipboard_restore` | `{"command":"clipboard_restore"}` |
+
+### Control
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `real_input` | `blocked` | | `real_input true` | `{"command":"real_input","blocked":true}` |
+| `release_all` | | | `release_all` | `{"command":"release_all"}` |
+| `quit` | | | `quit` | `{"command":"quit"}` |
+| `set_seed` | `seed` | | `set_seed 42` | `{"command":"set_seed","seed":42}` |
+
+### Time
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `time_pause` | | | `time_pause` | `{"command":"time_pause"}` |
+| `time_resume` | | | `time_resume` | `{"command":"time_resume"}` |
+| `time_speed` | `factor` | | `time_speed 2.0` | `{"command":"time_speed","factor":2.0}` |
+| `time_fixed_step` | `milliseconds` (number or duration) | | `time_fixed_step 16ms` | `{"command":"time_fixed_step","milliseconds":16.0}` |
+| `time_real` | | | `time_real` | `{"command":"time_real"}` |
+| `step_frames` | `frames` | | `step_frames 120` | `{"command":"step_frames","frames":120}` |
+
+### State
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `save_state` | `path` | | `save_state saves/before_bug.ron` | `{"command":"save_state","path":"saves/before_bug.ron"}` |
+| `load_state` | `path` | | `load_state saves/before_bug.ron` | `{"command":"load_state","path":"saves/before_bug.ron"}` |
+
+### Checks
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `expect` | check (bare word or call), then at most one comparison | none (the comparison replaces `equals` and its siblings) | `expect item_count(kind=Sword) == 2` | `{"command":"expect","check":"item_count","arguments":{"kind":"Sword"},"equals":2}` |
+
+Section 6 covers `expect` in full.
+
+### Remote
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `remote` | `method` | `params` (any value, normally an object) | `remote world.mutate_resources params={"resource": "game::Score", "path": ".points", "value": 7}` | `{"command":"remote","method":"world.mutate_resources","params":{"resource":"game::Score","path":".points","value":7}}` |
+
+`world.mutate_resources` is a bare word because `.` is allowed. A method that is not a bare word is quoted. The JSON rules still apply: the method must not be empty or start with `drive/`.
+
+## 6. `expect` and comparisons (G1)
+
+Grammar:
+
+```
+expect CHECK [COMPARISON]
+
+CHECK      = word | word(key=value, ...)
+COMPARISON = == VALUE | != VALUE | < NUMBER | <= NUMBER | > NUMBER | >= NUMBER
+           | within NUMBER of VALUE
+```
+
+| Text | JSON keys added to the `expect` object |
+| --- | --- |
+| `expect player_hp` | none (passes on any returned value) |
+| `expect player_hp >= 3` | `"at_least":3` |
+| `expect player_hp > 3` | `"greater_than":3` |
+| `expect player_hp <= 3` | `"at_most":3` |
+| `expect player_hp < 3` | `"less_than":3` |
+| `expect state == Playing` | `"equals":"Playing"` |
+| `expect state != Menu` | `"not_equals":"Menu"` |
+| `expect player_pos within 0.5 of [14, 3.25]` | `"equals":[14,3.25],"within":0.5` |
+| `expect cursor == null` | `"equals":null` |
+
+These JSON keys (`equals`, `not_equals`, `less_than`, `at_most`, `greater_than`, `at_least`, `within`) are being added to the JSON format in parallel. The text format depends on them. `equals` already exists.
+
+Rules:
+
+- Exactly one comparison per line. Two comparisons, or a comparison and `within` together, are an error: `expect hp >= 3 <= 9` fails to parse. Use two lines for a range.
+- Ordering comparisons (`<`, `<=`, `>`, `>=`) work on numbers only. The returned value and the right-hand side must both be numbers; otherwise the check fails with a type message.
+- `within N of X` means `equals=X, within=N`. It is the straight-line distance: on one number it is the absolute difference; on number lists of equal length it is the Euclidean distance. Lists of different lengths, or non-numbers, fail. `N` must be a number zero or greater.
+- `==` and `!=` compare numbers by numeric value and everything else exactly, as `equals` does today. `== null` expects null.
+- A bare `expect name` passes on any returned value, as JSON does without `equals`.
+- The right-hand side of `==`, `!=`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
+
+Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. The text format adds the script line and its original text in front. Examples of what the status `errors` list would show:
+
+```
+line 14: expect player_hp >= 3: expected at least 3, got 2
+line 15: expect item_count(kind=Sword) == 2: expected 2, got 1
+line 16: expect player_pos within 0.5 of [14, 3.25]: expected within 0.5 of [14, 3.25], got [14.9, 3.25] (distance 0.9)
+line 17: expect state != Menu: expected not "Menu", got "Menu"
+```
+
+A non-number on the right of `<`, `<=`, `>`, or `>=` is a parse error (section 7), not a check failure.
+
+The failing line is shown in its original text form. When the command came from a client over JSON, the message uses the JSON form.
+
+## 7. Errors
+
+A script is parsed completely before anything runs, as JSON Lines is today. The first bad line stops loading. Nothing runs, and the process exits with code 2 (`SCRIPT_NOT_RUN_EXIT_CODE`, the same code as an unreadable or invalid JSONL script). Code 1 stays for a failed check or target.
+
+A parse error reports the file, line, column, what was found, and what was expected. The column is one-based and counts characters, not bytes. It is omitted only if the error concerns the whole line.
+
+Format:
+
+```
+script tests/drive/menu.drive line 7 column 12: expected a duration or number, found "soon"
+```
+
+Examples:
+
+```
+script a.drive line 3 column 1: unknown command "key_tapp"; did you mean "key_tap"?
+script a.drive line 4 column 13: key_tap needs a key such as KeyA or Space after the command
+script a.drive line 5 column 18: unknown field "hold_frame" for key_tap; fields are key, text, hold_frames
+script a.drive line 6 column 20: expected a number for "frames", found bare word "ten"
+script a.drive line 8 column 9: unterminated string, a quote opened here has no closing quote on this line
+script a.drive line 9 column 22: expect takes one comparison; found a second one "<=" here
+script a.drive line 10 column 7: a duration like 5s is not accepted for "frames"
+script a.drive line 11 column 1: .drive files hold one command per line; found text after the command at column 30
+```
+
+Rules:
+
+- Value errors that JSON already checks (unknown key name, a frame count of 0, `x` without `y`) use the existing messages after the line and column prefix. The text format adds only syntax errors.
+- Unknown command and unknown field messages list the valid names and may suggest the closest one.
+- A missing script file or unreadable file keeps the existing `cannot read file` message and exit code 2.
+- `Display` for the loader error prints the path as given.
+
+## 8. Worked example
+
+Caller task S1, menu flow regression test, with `Name`-based targets (G2) and a state check. The `state` check and `Playing` value are game-registered.
+
+`tests/drive/menu.drive`:
+
+```
+# Menu flow regression test (caller task S1).
+set_seed 42
+wait_until_drawn timeout_seconds=30s
+
+click "New Game"                 # needs the built-in Name target
+wait_frames 5
+click "Hero name"
+type_text "Aria"
+key_tap Enter
+wait_frames 10
+
+expect state == Playing
+expect hero_name == "Aria"
+expect player_hp >= 3
+expect player_pos within 0.5 of [14, 3.25]
+
+drag cell(column=1, row=1) cell(column=4, row=1) frames=20
+expect item_count(kind=Sword) == 0
+
+screenshot shots/menu_after.png
+quit
+```
+
+The same script as JSON Lines, `tests/drive/menu.jsonl`:
+
+```
+{"command":"set_seed","seed":42}
+{"command":"wait_until_drawn","timeout_seconds":30.0}
+{"command":"click","at":{"target":"name","name":"New Game"}}
+{"command":"wait_frames","frames":5}
+{"command":"click","at":{"target":"name","name":"Hero name"}}
+{"command":"type_text","text":"Aria"}
+{"command":"key_tap","key":"Enter"}
+{"command":"wait_frames","frames":10}
+{"command":"expect","check":"state","equals":"Playing"}
+{"command":"expect","check":"hero_name","equals":"Aria"}
+{"command":"expect","check":"player_hp","at_least":3}
+{"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}
+{"command":"drag","from":{"target":"cell","column":1,"row":1},"to":{"target":"cell","column":4,"row":1},"frames":20}
+{"command":"expect","check":"item_count","arguments":{"kind":"Sword"},"equals":0}
+{"command":"screenshot","path":"shots/menu_after.png"}
+{"command":"quit"}
+```
+
+The JSON version loses the comments and the blank-line grouping, and needs about a third more characters.
+
+## 9. Out of scope
+
+- Labels, jumps, and loops. There is no flow control.
+- "Always" steps, cleanup steps that run after a failure.
+- Stop on first failed check. Scripts keep running and `quit` sets the exit code, as today.
+- Includes, imports, and macros. One file is one script.
+- Variables and arithmetic.
+- Sending `.drive` text over BRP. Clients keep using `drive/*` JSON. A later `drive/script` method that takes text is possible but not part of this spec.
+- Changing the JSON format, except the comparison keys already being added.
+- Auto-converting between `.drive` and `.jsonl`. A converter tool is a possible later todo.
+
+## 10. Settled questions
+
+The user accepted the recommendation in each item below on 2026-11-30. Each item keeps its options as a record of what was considered.
+
+1. Raw JSON objects as values. Options: (a) allow `{...}` anywhere a value is allowed; (b) allow it only for `params` and call arguments; (c) never, use calls only. Chosen: (a). Reason: `remote` params are often nested (`world.mutate_components`), and a one-line escape hatch to JSON avoids growing a second nested syntax.
+2. JSON for the `"Name"` position. The decision says `"Quoted text"` is an entity by `Name` and depends on a future "Add built-in Name targets" todo, but not how that target is spelled in JSON. I wrote `{"target":"name","name":"Start"}` as a placeholder. Options: that; or `{"entity_named":"Start"}` as the target itself. Chosen: whichever the Name-target todo chooses, with the text form unchanged.
+3. Sugar for entities by name inside arguments. Options: (a) none, use `{"entity_named":"x"}`; (b) `@"x"` expands to that object; (c) `entity("x")`. Chosen: (a) now and revisit after seeing real scripts, since quoted text must stay a plain string in arguments.
+4. Line continuation. Options: none (long lines stay long); trailing `\`; allow a call or list to span lines inside brackets. Chosen: none for this version, because one command per line keeps error line numbers and diffs simple.
+5. Bare word set. I allow `/`, `.`, `:`, `-`, and `\` so paths and method names need no quotes. A Windows path with spaces still needs quotes. Option: narrower set (only `_ - .`) with quotes for paths. Chosen: the wider set, since `screenshot shots/a.png` is the most common line.
+6. Case of scroll units and touch phases. JSON uses snake_case for these and `Left`, `Right`, `Middle` for buttons. I copied JSON exactly. Option: accept any case in text. Chosen: exact JSON spelling, with a "did you mean" hint on a near miss.
+7. Position given by name: `x=` and `y=` keys. I removed them in text (only `[x, y]`). Option: also accept `x=10 y=20`. Chosen: not accepting, to keep one spelling.
+8. Settled: `touch` needs a position in text, because the JSON loader requires `at` or `x` and `y` for every phase (`position_problem` in `src/commands.rs`).
+9. Failure messages show the text line. This needs each command to keep its source line and original text, a small addition to the parsed form. Option: show only line numbers. Chosen: showing the text.
+10. Two extra tokens not in the decisions: the `within` word and `of` word are reserved after `expect CHECK`. A check named `within` therefore needs parentheses, `within()`. Chosen: accepting this edge case.
+11. Duration suffixes. I allow only `s` and `ms`. Options: also `m` and `min`. Chosen: no, since `wait_until_drawn` caps at 3600 seconds and long waits are rare.
+12. Whether `.drive` files may also hold `//` comments for parity with `.jsonl`. Chosen: `#` only.
