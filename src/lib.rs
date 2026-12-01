@@ -19,8 +19,8 @@
 //! no `In` or `In<T>` with a deserializable `T`, and returns a serializable value or bevy's
 //! `Result<T>`. Then write `{"command":"expect","check":"name",
 //! "arguments":<optional>,"equals":<optional>}` in the script or in `drive/send`. Instead of
-//! `equals`, one of `not_equals`, `less_than`, `at_most`, `greater_than`, or `at_least` compares
-//! the returned value, and `"equals":[14,3.25],"within":0.5` accepts values within that
+//! `equals`, one of `not_equals`, `contains`, `less_than`, `at_most`, `greater_than`, or
+//! `at_least` compares the returned value, and `"equals":[14,3.25],"within":0.5` accepts values within that
 //! straight-line distance. Each result lands in
 //! the `checks` list of `drive/status`, every failure also adds an entry to `errors` and counts
 //! in `checks_failed`, and a `quit` exits with code 1 when `checks_failed` is above 0.

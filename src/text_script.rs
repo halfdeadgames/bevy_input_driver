@@ -24,6 +24,7 @@ const ATOM_STOPS: &str = ",()[]{}\"=<>!#";
 const BARE_WORD_EXTRAS: &str = "_-./:\\";
 const POSITION_FIELD: &str = "at";
 const WITHIN_WORD: &str = "within";
+const CONTAINS_WORD: &str = "contains";
 const OF_WORD: &str = "of";
 const ALWAYS_WORD: &str = "always";
 const INVALID_STRING: &str = "invalid quoted string: the escapes are \\\" \\\\ \\/ \\b \\f \\n \\r \\t \
@@ -1384,7 +1385,8 @@ impl LineParser {
             };
             let column = self.cursor.column();
             let is_operator = COMPARISON_CHARACTERS.contains(first);
-            if is_operator || self.cursor.peek_atom() == WITHIN_WORD {
+            let word = self.cursor.peek_atom();
+            if is_operator || word == WITHIN_WORD || word == CONTAINS_WORD {
                 let token = if is_operator {
                     self.cursor.read_operator()
                 } else {
@@ -1411,8 +1413,8 @@ impl LineParser {
                 return Err(fail(
                     column,
                     format!(
-                        "expected a comparison (==, !=, <, <=, >, >=, or within N of VALUE) \
-                         after the check, found \"{found}\""
+                        "expected a comparison (==, !=, <, <=, >, >=, contains VALUE, \
+                         or within N of VALUE) after the check, found \"{found}\""
                     ),
                 ));
             }
@@ -1460,14 +1462,15 @@ impl LineParser {
             ">" => "greater_than",
             ">=" => "at_least",
             WITHIN_WORD => return self.parse_within(),
+            CONTAINS_WORD => "contains",
             _ => {
                 return Err(fail(
                     column,
-                    format!("unknown comparison \"{token}\"; use ==, !=, <, <=, >, or >="),
+                    format!("unknown comparison \"{token}\"; use ==, !=, <, <=, >, >=, contains, or within"),
                 ));
             }
         };
-        let value = if matches!(token, "==" | "!=") {
+        let value = if matches!(token, "==" | "!=" | CONTAINS_WORD) {
             self.require_value_after(token)?;
             let item = self.cursor.parse_value_item()?;
             convert_value(&item, Kind::Any, key)?
@@ -2091,6 +2094,14 @@ mod tests {
                 r#"{"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}"#,
             ),
             (
+                "expect last_message contains \"Bought\"",
+                r#"{"command":"expect","check":"last_message","contains":"Bought"}"#,
+            ),
+            (
+                "expect items contains 3",
+                r#"{"command":"expect","check":"items","contains":3}"#,
+            ),
+            (
                 "expect cursor == null",
                 r#"{"command":"expect","check":"cursor","equals":null}"#,
             ),
@@ -2131,6 +2142,36 @@ mod tests {
                 r#"{"command":"wait_until","check":"hp","at_least":3,"timeout_seconds":0.5}"#
             )
             .expect("json")
+        );
+    }
+
+    #[test]
+    fn wait_until_takes_contains() {
+        assert_eq!(
+            parse("wait_until last_message contains \"Bought\" timeout_seconds=2"),
+            parse_command_text(
+                r#"{"command":"wait_until","check":"last_message","contains":"Bought","timeout_seconds":2}"#
+            )
+            .expect("json")
+        );
+    }
+
+    #[test]
+    fn contains_cannot_combine_with_another_comparison() {
+        assert!(
+            parse_error("expect hp contains 1 == 3")
+                .message
+                .contains("second one")
+        );
+        assert!(
+            parse_error("expect hp == 3 contains 1")
+                .message
+                .contains("second one")
+        );
+        assert!(
+            parse_error("expect hp contains")
+                .message
+                .contains("expected a value after \"contains\"")
         );
     }
 

@@ -14,6 +14,9 @@ pub enum Comparison {
     Equals(Value),
     /// The value does not equal this one, by the same rule as [`Comparison::Equals`].
     NotEquals(Value),
+    /// The value is text that contains this text, or a list with an item that equals this value
+    /// by the same rule as [`Comparison::Equals`]. Text matches case-sensitively.
+    Contains(Value),
     /// The value is a number below this bound. Numbers compare as `f64`, so integers above 2^53
     /// may round (`Equals` and `NotEquals` compare integers exactly).
     LessThan(f64),
@@ -40,6 +43,7 @@ impl fmt::Display for Comparison {
         match self {
             Self::Equals(expected) => write!(formatter, "{expected}"),
             Self::NotEquals(expected) => write!(formatter, "not {expected}"),
+            Self::Contains(wanted) => write!(formatter, "contains {wanted}"),
             Self::LessThan(bound) => write!(formatter, "less than {bound}"),
             Self::AtMost(bound) => write!(formatter, "at most {bound}"),
             Self::GreaterThan(bound) => write!(formatter, "greater than {bound}"),
@@ -63,6 +67,7 @@ impl Comparison {
         let outcome = match self {
             Self::Equals(expected) => judge_plain(json_values_equal(expected, actual)),
             Self::NotEquals(expected) => judge_plain(!json_values_equal(expected, actual)),
+            Self::Contains(wanted) => judge_contains(wanted, actual),
             Self::LessThan(bound) => judge_ordering(actual, *bound, &[Ordering::Less]),
             Self::AtMost(bound) => {
                 judge_ordering(actual, *bound, &[Ordering::Less, Ordering::Equal])
@@ -87,6 +92,36 @@ impl Comparison {
 // match.
 fn judge_plain(passed: bool) -> Result<(), Option<String>> {
     if passed { Ok(()) } else { Err(None) }
+}
+
+fn judge_contains(wanted: &Value, actual: &Value) -> Result<(), Option<String>> {
+    match actual {
+        Value::String(text) => match wanted {
+            Value::String(part) => judge_plain(text.contains(part.as_str())),
+            _ => Err(Some(format!(
+                "contains on text needs text to look for; got {}",
+                describe_kind(wanted)
+            ))),
+        },
+        Value::Array(items) => {
+            judge_plain(items.iter().any(|item| json_values_equal(wanted, item)))
+        }
+        _ => Err(Some(format!(
+            "contains needs text or a list; got {}",
+            describe_kind(actual)
+        ))),
+    }
+}
+
+fn describe_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "true or false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
 }
 
 fn judge_ordering(actual: &Value, bound: f64, accepted: &[Ordering]) -> Result<(), Option<String>> {
@@ -165,6 +200,8 @@ pub struct ComparisonKeys {
     pub equals: Option<Value>,
     /// The `not_equals` key.
     pub not_equals: Option<Value>,
+    /// The `contains` key.
+    pub contains: Option<Value>,
     /// The `less_than` key.
     pub less_than: Option<f64>,
     /// The `at_most` key.
@@ -191,6 +228,7 @@ impl ComparisonKeys {
                 "not_equals",
                 self.not_equals.clone().map(Comparison::NotEquals),
             ),
+            ("contains", self.contains.clone().map(Comparison::Contains)),
             ("less_than", self.less_than.map(Comparison::LessThan)),
             ("at_most", self.at_most.map(Comparison::AtMost)),
             (
@@ -256,6 +294,78 @@ mod tests {
             failure(&Comparison::NotEquals(Value::Null), &Value::Null),
             "expected not null, got null"
         );
+    }
+
+    #[test]
+    fn contains_looks_for_text_in_text() {
+        let comparison = Comparison::Contains(json!("Bought"));
+        assert_eq!(comparison.judge(&json!("Bought a sword")), Ok(()));
+        assert_eq!(
+            failure(&comparison, &json!("bought a sword")),
+            "expected contains \"Bought\", got \"bought a sword\""
+        );
+        assert_eq!(Comparison::Contains(json!("")).judge(&json!("x")), Ok(()));
+    }
+
+    #[test]
+    fn contains_on_text_needs_text_to_look_for() {
+        let message = failure(&Comparison::Contains(json!(5)), &json!("a5"));
+        assert!(message.contains("contains on text needs text to look for; got a number"));
+    }
+
+    #[test]
+    fn contains_looks_for_an_item_in_a_list() {
+        let items = json!(["axe", 2, [1, 2]]);
+        assert_eq!(Comparison::Contains(json!("axe")).judge(&items), Ok(()));
+        assert_eq!(Comparison::Contains(json!(2.0)).judge(&items), Ok(()));
+        assert_eq!(Comparison::Contains(json!([1, 2])).judge(&items), Ok(()));
+        assert_eq!(
+            failure(&Comparison::Contains(json!("ax")), &items),
+            "expected contains \"ax\", got [\"axe\",2,[1,2]]"
+        );
+        assert!(Comparison::Contains(json!(1)).judge(&json!([])).is_err());
+    }
+
+    #[test]
+    fn contains_rejects_other_kinds() {
+        let wanted = Comparison::Contains(json!("a"));
+        for (actual, kind) in [
+            (json!(3), "a number"),
+            (json!({"a": 1}), "an object"),
+            (json!(true), "true or false"),
+            (Value::Null, "null"),
+        ] {
+            let message = failure(&wanted, &actual);
+            assert!(
+                message.contains(&format!("contains needs text or a list; got {kind}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_give_contains_and_reject_it_with_another_comparison() {
+        let contains = ComparisonKeys {
+            contains: Some(json!("x")),
+            ..keys()
+        };
+        assert_eq!(
+            contains.comparison(),
+            Ok(Some(Comparison::Contains(json!("x"))))
+        );
+        let both = ComparisonKeys {
+            contains: Some(json!("x")),
+            equals: Some(json!("x")),
+            ..keys()
+        };
+        let message = both.comparison().expect_err("two comparisons");
+        assert!(message.contains("`equals`") && message.contains("`contains`"));
+        let with_within = ComparisonKeys {
+            contains: Some(json!(1)),
+            within: Some(1.0),
+            ..keys()
+        };
+        assert!(with_within.comparison().is_err());
     }
 
     #[test]

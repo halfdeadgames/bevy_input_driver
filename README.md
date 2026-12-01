@@ -76,7 +76,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `real_input` | `{"command":"real_input","blocked":false}` (`blocked` is required; see [Blocking real input](#blocking-real-input)) |
 | `release_all` | `{"command":"release_all"}` |
 | `quit` | `{"command":"quit"}` (exit code 1 if any command failed, otherwise 0; a launch script also quits by itself when it ends, see [Exit codes](#exit-codes)) |
-| `expect` | `{"command":"expect","check":"score","arguments":{"player":1},"equals":5}` (runs your registered check; `arguments` and the comparison are optional, and `not_equals`, `less_than`, `at_most`, `greater_than`, `at_least`, and `within` can replace or extend `equals`; see [Checks](#checks); `hovered_entities` is built in) |
+| `expect` | `{"command":"expect","check":"score","arguments":{"player":1},"equals":5}` (runs your registered check; `arguments` and the comparison are optional, and `not_equals`, `contains`, `less_than`, `at_most`, `greater_than`, `at_least`, and `within` can replace or extend `equals`; see [Checks](#checks); `hovered_entities` is built in) |
 | `log` | `{"command":"log","text":"player ended at {player_position}"}` (writes a note with each `{check}` replaced by that check's value; see [Log notes](#log-notes)) |
 | `set_seed` | `{"command":"set_seed","seed":42}` (sets `DriverSeed`) |
 | `time_pause` / `time_resume` | `{"command":"time_pause"}` (pauses or resumes `Time<Virtual>`) |
@@ -318,6 +318,7 @@ Give at most one comparison key per `expect`; with none, any returned value pass
 | --- | --- | --- |
 | `equals` | equals it (numbers match by value, so `5` equals `5.0`, at any depth inside arrays and objects; everything else must match exactly; `"equals": null` expects null) | `expected 5, got 3` |
 | `not_equals` | does not equal it, by the same rule (`"not_equals": null` is allowed) | `expected not 0, got 0` |
+| `contains` | is text with this text inside it (case-sensitive), or a list with an item that equals it by the same rule as `equals`; any other value fails | `expected contains "Bought", got "Sold"` |
 | `less_than`, `at_most`, `greater_than`, `at_least` | is a number that is below, at or below, above, or at or above the number given | `expected at least 3, got 2` |
 | `within` (only together with `equals`) | is at most this straight-line distance from `equals`: for one number, the difference; for equal-length lists of numbers, the square root of the summed squared differences | `expected within 0.5 of [14,3.25], got [14.9,3.25] (distance 0.9)` |
 
@@ -327,6 +328,7 @@ The ordering keys need numbers on both sides: a bound that is not a number is a 
 {"command":"expect","check":"player_hp","at_least":3}
 {"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}
 {"command":"expect","check":"enemy_count","not_equals":0}
+{"command":"expect","check":"last_message","contains":"Bought"}
 ```
 
 Each result is added to `checks` in `drive/status` with `check`, `passed`, `value` (the value the check returned, if any), and `message` (why it failed, at most 1000 characters, such as `expected 5, got 3`). A failure is also recorded in `errors` as `expect <name>: <message>` (with the script line in front inside a script; see [Stopping on the first failure](#stopping-on-the-first-failure)) and adds 1 to `checks_failed`. By default the first failure stops the run; after `on_failure continue` the queue continues, so one run reports every failure. `drive/clear` does not reset `checks_failed`.

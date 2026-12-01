@@ -1,0 +1,12 @@
+# Self-checking test of the contains comparison for examples/driver_demo.rs. Run from the crate
+# folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_contains.drive --seed 42
+# Expected: every check passes and the process exits with code 0. Text checks look for a substring;
+# list checks look for an item.
+wait_until_drawn
+expect entity_name(entity={"entity_named": "square"}) contains "squ"
+expect square_top_left contains 400
+expect square_top_left contains 250.0
+wait_until entity_name(entity={"entity_named": "square"}) contains "quar" timeout_seconds=2
+wait_until square_top_left contains 400 timeout_seconds=2
+quit

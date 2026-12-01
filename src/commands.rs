@@ -582,8 +582,9 @@ pub enum DriverCommand {
     ///
     /// At most one comparison key may be given; with none, any returned value passes. Examples:
     /// `{"command":"expect","check":"player_hp","at_least":3}`,
-    /// `{"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}`, and
-    /// `{"command":"expect","check":"enemy_count","not_equals":0}`.
+    /// `{"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}`,
+    /// `{"command":"expect","check":"enemy_count","not_equals":0}`, and
+    /// `{"command":"expect","check":"last_message","contains":"Bought"}`.
     Expect {
         /// Name the check was registered under.
         check: String,
@@ -598,6 +599,10 @@ pub enum DriverCommand {
         /// allowed.
         #[serde(default, deserialize_with = "deserialize_present_value")]
         not_equals: Option<Value>,
+        /// The check must return text that contains this text, or a list with an item equal to
+        /// this value (compared like `equals`). Text matches case-sensitively.
+        #[serde(default, deserialize_with = "deserialize_present_value")]
+        contains: Option<Value>,
         /// The check must return a number below this one.
         #[serde(default, deserialize_with = "deserialize_present_number")]
         less_than: Option<f64>,
@@ -637,6 +642,9 @@ pub enum DriverCommand {
         /// Value the check must not return, as for `expect`.
         #[serde(default, deserialize_with = "deserialize_present_value")]
         not_equals: Option<Value>,
+        /// Text or list item the check must contain, as for `expect`.
+        #[serde(default, deserialize_with = "deserialize_present_value")]
+        contains: Option<Value>,
         /// The check must return a number below this one.
         #[serde(default, deserialize_with = "deserialize_present_number")]
         less_than: Option<f64>,
@@ -1155,6 +1163,7 @@ impl DriverCommand {
             Self::Expect {
                 equals,
                 not_equals,
+                contains,
                 less_than,
                 at_most,
                 greater_than,
@@ -1165,6 +1174,7 @@ impl DriverCommand {
             | Self::WaitUntil {
                 equals,
                 not_equals,
+                contains,
                 less_than,
                 at_most,
                 greater_than,
@@ -1174,6 +1184,7 @@ impl DriverCommand {
             } => ComparisonKeys {
                 equals: equals.clone(),
                 not_equals: not_equals.clone(),
+                contains: contains.clone(),
                 less_than: *less_than,
                 at_most: *at_most,
                 greater_than: *greater_than,
@@ -1926,6 +1937,7 @@ mod tests {
             arguments,
             equals,
             not_equals: None,
+            contains: None,
             less_than: None,
             at_most: None,
             greater_than: None,
@@ -2010,6 +2022,28 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_contains_key_and_keeps_it_exclusive() {
+        let wanted = Some(Comparison::Contains(serde_json::json!("Bought")));
+        assert_eq!(
+            parsed_comparison(r#"{"command":"expect","check":"a","contains":"Bought"}"#),
+            wanted
+        );
+        assert_eq!(
+            parsed_comparison(r#"{"command":"wait_until","check":"a","contains":"Bought"}"#),
+            wanted
+        );
+        for text in [
+            r#"{"command":"expect","check":"a","contains":"x","equals":"x"}"#,
+            r#"{"command":"expect","check":"a","contains":"x","within":1}"#,
+            r#"{"command":"wait_until","check":"a","contains":"x","at_least":1}"#,
+        ] {
+            let rejected = parse_command_text(text)
+                .map_or(true, |command| command.expect_comparison().is_err());
+            assert!(rejected, "{text}");
+        }
+    }
+
+    #[test]
     fn parses_wait_until_with_defaults_and_a_comparison() {
         assert_eq!(
             parse(r#"{"command":"wait_until","check":"GameState"}"#),
@@ -2018,6 +2052,7 @@ mod tests {
                 arguments: None,
                 equals: None,
                 not_equals: None,
+                contains: None,
                 less_than: None,
                 at_most: None,
                 greater_than: None,

@@ -31,7 +31,7 @@ A string holds one line (a line break is an error, and a blank or comment-only s
 - D1. Command words are exactly the JSON command names (`key_tap`, `click`, `wait_frames`, `expect`, and so on). One command per line.
 - E1. Main values are positional, in a fixed order per command. Optional fields are `name=value`, using the exact JSON field names.
 - F1. One value grammar everywhere: `[x, y]` is a pixel position, `"Quoted text"` is an entity by `Name`, and `word(key=value, ...)` is a game-registered target or check.
-- G1. `expect` takes at most one comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`, or `within N of VALUE`.
+- G1. `expect` takes at most one comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`, `contains VALUE`, or `within N of VALUE`.
 
 ## 3. Lexical rules
 
@@ -316,7 +316,7 @@ expect CHECK [COMPARISON]
 
 CHECK      = word | word(key=value, ...)
 COMPARISON = == VALUE | != VALUE | < NUMBER | <= NUMBER | > NUMBER | >= NUMBER
-           | within NUMBER of VALUE
+           | contains VALUE | within NUMBER of VALUE
 ```
 
 | Text | JSON keys added to the `expect` object |
@@ -328,10 +328,11 @@ COMPARISON = == VALUE | != VALUE | < NUMBER | <= NUMBER | > NUMBER | >= NUMBER
 | `expect player_hp < 3` | `"less_than":3` |
 | `expect state == Playing` | `"equals":"Playing"` |
 | `expect state != Menu` | `"not_equals":"Menu"` |
+| `expect last_message contains "Bought"` | `"contains":"Bought"` |
 | `expect player_pos within 0.5 of [14, 3.25]` | `"equals":[14,3.25],"within":0.5` |
 | `expect cursor == null` | `"equals":null` |
 
-These JSON keys (`equals`, `not_equals`, `less_than`, `at_most`, `greater_than`, `at_least`, `within`) are being added to the JSON format in parallel. The text format depends on them. `equals` already exists.
+These JSON keys (`equals`, `not_equals`, `contains`, `less_than`, `at_most`, `greater_than`, `at_least`, `within`) are the JSON form of each comparison. An `expect` or `wait_until` takes at most one of them, except that `within` goes with `equals`.
 
 Rules:
 
@@ -339,9 +340,10 @@ Rules:
 - Ordering comparisons (`<`, `<=`, `>`, `>=`) work on numbers only. The returned value and the right-hand side must both be numbers; otherwise the check fails with a type message.
 - `within N of X` means `equals=X, within=N`. It is the straight-line distance: on one number it is the absolute difference; on number lists of equal length it is the Euclidean distance. Lists of different lengths, or non-numbers, fail. `N` must be a number zero or greater.
 - `==` and `!=` compare numbers by numeric value and everything else exactly, as `equals` does today. `== null` expects null.
+- `contains X` passes when the returned value is text that has the text `X` inside it (case-sensitive), or a list with an item that equals `X` by the same rule as `==`. `X` must be text when the value is text. Any other returned value fails with `contains needs text or a list`.
 - A bare `expect name` passes on any returned value, as JSON does without `equals`.
 - `wait_until CHECK [COMPARISON]` takes exactly the same check and comparison forms, with the same rules and the same JSON keys. A bare `wait_until name` waits until the check returns any value.
-- The right-hand side of `==`, `!=`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
+- The right-hand side of `==`, `!=`, `contains`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
 
 Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. A failure in `errors` starts with the script path as given on the command line, the line number, and the line's original text. The same prefix is used for a failed `wait_until`, a failed target, a failed `remote` call, and a `wait_until_drawn` that timed out. Examples of what the status `errors` list shows:
 
@@ -373,6 +375,7 @@ The driver offers four ways to read game data without a check system written by 
 | `expect resource(type=Volume, path=".0") within 0.02 of 0.83` | `{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}` |
 | `expect component(entity=Player, type=Health, path=".current") >= 1` | `{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}` |
 | `expect exists(name="Menu Root") == false` | `{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}` |
+| `expect last_message contains "Bought"` | `{"command":"expect","check":"last_message","contains":"Bought"}` |
 
 `component` takes the entity as a plain `Name` string, so no `entity_named` object is needed. The type must derive `Reflect` and have `#[reflect(Resource)]` or `#[reflect(Component)]`.
 
@@ -507,6 +510,6 @@ The user accepted the recommendation in each item below on 2026-11-30. Each item
 7. Position given by name: `x=` and `y=` keys. I removed them in text (only `[x, y]`). Option: also accept `x=10 y=20`. Chosen: not accepting, to keep one spelling.
 8. Settled: `touch` needs a position in text, because the JSON loader requires `at` or `x` and `y` for every phase (`position_problem` in `src/commands.rs`).
 9. Failure messages show the text line. This needs each command to keep its source line and original text, a small addition to the parsed form. Option: show only line numbers. Chosen: showing the text.
-10. Two extra tokens not in the decisions: the `within` word and `of` word are reserved after `expect CHECK`. A check named `within` therefore needs parentheses, `within()`. Chosen: accepting this edge case.
+10. Two extra tokens not in the decisions: the `within`, `contains`, and `of` words are reserved after `expect CHECK`. A check named `within` therefore needs parentheses, `within()`. Chosen: accepting this edge case.
 11. Duration suffixes. I allow only `s` and `ms`. Options: also `m` and `min`. Chosen: no, since `wait_until_drawn` caps at 3600 seconds and long waits are rare.
 12. Whether `.drive` files may also hold `//` comments for parity with `.jsonl`. Chosen: `#` only.
