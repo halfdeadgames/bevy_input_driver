@@ -168,7 +168,12 @@ mod tests {
     #[test]
     fn a_skipped_line_reads_skip() {
         assert_eq!(
-            result_line(7, CommandOutcome::Skipped, "expect hero_name == \"Aria\"", None),
+            result_line(
+                7,
+                CommandOutcome::Skipped,
+                "expect hero_name == \"Aria\"",
+                None
+            ),
             "[drive]  7 skip  expect hero_name == \"Aria\""
         );
     }

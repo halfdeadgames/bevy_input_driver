@@ -522,9 +522,7 @@ mod tests {
         let mut world = run_loader_with_plugin_script(script_path.clone());
         let _ = fs::remove_file(&script_path);
         assert!(written_exits(&world).is_empty());
-        let skipped = world
-            .resource_mut::<DriverQueue>()
-            .stop_after_failure(true);
+        let skipped = world.resource_mut::<DriverQueue>().stop_after_failure(true);
         assert_eq!(skipped.len(), 1);
     }
 

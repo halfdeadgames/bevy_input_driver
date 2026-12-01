@@ -1466,7 +1466,9 @@ impl LineParser {
             _ => {
                 return Err(fail(
                     column,
-                    format!("unknown comparison \"{token}\"; use ==, !=, <, <=, >, >=, contains, or within"),
+                    format!(
+                        "unknown comparison \"{token}\"; use ==, !=, <, <=, >, >=, contains, or within"
+                    ),
                 ));
             }
         };

@@ -65,9 +65,8 @@ pub fn report_game_exit_before_script_end(
     mut status: ResMut<DriverStatus>,
     queue: Res<DriverQueue>,
 ) {
-    let script_running = status.script_loaded.is_some()
-        && !status.quit_reached
-        && !status.driver_exit_written;
+    let script_running =
+        status.script_loaded.is_some() && !status.quit_reached && !status.driver_exit_written;
     // Read every exit even when the script is not running, so an old one is never seen later.
     let game_exited = exits.read().count() > 0;
     if !script_running || !game_exited {
@@ -75,7 +74,9 @@ pub fn report_game_exit_before_script_end(
     }
     // A script command still running (a wait, a drag) is the line that did not finish; otherwise
     // name the first line that had not started.
-    let running = status.active_origin().filter(|origin| origin.line.is_some());
+    let running = status
+        .active_origin()
+        .filter(|origin| origin.line.is_some());
     let message = match running {
         Some(origin) => format!(
             "the game exited before the script finished; running line: {}",

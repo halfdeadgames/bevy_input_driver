@@ -424,7 +424,9 @@ impl DriverStatus {
 
     /// Where the command that is running now came from, if one is running.
     pub(crate) fn active_origin(&self) -> Option<&CommandOrigin> {
-        self.active_command.as_ref().map(|active| active.origin.as_ref())
+        self.active_command
+            .as_ref()
+            .map(|active| active.origin.as_ref())
     }
 
     /// Forgets the current command without a result, and any pending request to stop the queue,
