@@ -178,7 +178,8 @@ fn parse_send_item(item: Value) -> Result<SourcedCommand, String> {
         }
         other => {
             let text = other.to_string();
-            let parsed = parse_marked_command_value(other).map_err(|problem| problem.to_string())?;
+            let parsed =
+                parse_marked_command_value(other).map_err(|problem| problem.to_string())?;
             (text, parsed)
         }
     };
@@ -216,7 +217,9 @@ pub fn parse_send_parameters(parameters: Option<Value>) -> Result<Vec<DriverComm
 
 /// Parses `drive/send` params like [`parse_send_parameters`], keeping each command's source, text,
 /// and `always` mark so the queue can report failures against it.
-pub(crate) fn parse_send_commands(parameters: Option<Value>) -> Result<Vec<SourcedCommand>, BrpError> {
+pub(crate) fn parse_send_commands(
+    parameters: Option<Value>,
+) -> Result<Vec<SourcedCommand>, BrpError> {
     match parameters {
         None | Some(Value::Null) => Err(invalid_parameters_error(
             "drive/send needs params: a command, or an array of commands, each a command object \
@@ -353,11 +356,7 @@ mod tests {
         assert_eq!(commands[0].text, "always quit");
         assert_eq!(commands[2].text, r#"{"command":"quit"}"#);
         assert!(commands.iter().all(|sourced| sourced.line.is_none()));
-        assert!(
-            commands
-                .iter()
-                .all(|sourced| sourced.source == SEND_SOURCE)
-        );
+        assert!(commands.iter().all(|sourced| sourced.source == SEND_SOURCE));
         assert!(parse_send_commands(Some(json!(["always"]))).is_err());
         assert!(parse_send_commands(Some(json!(["always always quit"]))).is_err());
     }

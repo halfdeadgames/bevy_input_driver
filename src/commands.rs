@@ -1133,7 +1133,10 @@ pub(crate) fn parse_marked_command_text(text: &str) -> Result<ParsedCommand, Com
 pub(crate) fn parse_marked_command_value(
     mut value: Value,
 ) -> Result<ParsedCommand, CommandParseError> {
-    let always = match value.as_object_mut().and_then(|fields| fields.remove(ALWAYS_KEY)) {
+    let always = match value
+        .as_object_mut()
+        .and_then(|fields| fields.remove(ALWAYS_KEY))
+    {
         None => false,
         Some(Value::Bool(flag)) => flag,
         Some(other) => {
@@ -1575,7 +1578,6 @@ mod tests {
             }
         );
         assert_eq!(
-
             parse(r#"{"command":"window_minimize"}"#),
             DriverCommand::WindowMinimize {}
         );

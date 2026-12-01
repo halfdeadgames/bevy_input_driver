@@ -15,7 +15,7 @@ use bevy::{
     ui::UiGlobalTransform,
     window::{PrimaryWindow, WindowResolution},
 };
-use bevy_input_driver::{DriverSeed, DriverAppExt, InputDriverPlugin};
+use bevy_input_driver::{DriverAppExt, DriverSeed, InputDriverPlugin};
 use serde::Deserialize;
 use serde_json::Value;
 

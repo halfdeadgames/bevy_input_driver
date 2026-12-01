@@ -991,7 +991,12 @@ mod tests {
     fn registering_and_looking_up_targets() {
         let mut app = App::new();
         register_driver_target(&mut app, "cell".to_owned(), cell_position);
-        assert!(app.world().resource::<DriverTargets>().get("cell").is_some());
+        assert!(
+            app.world()
+                .resource::<DriverTargets>()
+                .get("cell")
+                .is_some()
+        );
         assert_eq!(app.world().resource::<DriverTargets>().get("other"), None);
         assert_eq!(
             app.world().resource::<DriverTargets>().names(),

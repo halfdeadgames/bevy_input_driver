@@ -1702,9 +1702,8 @@ mod tests {
             parse_marked_text_line("always").expect_err("always alone"),
             TextParseError {
                 column: Some(7),
-                message:
-                    "always needs a command after it, such as always screenshot out/after.png"
-                        .to_owned()
+                message: "always needs a command after it, such as always screenshot out/after.png"
+                    .to_owned()
             }
         );
         assert_eq!(

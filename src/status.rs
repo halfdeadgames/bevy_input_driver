@@ -699,7 +699,10 @@ mod tests {
     fn a_failure_without_a_command_keeps_the_plain_message() {
         let mut status = DriverStatus::default();
         status.note_check_result(CheckResult::failed("hp", None, "expected 5, got 3"));
-        assert_eq!(status.errors, vec!["expect hp: expected 5, got 3".to_owned()]);
+        assert_eq!(
+            status.errors,
+            vec!["expect hp: expected 5, got 3".to_owned()]
+        );
         assert!(status.results.is_empty());
         assert!(status.take_stop_request().is_none());
     }

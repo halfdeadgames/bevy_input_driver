@@ -1743,14 +1743,23 @@ mod tests {
     fn a_quit_wait_ends_when_screenshots_finish_or_after_five_seconds() {
         let mut queue = DriverQueue::default();
         let start = Instant::now();
-        assert_eq!(queue.poll_quit_wait(start, true), QuitWaitProgress::NotWaiting);
+        assert_eq!(
+            queue.poll_quit_wait(start, true),
+            QuitWaitProgress::NotWaiting
+        );
         queue.begin_quit_wait(start);
         assert!(!queue.is_idle());
-        assert_eq!(queue.poll_quit_wait(start, true), QuitWaitProgress::StillWaiting);
+        assert_eq!(
+            queue.poll_quit_wait(start, true),
+            QuitWaitProgress::StillWaiting
+        );
         assert_eq!(queue.poll_quit_wait(start, false), QuitWaitProgress::Ready);
         queue.begin_quit_wait(start);
         let later = start + Duration::from_secs(6);
-        assert_eq!(queue.poll_quit_wait(later, true), QuitWaitProgress::TimedOut);
+        assert_eq!(
+            queue.poll_quit_wait(later, true),
+            QuitWaitProgress::TimedOut
+        );
         assert!(queue.is_idle());
     }
 

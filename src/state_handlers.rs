@@ -438,7 +438,10 @@ impl DriverAppExt for App {
             .world()
             .get_resource::<DriverStateHandlers>()
             .is_some_and(|handlers| handlers.save.is_some() || handlers.load.is_some());
-        assert!(!already_registered, "driver save hooks are registered twice");
+        assert!(
+            !already_registered,
+            "driver save hooks are registered twice"
+        );
         let save = save_hook.register_save_hook(self.world_mut());
         let load = load_hook.register_save_hook(self.world_mut());
         self.insert_resource(DriverStateHandlers {

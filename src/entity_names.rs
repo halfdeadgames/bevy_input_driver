@@ -140,10 +140,7 @@ struct ExistsArguments {
 
 /// The built-in `exists` check: true when at least one entity has exactly this `Name`. The default
 /// query filter leaves out `Disabled` entities, unlike `entities_by_name`, which allows them.
-pub(crate) fn check_exists(
-    In(arguments): In<Value>,
-    names: Query<&Name>,
-) -> Result<Value, String> {
+pub(crate) fn check_exists(In(arguments): In<Value>, names: Query<&Name>) -> Result<Value, String> {
     let ExistsArguments { name } = serde_json::from_value(arguments)
         .map_err(|problem| format!("check {EXISTS_CHECK} has bad arguments: {problem}"))?;
     Ok(Value::Bool(
