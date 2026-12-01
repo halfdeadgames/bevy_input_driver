@@ -16,7 +16,10 @@ use std::fmt;
 
 use serde_json::{Map, Number, Value};
 
-use crate::commands::{DriverCommand, ParsedCommand, parse_command_value};
+use crate::{
+    commands::{DriverCommand, ParsedCommand, parse_command_value},
+    suggest::{NameKind, unknown_name_message},
+};
 
 const COMMENT_START: char = '#';
 const COMPARISON_CHARACTERS: &str = "=!<>";
@@ -1266,6 +1269,13 @@ impl LineParser {
             }
             _ => {
                 let value = convert_value(item, field.kind, field.name)?;
+                // Checked here so the error points at the value, not at the command.
+                let name_problem = NameKind::for_field(self.spec.name, field.name)
+                    .zip(value.as_str())
+                    .and_then(|(kind, text)| unknown_name_message(kind, text));
+                if let Some(message) = name_problem {
+                    return Err(fail(item.column, message));
+                }
                 self.object.insert(field.name.to_owned(), value);
             }
         }
@@ -2246,6 +2256,60 @@ mod tests {
         assert!(
             error.message.contains("hold_frames must be at least 1"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_enum_name_points_at_its_value_and_suggests_one() {
+        assert_error(
+            "key_tap I",
+            Some(9),
+            "unknown key \"I\"; did you mean \"KeyI\"?",
+        );
+        assert_error(
+            "key_tap key=space",
+            Some(13),
+            "unknown key \"space\"; did you mean \"Space\"?",
+        );
+        assert_error(
+            "key_down Zzzzzz",
+            Some(10),
+            "unknown key \"Zzzzzz\"; see KeyCode in the Bevy docs for the names",
+        );
+        assert_error(
+            "click button=Lft",
+            Some(14),
+            "unknown mouse button \"Lft\"; did you mean \"Left\"?",
+        );
+        assert_error(
+            "gamepad_button 0 DPadUp 1",
+            Some(18),
+            "unknown gamepad button \"DPadUp\"; did you mean \"d_pad_up\"?",
+        );
+        assert_error(
+            "gamepad_axis 0 tilt 1",
+            Some(16),
+            "unknown gamepad axis \"tilt\"; the gamepad axes are left_stick_x, left_stick_y, \
+             left_z, right_stick_x, right_stick_y, right_z",
+        );
+        assert_error(
+            "touch Started [1, 2]",
+            Some(7),
+            "unknown touch phase \"Started\"; did you mean \"started\"?",
+        );
+        assert_error(
+            "scroll 0 1 unit=pixels",
+            Some(17),
+            "unknown scroll unit \"pixels\"; did you mean \"pixel\"?",
+        );
+    }
+
+    #[test]
+    fn an_unknown_enum_name_after_always_still_points_at_its_value() {
+        assert_error(
+            "always key_tap 1",
+            Some(16),
+            "unknown key \"1\"; did you mean \"Digit1\"?",
         );
     }
 

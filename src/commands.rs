@@ -18,6 +18,7 @@ use crate::{
     gamepad_injection::{GamepadSlot, deserialize_gamepad_axis, deserialize_gamepad_button},
     remote::RESERVED_PREFIX,
     render_readiness::SETTLED_RENDER_FRAMES,
+    suggest,
     targets::NAME_TARGET,
 };
 
@@ -1271,8 +1272,18 @@ impl DriverCommand {
 /// missing field, or an unusable value.
 pub fn parse_command_text(text: &str) -> Result<DriverCommand, CommandParseError> {
     serde_json::from_str::<DriverCommand>(text)
-        .map_err(CommandParseError::Json)?
+        .map_err(|source| {
+            explain_failure(serde_json::from_str::<Value>(text).ok().as_ref(), source)
+        })?
         .validate()
+}
+
+// An unknown key, button, axis, phase, or unit name gets a short message with a suggestion in
+// place of serde's list of every name. Any other failure keeps serde's message.
+fn explain_failure(command_value: Option<&Value>, source: serde_json::Error) -> CommandParseError {
+    command_value
+        .and_then(suggest::json_name_problem)
+        .map_or(CommandParseError::Json(source), CommandParseError::Invalid)
 }
 
 /// Parses one command from an already decoded JSON value.
@@ -1281,8 +1292,8 @@ pub fn parse_command_text(text: &str) -> Result<DriverCommand, CommandParseError
 ///
 /// Returns [`CommandParseError`] under the same conditions as [`parse_command_text`].
 pub fn parse_command_value(value: Value) -> Result<DriverCommand, CommandParseError> {
-    serde_json::from_value::<DriverCommand>(value)
-        .map_err(CommandParseError::Json)?
+    DriverCommand::deserialize(&value)
+        .map_err(|source| explain_failure(Some(&value), source))?
         .validate()
 }
 
@@ -1411,6 +1422,66 @@ mod tests {
             }
         );
         assert!(parse_command_text(r#"{"command":"log"}"#).is_err());
+    }
+
+    fn problem(text: &str) -> String {
+        parse_command_text(text)
+            .expect_err("the command should not parse")
+            .to_string()
+    }
+
+    #[test]
+    fn an_unknown_enum_name_gets_a_short_message_with_a_suggestion() {
+        assert_eq!(
+            problem(r#"{"command":"key_tap","key":"I"}"#),
+            "key_tap field \"key\": unknown key \"I\"; did you mean \"KeyI\"?"
+        );
+        assert_eq!(
+            problem(r#"{"command":"mouse_down","button":"Lft"}"#),
+            "mouse_down field \"button\": unknown mouse button \"Lft\"; did you mean \"Left\"?"
+        );
+        assert_eq!(
+            problem(r#"{"command":"gamepad_button","gamepad":0,"button":"DPadUp","value":1}"#),
+            "gamepad_button field \"button\": unknown gamepad button \"DPadUp\"; did you mean \
+             \"d_pad_up\"?"
+        );
+        assert_eq!(
+            problem(r#"{"command":"gamepad_axis","gamepad":0,"axis":"LeftStickX","value":1}"#),
+            "gamepad_axis field \"axis\": unknown gamepad axis \"LeftStickX\"; did you mean \
+             \"left_stick_x\"?"
+        );
+        assert_eq!(
+            problem(r#"{"command":"touch","phase":"Started","x":1,"y":2}"#),
+            "touch field \"phase\": unknown touch phase \"Started\"; did you mean \"started\"?"
+        );
+        assert_eq!(
+            problem(r#"{"command":"scroll","unit":"pixels"}"#),
+            "scroll field \"unit\": unknown scroll unit \"pixels\"; did you mean \"pixel\"?"
+        );
+        assert_eq!(
+            problem(r#"{"command":"key_up","key":"Zzzzzz"}"#),
+            "key_up field \"key\": unknown key \"Zzzzzz\"; see KeyCode in the Bevy docs for the \
+             names"
+        );
+    }
+
+    #[test]
+    fn an_unknown_enum_name_in_a_decoded_value_gets_the_same_message() {
+        let error = parse_command_value(serde_json::json!({"command": "key_down", "key": "up"}))
+            .expect_err("the key should be unknown")
+            .to_string();
+        assert_eq!(
+            error,
+            "key_down field \"key\": unknown key \"up\"; did you mean \"ArrowUp\"?"
+        );
+    }
+
+    #[test]
+    fn other_failures_keep_serdes_message() {
+        assert!(matches!(
+            parse_command_text(r#"{"command":"key_tap"}"#),
+            Err(CommandParseError::Json(_))
+        ));
     }
 
     #[test]

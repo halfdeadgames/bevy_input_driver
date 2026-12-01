@@ -86,6 +86,7 @@ pub mod seed;
 pub mod state_handlers;
 pub mod status;
 pub mod steps;
+mod suggest;
 pub mod targets;
 pub mod text_script;
 pub mod time_control;

@@ -651,6 +651,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_key_suggests_a_name_in_both_formats() {
+        let text = "quit\nquit\nquit\nkey_tap I\n";
+        let message = parse_script_text(Path::new("t.drive"), text)
+            .expect_err("unknown key should fail")
+            .to_string();
+        assert_eq!(
+            message,
+            "script t.drive line 4 column 9: unknown key \"I\"; did you mean \"KeyI\"?"
+        );
+        let text = "{\"command\":\"quit\"}\n{\"command\":\"key_tap\",\"key\":\"I\"}\n";
+        let message = parse_script_text(Path::new("t.jsonl"), text)
+            .expect_err("unknown key should fail")
+            .to_string();
+        assert_eq!(
+            message,
+            "script t.jsonl line 2: key_tap field \"key\": unknown key \"I\"; did you mean \
+             \"KeyI\"?"
+        );
+    }
+
+    #[test]
     fn a_whole_line_text_error_omits_the_column() {
         let error = ScriptFileError::TextLine {
             path: PathBuf::from("a.drive"),

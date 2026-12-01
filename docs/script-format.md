@@ -406,13 +406,19 @@ script a.drive line 10 column 7: a duration like 5s is not accepted for "frames"
 script a.drive line 11 column 1: .drive files hold one command per line; found text after the command at column 30
 script a.drive line 12 column 7: always needs a command after it, such as always screenshot out/after.png
 script a.drive line 13 column 8: always takes one command; found a second "always" here
+script a.drive line 14 column 9: unknown key "I"; did you mean "KeyI"?
 ```
 
 A failed command is not a parse error: it is reported at run time with the prefix described in section 6, and code 1 is the exit code of a run that stopped on a failure.
 
 Rules:
 
-- Value errors that JSON already checks (unknown key name, a frame count of 0, `x` without `y`) use the existing messages after the line and column prefix. The text format adds only syntax errors.
+- Value errors that JSON already checks (a frame count of 0, `x` without `y`) use the existing messages after the line and column prefix. The text format adds only syntax errors.
+- An unknown name for a key, mouse button, gamepad button, gamepad axis, touch phase, or scroll unit gets a short message that names the kind and suggests the closest name: first a match that ignores case (`space` finds `Space`), then a match after adding a known prefix (`I` finds `KeyI`, `1` finds `Digit1`, `up` finds `ArrowUp`), then the closest spelling. Names stay case-sensitive; the suggestion is never accepted for you. With no close match, a key or gamepad button points at `KeyCode` or `GamepadButton` in the Bevy docs, and the other kinds list their few names. In a `.drive` file the column is the value's; in JSON Lines the message names the command and field instead:
+
+  ```
+  script a.jsonl line 4: key_tap field "key": unknown key "I"; did you mean "KeyI"?
+  ```
 - Unknown command and unknown field messages list the valid names and may suggest the closest one.
 - A missing script file or unreadable file keeps the existing `cannot read file` message and exit code 2.
 - `Display` for the loader error prints the path as given.
