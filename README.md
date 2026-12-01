@@ -307,7 +307,23 @@ The driver asks your system for the position when the command is about to run, n
 
 A target fails when no target has that name, your system returns an error, or it returns a position that is not a finite number. The failure is recorded in `errors` as `<command>: <reason>`, adds 1 to `targets_failed` in `drive/status`, and sends none of that command's input. The queue continues with the next command. `quit` exits with code 1 if `targets_failed`, `checks_failed`, or `remote_calls_failed` is above 0.
 
-`examples/driver_demo.rs` registers a `node_center` target that finds a UI node by its `Name`, and `scripts/demo_targets.jsonl` clicks and drags with it without any pixel positions.
+### Built-in Name target
+
+No game code is needed to point at an entity with a `Name`. A bare string in any position slot (`at`, `from`, `to`) is that entity:
+
+```json
+{"command":"click","at":"New Game"}
+{"command":"drag","from":"square","to":"button","frames":12}
+{"command":"click","at":{"target":"name","name":"New Game","fraction":[0.9,0.5]}}
+```
+
+The string is shorthand for the built-in target `{"target":"name","name":"New Game"}`. The object form also takes `fraction`, `[fx, fy]` with each from 0 to 1, default `[0.5, 0.5]`, measured from a UI node's top-left corner. The position is in logical window pixels. For a UI node it is the node's point; for any other entity with a `GlobalTransform` it is that position projected through the one active camera that renders to the primary window, and a `fraction` there is an error. The match is the exact `Name` only, not `Text` content. The Name target skips `Disabled` entities when an enabled entity has the name (it reports "disabled" only when every match is `Disabled`), while the `component` check may still find a `Disabled` one.
+
+It fails, with a message naming the `Name`, when no entity has it, several do (the message gives the count and entity IDs), the entity is hidden (`InheritedVisibility` false) or `Disabled`, it has neither a UI node nor a `GlobalTransform`, `fraction` is outside 0 to 1, or zero or several active cameras render to the primary window. A game that registers its own target called `name` replaces the built-in one, with the usual warning.
+
+The crate feature `ui` is on by default. It lets the Name target read UI nodes (`bevy_ui`) and use `fraction`. A game without UI can drop it with `bevy_input_driver = { git = "...", default-features = false }`: Name targets then work only for entities with a `GlobalTransform`, and `fraction` is an error saying it needs the `ui` feature.
+
+`scripts/demo_targets.jsonl` and `scripts/demo_names.jsonl` click and drag in the demo with names and no pixel positions.
 
 ## Remote calls
 

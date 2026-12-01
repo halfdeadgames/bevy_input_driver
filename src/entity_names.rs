@@ -63,14 +63,22 @@ pub fn resolve_entity_names(world: &mut World, value: &mut Value) -> Result<(), 
     }
 }
 
-type EntitiesByName = HashMap<String, Vec<Entity>>;
+pub(crate) type EntitiesByName = HashMap<String, Vec<Entity>>;
 
 fn entities_by_name(world: &mut World) -> EntitiesByName {
+    index_names(
+        world
+            .query_filtered::<(Entity, &Name), Allow<Disabled>>()
+            .iter(world),
+    )
+}
+
+/// Groups entities by `Name`. The caller's query decides whether `Disabled` entities count.
+pub(crate) fn index_names<'name>(
+    named_entities: impl IntoIterator<Item = (Entity, &'name Name)>,
+) -> EntitiesByName {
     let mut index = EntitiesByName::new();
-    for (entity, name) in world
-        .query_filtered::<(Entity, &Name), Allow<Disabled>>()
-        .iter(world)
-    {
+    for (entity, name) in named_entities {
         index
             .entry(name.as_str().to_owned())
             .or_default()
@@ -120,7 +128,7 @@ fn replace_markers(index: &EntitiesByName, value: &mut Value) -> Result<(), Enti
     }
 }
 
-fn find_entity_named(index: &EntitiesByName, name: &str) -> Result<Entity, EntityNameError> {
+pub(crate) fn find_entity_named(index: &EntitiesByName, name: &str) -> Result<Entity, EntityNameError> {
     let matches = index.get(name).map_or(&[][..], Vec::as_slice);
     match matches {
         [] => Err(EntityNameError::NotFound(name.to_owned())),

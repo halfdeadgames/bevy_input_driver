@@ -10,6 +10,12 @@ keywords = ["bevy", "testing", "automation", "input", "screenshot"]
 categories = ["game-development", "development-tools::testing"]
 publish = false
 
+[features]
+default = ["ui"]
+# Lets Name targets find UI nodes and use `fraction`. A game without UI turns it off with
+# `default-features = false`.
+ui = ["bevy/bevy_ui"]
+
 [dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [
     "std",

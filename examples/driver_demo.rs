@@ -84,7 +84,6 @@ fn main() -> AppExit {
         .add_driver_check("square_top_left", square_top_left)
         .add_driver_check("demo_score", demo_score)
         .add_driver_check("entity_name", entity_name)
-        .add_driver_target("node_center", node_center)
         .add_driver_target("entity_center", entity_center)
         .add_driver_remote_method("demo/typed_text", typed_text_method)
         .insert_resource(ClearColor(Color::srgb(0.15, 0.15, 0.15)))
@@ -280,25 +279,6 @@ fn square_top_left(square: Single<&DraggableSquare>) -> [f32; 2] {
 
 fn demo_score(score: Res<DemoScore>) -> u32 {
     score.points
-}
-
-#[derive(Deserialize)]
-struct NodeName {
-    name: String,
-}
-
-/// Target `{"target":"node_center","name":"square"}`: the logical center of the named UI node,
-/// read from the layout as it is now, so it follows the node after it moves.
-fn node_center(
-    In(node_name): In<NodeName>,
-    nodes: Query<(&Name, &UiGlobalTransform, &ComputedNode)>,
-) -> Result<Vec2> {
-    let name = &node_name.name;
-    let (_, transform, computed) = nodes
-        .iter()
-        .find(|(candidate, _, _)| candidate.as_str() == name)
-        .ok_or_else(|| format!("no UI node named {name:?}"))?;
-    Ok(logical_center(transform, computed))
 }
 
 fn logical_center(transform: &UiGlobalTransform, computed: &ComputedNode) -> Vec2 {

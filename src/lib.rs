@@ -24,12 +24,18 @@
 //! A script can also point by meaning instead of by pixel. Register a target with
 //! [`InputDriverAppExt::add_driver_target`], a system that turns arguments into a logical
 //! window position (a `Vec2` or bevy's `Result<Vec2>`), then write
-//! `{"command":"click","at":{"target":"name","column":3}}`. The system takes no `In` or `In<T>`
+//! `{"command":"click","at":{"target":"cell","column":3}}`. The system takes no `In` or `In<T>`
 //! with a deserializable `T`, read from every key of `at` except `target`. `click`, `mouse_move`,
 //! and `touch` take `at` instead of `x` and `y`, and the ends of `drag` and `touch_drag` take
 //! either `[x, y]` or a target object. A target resolves right before its command runs. If it is
 //! unknown or returns an error, the command sends no input, the failure lands in `errors` and
 //! counts in `targets_failed`, and a `quit` exits with code 1.
+//!
+//! No game code is needed to point at an entity with a `Name`: a bare string, as in
+//! `{"command":"click","at":"New Game"}`, is the center of that entity. It stands for the built-in
+//! target `{"target":"name","name":"New Game"}`, which also takes `"fraction":[0.9,0.5]` to pick a
+//! point inside a UI node. A game that registers its own target called `name` replaces the
+//! built-in one. The default `ui` feature enables UI nodes and `fraction`.
 //!
 //! A script can call any BRP method the game serves with `{"command":"remote","method":"name",
 //! "params":<optional>}`, for example `world.mutate_resources` to set up state. Methods starting

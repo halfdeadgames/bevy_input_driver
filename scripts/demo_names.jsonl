@@ -1,0 +1,15 @@
+// Self-checking test of built-in Name targets for examples/driver_demo.rs. Run from the crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_names.jsonl --seed 42
+// Expected: every check passes, no target fails, and the process exits with code 0.
+{"command":"wait_until_drawn"}
+// A bare string is the center of the entity with that Name. The button is 200 by 80 at (40, 40).
+{"command":"click","at":"button"}
+{"command":"expect","check":"button_is_green","equals":true}
+// The object form with a fraction clicks the right edge, 90 percent across, halfway down.
+{"command":"click","at":{"target":"name","name":"button","fraction":[0.9,0.5]}}
+{"command":"expect","check":"button_is_green","equals":false}
+// A drag takes names at both ends: the square's center moves to the button's center.
+// The square starts at (400, 250) with size 100, the button's center is (140, 80).
+{"command":"drag","from":"square","to":"button","frames":12}
+{"command":"expect","check":"square_top_left","equals":[90,30]}
+{"command":"quit"}

@@ -87,11 +87,11 @@ A position slot is any of: `at` (on `mouse_move`, `click`, `touch`) and `from` a
 | Text | Meaning | JSON |
 | --- | --- | --- |
 | `[140, 80]` | Pixel position, logical pixels | `{"x":140,"y":80}` for `click`, `mouse_move`, `touch`; `[140,80]` for `from` and `to` |
-| `"Start"` | Entity with `Name` "Start", its center. Needs the built-in `Name` target (future todo "Add built-in Name targets") | `{"target":"name","name":"Start"}` for an `at`, `from`, or `to` slot (provisional, see Settled question 2) |
+| `"Start"` | Entity with `Name` "Start", its center (built-in `name` target) | `"Start"` for an `at`, `from`, or `to` slot; the object form `{"target":"name","name":"Start","fraction":[0.9,0.5]}` adds options (see Settled question 2) |
 | `cell(column=3, row=5)` | Game-registered target `cell` with arguments | `{"target":"cell","column":3,"row":5}` |
 | `cell` | Target with no arguments (bare word in a position slot) | `{"target":"cell"}` |
 
-Dependency: the `"Quoted text"` position form cannot work until the todo "Add built-in Name targets" lands. Until then the parser may accept the syntax but the run reports "no target named name is registered" through the normal target failure. Pixel and `word(...)` forms need nothing new.
+The `"Quoted text"` position form needs no game code: the driver registers the built-in `name` target. A game that registers its own target called `name` replaces it.
 
 Because JSON has two spellings for a pixel position (`x` and `y` keys on `click`, `mouse_move`, and `touch`; an `[x, y]` array on `drag` and `touch_drag`), the text format has one: `[x, y]`. The parser fills `x` and `y` for the first group and the array for the second. The JSON rule "exactly one of `at` or `x` and `y`" holds automatically, because there is one slot.
 
@@ -343,7 +343,7 @@ Caller task S1, menu flow regression test, with `Name`-based targets (G2) and a 
 set_seed 42
 wait_until_drawn timeout_seconds=30s
 
-click "New Game"                 # needs the built-in Name target
+click "New Game"                 # the built-in Name target
 wait_frames 5
 click "Hero name"
 type_text "Aria"
@@ -367,9 +367,9 @@ The same script as JSON Lines, `tests/drive/menu.jsonl`:
 ```
 {"command":"set_seed","seed":42}
 {"command":"wait_until_drawn","timeout_seconds":30.0}
-{"command":"click","at":{"target":"name","name":"New Game"}}
+{"command":"click","at":"New Game"}
 {"command":"wait_frames","frames":5}
-{"command":"click","at":{"target":"name","name":"Hero name"}}
+{"command":"click","at":"Hero name"}
 {"command":"type_text","text":"Aria"}
 {"command":"key_tap","key":"Enter"}
 {"command":"wait_frames","frames":10}
@@ -401,7 +401,7 @@ The JSON version loses the comments and the blank-line grouping, and needs about
 The user accepted the recommendation in each item below on 2026-11-30. Each item keeps its options as a record of what was considered.
 
 1. Raw JSON objects as values. Options: (a) allow `{...}` anywhere a value is allowed; (b) allow it only for `params` and call arguments; (c) never, use calls only. Chosen: (a). Reason: `remote` params are often nested (`world.mutate_components`), and a one-line escape hatch to JSON avoids growing a second nested syntax.
-2. JSON for the `"Name"` position. The decision says `"Quoted text"` is an entity by `Name` and depends on a future "Add built-in Name targets" todo, but not how that target is spelled in JSON. I wrote `{"target":"name","name":"Start"}` as a placeholder. Options: that; or `{"entity_named":"Start"}` as the target itself. Chosen: whichever the Name-target todo chooses, with the text form unchanged.
+2. JSON for the `"Name"` position. Options: the object form only; or a bare JSON string. Chosen (N2): a bare string in any position slot (`at`, `from`, `to`) means the entity by `Name`, and the object form `{"target":"name","name":"Start","fraction":[0.9,0.5]}` is the built-in `name` target for options. Both resolve through one code path. The text form is unchanged.
 3. Sugar for entities by name inside arguments. Options: (a) none, use `{"entity_named":"x"}`; (b) `@"x"` expands to that object; (c) `entity("x")`. Chosen: (a) now and revisit after seeing real scripts, since quoted text must stay a plain string in arguments.
 4. Line continuation. Options: none (long lines stay long); trailing `\`; allow a call or list to span lines inside brackets. Chosen: none for this version, because one command per line keeps error line numbers and diffs simple.
 5. Bare word set. I allow `/`, `.`, `:`, `-`, and `\` so paths and method names need no quotes. A Windows path with spaces still needs quotes. Option: narrower set (only `_ - .`) with quotes for paths. Chosen: the wider set, since `screenshot shots/a.png` is the most common line.

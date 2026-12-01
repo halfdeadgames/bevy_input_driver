@@ -1,0 +1,14 @@
+// Deliberately failing test of built-in Name targets for examples/driver_demo.rs. Run from the
+// crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_names_fail.jsonl --seed 42
+// Expected: three target errors appear and the process exits with code 1.
+{"command":"wait_until_drawn"}
+// Proves an unknown name fails: no entity is named "Nothing", so no input is sent.
+{"command":"click","at":"Nothing"}
+// Spawns a second entity named "button" through BRP so the next click finds two matches.
+{"command":"remote","method":"world.spawn_entity","params":{"components":{"bevy_ecs::name::Name":"button"}}}
+// Proves a duplicate name fails: the error says two entities have the name and lists their IDs.
+{"command":"click","at":"button"}
+// Proves a fraction outside 0 to 1 fails: 1.5 is not allowed.
+{"command":"click","at":{"target":"name","name":"square","fraction":[1.5,0.5]}}
+{"command":"quit"}

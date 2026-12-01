@@ -18,6 +18,7 @@ use crate::{
     gamepad_injection::{GamepadSlot, deserialize_gamepad_axis, deserialize_gamepad_button},
     remote::RESERVED_PREFIX,
     render_readiness::SETTLED_RENDER_FRAMES,
+    targets::NAME_TARGET,
 };
 
 /// A position in logical pixels in the primary window, origin top left.
@@ -28,15 +29,50 @@ pub type LogicalPoint = [f32; 2];
 ///
 /// The game turns it into a pixel position with a system registered through
 /// `add_driver_target`, right before the command runs.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+///
+/// A bare JSON string such as `"New Game"` is shorthand for the built-in `name` target,
+/// `{"target":"name","name":"New Game"}`: the entity with that `Name`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriverTarget {
     /// Name the game registered its target system under.
     pub target: String,
     /// Every other key of the object, handed to the target system as a JSON object. The key
     /// `target` is reserved for the name, so a target system never receives an argument by that
     /// name.
-    #[serde(flatten)]
     pub arguments: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct DriverTargetObject {
+    target: String,
+    #[serde(flatten)]
+    arguments: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for DriverTarget {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: serde::Deserializer<'de>,
+    {
+        match Value::deserialize(deserializer)? {
+            Value::String(entity_name) => {
+                let mut arguments = Map::new();
+                arguments.insert("name".to_owned(), Value::String(entity_name));
+                Ok(Self {
+                    target: NAME_TARGET.to_owned(),
+                    arguments,
+                })
+            }
+            value => serde_json::from_value::<DriverTargetObject>(value)
+                .map(|object| Self {
+                    target: object.target,
+                    arguments: object.arguments,
+                })
+                .map_err(DeserializerType::Error::custom),
+        }
+    }
 }
 
 /// One end of a `drag` or `touch_drag`: a pixel position or a game-defined target.
@@ -71,11 +107,12 @@ impl<'de> Deserialize<'de> for PointerPosition {
             Value::Array(_) => serde_json::from_value(value)
                 .map(Self::Pixels)
                 .map_err(DeserializerType::Error::custom),
-            Value::Object(_) => serde_json::from_value(value)
+            Value::Object(_) | Value::String(_) => serde_json::from_value(value)
                 .map(Self::Target)
                 .map_err(DeserializerType::Error::custom),
             _ => Err(DeserializerType::Error::custom(
-                "a position must be [x, y] or an object with a \"target\" key",
+                "a position must be [x, y], an entity name string, or an object with a \
+                 \"target\" key",
             )),
         }
     }
@@ -1651,7 +1688,6 @@ mod tests {
             r#"{"command":"click","y":2}"#,
             r#"{"command":"click","at":{"column":3}}"#,
             r#"{"command":"drag","from":{"column":3},"to":[1,1]}"#,
-            r#"{"command":"drag","from":"here","to":[1,1]}"#,
             r#"{"command":"drag","from":[1],"to":[1,1]}"#,
         ] {
             assert!(parse_command_text(text).is_err(), "{text}");

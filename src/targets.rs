@@ -3,9 +3,14 @@
 
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
+#[cfg(feature = "ui")]
+use bevy::ui::{ComputedNode, UiGlobalTransform};
 use bevy::{
+    camera::RenderTarget,
     ecs::{
+        entity_disabling::Disabled,
         error::BevyError,
+        query::Allow,
         system::{
             Adapt, AdapterSystem, FunctionSystem, IsFunctionSystem, RunSystemError, System,
             SystemId, SystemIn, SystemParamFunction,
@@ -13,14 +18,15 @@ use bevy::{
     },
     log::warn,
     prelude::*,
+    window::{PrimaryWindow, WindowRef},
 };
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
     checks::{bevy_error_message, truncate_message},
     commands::{DriverCommand, DriverTarget},
-    entity_names::{EntityNameError, resolve_entity_names},
+    entity_names::{EntityNameError, find_entity_named, index_names, resolve_entity_names},
     status::DriverStatus,
     steps::{DriverQueue, expand_command},
 };
@@ -421,12 +427,235 @@ pub fn register_driver_target<Marker>(
     register_driver_target_in_world(app.world_mut(), name, target);
 }
 
-/// Creates [`DriverTargets`] when no target was registered before the plugin was added.
+/// Name of the built-in target that points at an entity by its `Name`.
+///
+/// A bare string such as `"New Game"` in a position slot means
+/// `{"target":"name","name":"New Game"}`. The object form also takes `fraction`, `[fx, fy]` from 0
+/// to 1 measured from a UI node's top-left corner, default `[0.5, 0.5]`. A game that registers its
+/// own target under this name replaces the built-in one, with the usual warning.
+pub const NAME_TARGET: &str = "name";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameArguments {
+    name: String,
+    #[serde(default)]
+    fraction: Option<[f32; 2]>,
+}
+
+fn validate_fraction(fraction: [f32; 2]) -> Result<Vec2, String> {
+    let valid = fraction
+        .iter()
+        .all(|component| component.is_finite() && (0.0..=1.0).contains(component));
+    if valid {
+        Ok(Vec2::from(fraction))
+    } else {
+        Err(format!(
+            "fraction must be two numbers from 0 to 1, got [{}, {}]",
+            fraction[0], fraction[1]
+        ))
+    }
+}
+
+/// The point at `fraction` of a node, in logical pixels. `transform` maps the node's physical
+/// pixel space, centered on the node, to the window, so rotation and scale apply.
+#[cfg(feature = "ui")]
+fn point_in_node(
+    transform: bevy::math::Affine2,
+    physical_size: Vec2,
+    inverse_scale_factor: f32,
+    fraction: Vec2,
+) -> Vec2 {
+    transform.transform_point2((fraction - Vec2::splat(0.5)) * physical_size) * inverse_scale_factor
+}
+
+#[cfg(feature = "ui")]
+type UiPart = Option<(&'static UiGlobalTransform, &'static ComputedNode)>;
+#[cfg(not(feature = "ui"))]
+type UiPart = ();
+
+/// None when the entity is not a UI node.
+#[cfg(feature = "ui")]
+fn ui_position(
+    ui: Option<(&UiGlobalTransform, &ComputedNode)>,
+    fraction: Vec2,
+    name: &str,
+) -> Option<Result<Vec2, String>> {
+    let (transform, computed) = ui?;
+    if computed.size.x <= 0.0 || computed.size.y <= 0.0 {
+        return Some(Err(format!(
+            "{name:?} is not laid out yet or has display none"
+        )));
+    }
+    Some(Ok(point_in_node(
+        transform.affine(),
+        computed.size,
+        computed.inverse_scale_factor,
+        fraction,
+    )))
+}
+
+#[cfg(not(feature = "ui"))]
+fn ui_position(_ui: (), _fraction: Vec2, _name: &str) -> Option<Result<Vec2, String>> {
+    None
+}
+
+#[cfg(feature = "ui")]
+const FRACTION_ONLY_FOR_UI: &str = "fraction only applies to UI nodes";
+#[cfg(not(feature = "ui"))]
+const FRACTION_ONLY_FOR_UI: &str = "fraction needs the `ui` feature of bevy_input_driver";
+
+type NamedEntityData = (
+    Has<Disabled>,
+    Option<&'static InheritedVisibility>,
+    Option<&'static GlobalTransform>,
+    UiPart,
+);
+
+type NamedEntities<'world, 'state> = Query<'world, 'state, (Entity, &'static Name, Has<Disabled>), Allow<Disabled>>;
+
+/// The one entity with this `Name`. Disabled entities count only when every match is disabled,
+/// so the caller can say so.
+fn single_entity_named(
+    names: &NamedEntities,
+    targets: Option<&DriverTargets>,
+    name: &str,
+) -> Result<Entity, String> {
+    let enabled = index_names(
+        names
+            .iter()
+            .filter(|(_, _, is_disabled)| !is_disabled)
+            .map(|(entity, entity_name, _)| (entity, entity_name)),
+    );
+    match find_entity_named(&enabled, name) {
+        Ok(entity) => Ok(entity),
+        Err(EntityNameError::SeveralMatches { name, count }) => {
+            let ids: Vec<String> = enabled[&name].iter().map(ToString::to_string).collect();
+            Err(format!(
+                "{count} entities are named {name:?} ({}); give each a unique Name",
+                ids.join(", ")
+            ))
+        }
+        Err(problem) => {
+            let first_disabled = names
+                .iter()
+                .find(|(_, entity_name, _)| entity_name.as_str() == name)
+                .map(|(entity, _, _)| entity);
+            if let Some(entity) = first_disabled {
+                return Ok(entity);
+            }
+            let hint = if targets.is_some_and(|targets| targets.get(name).is_some()) {
+                format!(
+                    "; to use the target {name:?}, write {{\"target\":{name:?}, ...}}"
+                )
+            } else {
+                String::new()
+            };
+            Err(format!("{problem}{hint}"))
+        }
+    }
+}
+
+fn camera_position(
+    cameras: &Query<(&Camera, &GlobalTransform, &RenderTarget)>,
+    primary_window: Entity,
+    name: &str,
+    world_position: Vec3,
+) -> Result<Vec2, String> {
+    let rendering: Vec<_> = cameras
+        .iter()
+        .filter(|(camera, _, target)| {
+            camera.is_active
+                && match target {
+                    RenderTarget::Window(WindowRef::Primary) => true,
+                    RenderTarget::Window(WindowRef::Entity(window)) => *window == primary_window,
+                    _ => false,
+                }
+        })
+        .collect();
+    match rendering.as_slice() {
+        [] => Err(format!(
+            "{name:?} has no UI node, and no active camera renders to the primary window to \
+             project it"
+        )),
+        // `world_to_viewport` is relative to the camera's viewport, so add its origin.
+        [(camera, transform, _)] => camera
+            .world_to_viewport(transform, world_position)
+            .map(|position| {
+                position
+                    + camera
+                        .logical_viewport_rect()
+                        .map_or(Vec2::ZERO, |rectangle| rectangle.min)
+            })
+            .map_err(|problem| format!("cannot project {name:?} to the window: {problem}")),
+        several => Err(format!(
+            "{name:?} has no UI node, and {} active cameras render to the primary window (only \
+             those are counted), so its screen position is ambiguous",
+            several.len()
+        )),
+    }
+}
+
+/// The built-in target `name`: where the one entity with `Name` `name` is on screen, in logical
+/// window pixels.
+fn name_target(
+    In(arguments): In<NameArguments>,
+    names: NamedEntities,
+    entities: Query<NamedEntityData, Allow<Disabled>>,
+    cameras: Query<(&Camera, &GlobalTransform, &RenderTarget)>,
+    primary_window: Query<Entity, With<PrimaryWindow>>,
+    targets: Option<Res<DriverTargets>>,
+) -> Result<Vec2> {
+    let name = arguments.name.as_str();
+    if name.is_empty() {
+        return Err("a Name target needs a non-empty name".into());
+    }
+    let fraction = arguments.fraction.map(validate_fraction).transpose()?;
+    let entity = single_entity_named(&names, targets.as_deref(), name)?;
+    let (is_disabled, visibility, global_transform, ui) = entities
+        .get(entity)
+        .map_err(|_| format!("the entity named {name:?} ({entity}) disappeared while looking it up"))?;
+    if is_disabled {
+        return Err(format!("the entity named {name:?} ({entity}) is disabled").into());
+    }
+    if visibility.is_some_and(|visibility| !visibility.get()) {
+        return Err(format!("the entity named {name:?} ({entity}) is hidden").into());
+    }
+    if let Some(position) = ui_position(ui, fraction.unwrap_or(Vec2::splat(0.5)), name) {
+        return Ok(position?);
+    }
+    if fraction.is_some() {
+        return Err(format!("{FRACTION_ONLY_FOR_UI}: {name:?} ({entity}) is not a UI node").into());
+    }
+    let global_transform = global_transform.ok_or_else(|| {
+        format!("the entity named {name:?} ({entity}) has neither a UI node nor a GlobalTransform")
+    })?;
+    let primary_window = primary_window
+        .single()
+        .map_err(|_| format!("no single primary window to place {name:?} on"))?;
+    Ok(camera_position(
+        &cameras,
+        primary_window,
+        name,
+        global_transform.translation(),
+    )?)
+}
+
+/// Creates [`DriverTargets`] when no target was registered before the plugin was added, and adds
+/// the built-in [`NAME_TARGET`] unless the game already registered its own under that name.
 pub struct DriverTargetsPlugin;
 
 impl Plugin for DriverTargetsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DriverTargets>();
+        if app
+            .world()
+            .resource::<DriverTargets>()
+            .get(NAME_TARGET)
+            .is_none()
+        {
+            register_driver_target(app, NAME_TARGET.to_owned(), name_target);
+        }
     }
 }
 
@@ -845,5 +1074,215 @@ mod tests {
         queue_target_resolution(&mut world.commands(), command, generation);
         world.flush();
         assert_eq!(world.resource::<DriverQueue>().step_count(), 2 + 7);
+    }
+
+    fn name_app() -> App {
+        let mut app = driver_app();
+        register_driver_target(&mut app, NAME_TARGET.to_owned(), name_target);
+        app
+    }
+
+    fn name_failure(app: &mut App, arguments: Value) -> String {
+        let target = target_named(NAME_TARGET, arguments);
+        let TargetError::Failed { problem, .. } =
+            resolve_target(app.world_mut(), &target).expect_err("the name target should fail")
+        else {
+            unreachable!("the name target ran and failed");
+        };
+        problem
+    }
+
+    #[test]
+    fn a_bare_string_and_the_object_form_parse_to_the_same_target() {
+        let click = |position: &str| {
+            parse_command_text(&format!(r#"{{"command":"click","at":{position}}}"#))
+                .expect("command should parse")
+        };
+        let from_string = click(r#""New Game""#);
+        let from_object = click(r#"{"target":"name","name":"New Game"}"#);
+        assert_eq!(from_string, from_object);
+        let DriverCommand::Click { at: Some(target), .. } = from_string else {
+            unreachable!("a click with a target");
+        };
+        assert_eq!(target.target, NAME_TARGET);
+        assert_eq!(target.arguments["name"], "New Game");
+
+        let drag = parse_command_text(
+            r#"{"command":"drag","from":"square","to":{"target":"name","name":"button","fraction":[0.9,0.5]}}"#,
+        )
+        .expect("command should parse");
+        let DriverCommand::Drag { from, to, .. } = drag else {
+            unreachable!("a drag");
+        };
+        assert!(matches!(from, crate::commands::PointerPosition::Target(_)));
+        assert!(matches!(to, crate::commands::PointerPosition::Target(_)));
+    }
+
+    #[test]
+    fn fractions_must_be_finite_and_from_zero_to_one() {
+        assert_eq!(validate_fraction([0.0, 1.0]), Ok(Vec2::new(0.0, 1.0)));
+        for bad in [[-0.1, 0.5], [0.5, 1.1], [f32::NAN, 0.5], [0.5, f32::INFINITY]] {
+            assert!(validate_fraction(bad).is_err(), "{bad:?}");
+        }
+        let mut app = name_app();
+        let problem = name_failure(
+            &mut app,
+            serde_json::json!({"name": "anything", "fraction": [1.5, 0.5]}),
+        );
+        assert!(problem.starts_with("fraction must be two numbers"), "{problem}");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_fraction_picks_a_point_inside_the_node() {
+        use bevy::math::Affine2;
+        let center = Vec2::new(100.0, 50.0);
+        let size = Vec2::new(40.0, 20.0);
+        let plain = Affine2::from_translation(center);
+        assert_eq!(point_in_node(plain, size, 1.0, Vec2::splat(0.5)), center);
+        assert_eq!(
+            point_in_node(plain, size, 1.0, Vec2::ZERO),
+            Vec2::new(80.0, 40.0)
+        );
+        assert_eq!(
+            point_in_node(plain, size, 1.0, Vec2::new(0.9, 0.5)),
+            Vec2::new(116.0, 50.0)
+        );
+        // A quarter turn sends the node's right edge point (+16, 0) to (0, +16).
+        let turned = Affine2::from_angle_translation(std::f32::consts::FRAC_PI_2, center);
+        let point = point_in_node(turned, size, 1.0, Vec2::new(0.9, 0.5));
+        assert!(point.distance(Vec2::new(100.0, 66.0)) < 0.001, "{point}");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_node_with_no_size_is_not_clicked_at_its_corner() {
+        let mut app = name_app();
+        app.world_mut().spawn((
+            Name::new("Unlaid"),
+            UiGlobalTransform::from_translation(Vec2::new(10.0, 10.0)),
+            ComputedNode::default(),
+        ));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Unlaid"}));
+        assert_eq!(
+            problem,
+            r#""Unlaid" is not laid out yet or has display none"#
+        );
+    }
+
+    #[test]
+    fn an_empty_name_and_a_target_name_get_plain_messages() {
+        let mut app = name_app();
+        let empty = name_failure(&mut app, serde_json::json!({"name": ""}));
+        assert_eq!(empty, "a Name target needs a non-empty name");
+        let hint = name_failure(&mut app, serde_json::json!({"name": "cell"}));
+        assert!(
+            hint.ends_with(r#"to use the target "cell", write {"target":"cell", ...}"#),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn a_disabled_entity_is_ignored_when_an_enabled_one_has_the_name() {
+        let mut app = name_app();
+        app.world_mut().spawn((Name::new("Twin"), Disabled));
+        app.world_mut().spawn((
+            Name::new("Twin"),
+            GlobalTransform::default(),
+            InheritedVisibility::HIDDEN,
+        ));
+        // The enabled twin is the match, so the failure is its visibility, not a duplicate.
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Twin"}));
+        assert!(problem.contains("is hidden"), "{problem}");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_ui_node_resolves_to_its_logical_center_and_fraction_point() {
+        let mut app = name_app();
+        // Scale factor 2: 400 by 200 physical pixels centered at (400, 300) physical.
+        app.world_mut().spawn((
+            Name::new("New Game"),
+            UiGlobalTransform::from_translation(Vec2::new(400.0, 300.0)),
+            ComputedNode {
+                size: Vec2::new(400.0, 200.0),
+                inverse_scale_factor: 0.5,
+                ..default()
+            },
+        ));
+        let center = target_named(NAME_TARGET, serde_json::json!({"name": "New Game"}));
+        assert_eq!(
+            resolve_target(app.world_mut(), &center),
+            Ok(Vec2::new(200.0, 150.0))
+        );
+        let corner = target_named(
+            NAME_TARGET,
+            serde_json::json!({"name": "New Game", "fraction": [0.0, 0.0]}),
+        );
+        assert_eq!(
+            resolve_target(app.world_mut(), &corner),
+            Ok(Vec2::new(100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn a_missing_name_is_reported_in_plain_words() {
+        let mut app = name_app();
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Nothing"}));
+        assert_eq!(problem, r#"no entity named "Nothing""#);
+    }
+
+    #[test]
+    fn several_entities_with_one_name_are_listed() {
+        let mut app = name_app();
+        let first = app.world_mut().spawn(Name::new("Twin")).id();
+        let second = app.world_mut().spawn(Name::new("Twin")).id();
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Twin"}));
+        assert!(problem.starts_with(r#"2 entities are named "Twin" ("#), "{problem}");
+        assert!(problem.contains(&first.to_string()), "{problem}");
+        assert!(problem.contains(&second.to_string()), "{problem}");
+    }
+
+    #[test]
+    fn hidden_disabled_and_untransformed_entities_are_errors() {
+        let mut app = name_app();
+        app.world_mut().spawn((
+            Name::new("Hidden"),
+            GlobalTransform::default(),
+            InheritedVisibility::HIDDEN,
+        ));
+        app.world_mut().spawn((Name::new("Off"), Disabled));
+        app.world_mut().spawn(Name::new("Bare"));
+        let hidden = name_failure(&mut app, serde_json::json!({"name": "Hidden"}));
+        assert!(hidden.contains("is hidden"), "{hidden}");
+        let disabled = name_failure(&mut app, serde_json::json!({"name": "Off"}));
+        assert!(disabled.contains("is disabled"), "{disabled}");
+        let bare = name_failure(&mut app, serde_json::json!({"name": "Bare"}));
+        assert!(bare.contains("neither a UI node nor a GlobalTransform"), "{bare}");
+    }
+
+    #[test]
+    fn a_fraction_on_an_entity_without_a_ui_node_is_an_error() {
+        let mut app = name_app();
+        app.world_mut()
+            .spawn((Name::new("Rock"), GlobalTransform::default()));
+        let problem = name_failure(
+            &mut app,
+            serde_json::json!({"name": "Rock", "fraction": [0.5, 0.5]}),
+        );
+        assert!(problem.contains("fraction"), "{problem}");
+    }
+
+    #[test]
+    fn zero_or_several_cameras_make_a_world_entity_ambiguous() {
+        let mut app = name_app();
+        app.world_mut()
+            .spawn((Name::new("Rock"), GlobalTransform::default()));
+        let none = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
+        assert!(none.contains("no active camera"), "{none}");
+        app.world_mut().spawn(Camera::default());
+        app.world_mut().spawn(Camera::default());
+        let several = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
+        assert!(several.contains("2 active cameras"), "{several}");
     }
 }
