@@ -1435,14 +1435,20 @@ mod tests {
         assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::NotWaiting);
         let first = begin_state_wait(&mut queue, start);
         assert!(!queue.is_idle());
-        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::StillWaiting);
+        assert_eq!(
+            queue.poll_check_wait(start),
+            CheckWaitProgress::StillWaiting
+        );
 
         queue.record_check_evaluation(first.generation, failed_result(None, "bad"));
         let CheckWaitProgress::Evaluate(second) = queue.poll_check_wait(start) else {
             unreachable!("a failed result with time left asks for another evaluation");
         };
         assert_eq!(second, first);
-        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::StillWaiting);
+        assert_eq!(
+            queue.poll_check_wait(start),
+            CheckWaitProgress::StillWaiting
+        );
 
         let passed = CheckResult {
             passed: true,
@@ -1450,7 +1456,10 @@ mod tests {
             ..failed_result(Some(Value::from("Playing")), "")
         };
         queue.record_check_evaluation(second.generation, passed.clone());
-        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::Passed(passed));
+        assert_eq!(
+            queue.poll_check_wait(start),
+            CheckWaitProgress::Passed(passed)
+        );
         assert!(queue.is_idle());
     }
 
@@ -1535,7 +1544,10 @@ mod tests {
 
         let newer = begin_state_wait(&mut queue, start);
         queue.record_check_evaluation(evaluation.generation, failed_result(None, "stale"));
-        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::StillWaiting);
+        assert_eq!(
+            queue.poll_check_wait(start),
+            CheckWaitProgress::StillWaiting
+        );
         assert_ne!(newer.generation, evaluation.generation);
     }
 

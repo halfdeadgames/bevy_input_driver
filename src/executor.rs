@@ -179,9 +179,7 @@ pub fn execute_driver_steps(
                 } => match comparison {
                     Err(message) => {
                         let message = format!("wait_until {check}: {message}");
-                        status.note_wait_until_result(CheckResult::failed(
-                            &check, None, &message,
-                        ));
+                        status.note_wait_until_result(CheckResult::failed(&check, None, &message));
                     }
                     Ok(comparison) => {
                         let evaluation = queue.begin_check_wait(
@@ -379,8 +377,8 @@ mod tests {
     use super::*;
     use crate::{
         checks::register_driver_check_in_world, commands::parse_command_text,
-        gamepad_injection::DriverGamepadPlugin,
-        injection::DriverWindowEventPlugin, real_input::DriverRealInputPlugin,
+        gamepad_injection::DriverGamepadPlugin, injection::DriverWindowEventPlugin,
+        real_input::DriverRealInputPlugin,
     };
 
     fn window_app(window: Window) -> (App, Entity) {

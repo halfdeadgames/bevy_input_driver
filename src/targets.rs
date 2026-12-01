@@ -593,7 +593,8 @@ type NamedEntityData = (
     UiPart,
 );
 
-type NamedEntities<'world, 'state> = Query<'world, 'state, (Entity, &'static Name, Has<Disabled>), Allow<Disabled>>;
+type NamedEntities<'world, 'state> =
+    Query<'world, 'state, (Entity, &'static Name, Has<Disabled>), Allow<Disabled>>;
 
 /// The one entity with this `Name`. Disabled entities count only when every match is disabled,
 /// so the caller can say so.
@@ -626,9 +627,7 @@ fn single_entity_named(
                 return Ok(entity);
             }
             let hint = if targets.is_some_and(|targets| targets.get(name).is_some()) {
-                format!(
-                    "; to use the target {name:?}, write {{\"target\":{name:?}, ...}}"
-                )
+                format!("; to use the target {name:?}, write {{\"target\":{name:?}, ...}}")
             } else {
                 String::new()
             };
@@ -652,8 +651,12 @@ fn node_rectangle(
         Vec2::new(0.0, 1.0),
     ]
     .map(|fraction| point_in_node(transform, physical_size, inverse_scale_factor, fraction));
-    let minimum = corners[1..].iter().fold(corners[0], |lowest, corner| lowest.min(*corner));
-    let maximum = corners[1..].iter().fold(corners[0], |highest, corner| highest.max(*corner));
+    let minimum = corners[1..]
+        .iter()
+        .fold(corners[0], |lowest, corner| lowest.min(*corner));
+    let maximum = corners[1..]
+        .iter()
+        .fold(corners[0], |highest, corner| highest.max(*corner));
     let size = maximum - minimum;
     [minimum.x, minimum.y, size.x, size.y]
 }
@@ -782,9 +785,9 @@ fn name_target(
     }
     let fraction = arguments.fraction.map(validate_fraction).transpose()?;
     let entity = single_entity_named(&names, targets.as_deref(), name)?;
-    let (is_disabled, visibility, global_transform, ui) = entities
-        .get(entity)
-        .map_err(|_| format!("the entity named {name:?} ({entity}) disappeared while looking it up"))?;
+    let (is_disabled, visibility, global_transform, ui) = entities.get(entity).map_err(|_| {
+        format!("the entity named {name:?} ({entity}) disappeared while looking it up")
+    })?;
     if is_disabled {
         return Err(format!("the entity named {name:?} ({entity}) is disabled").into());
     }
@@ -792,8 +795,7 @@ fn name_target(
         return Err(format!("the entity named {name:?} ({entity}) is hidden").into());
     }
     let fraction_or_center = fraction.unwrap_or(Vec2::splat(0.5));
-    if let Some(position) = ui_position(ui, ui_scale_value(&ui_scale), fraction_or_center, name)
-    {
+    if let Some(position) = ui_position(ui, ui_scale_value(&ui_scale), fraction_or_center, name) {
         return Ok(position?);
     }
     if fraction.is_some() {
@@ -1272,7 +1274,10 @@ mod tests {
         let from_string = click(r#""New Game""#);
         let from_object = click(r#"{"target":"name","name":"New Game"}"#);
         assert_eq!(from_string, from_object);
-        let DriverCommand::Click { at: Some(target), .. } = from_string else {
+        let DriverCommand::Click {
+            at: Some(target), ..
+        } = from_string
+        else {
             unreachable!("a click with a target");
         };
         assert_eq!(target.target, NAME_TARGET);
@@ -1292,7 +1297,12 @@ mod tests {
     #[test]
     fn fractions_must_be_finite_and_from_zero_to_one() {
         assert_eq!(validate_fraction([0.0, 1.0]), Ok(Vec2::new(0.0, 1.0)));
-        for bad in [[-0.1, 0.5], [0.5, 1.1], [f32::NAN, 0.5], [0.5, f32::INFINITY]] {
+        for bad in [
+            [-0.1, 0.5],
+            [0.5, 1.1],
+            [f32::NAN, 0.5],
+            [0.5, f32::INFINITY],
+        ] {
             assert!(validate_fraction(bad).is_err(), "{bad:?}");
         }
         let mut app = name_app();
@@ -1300,7 +1310,10 @@ mod tests {
             &mut app,
             serde_json::json!({"name": "anything", "fraction": [1.5, 0.5]}),
         );
-        assert!(problem.starts_with("fraction must be two numbers"), "{problem}");
+        assert!(
+            problem.starts_with("fraction must be two numbers"),
+            "{problem}"
+        );
     }
 
     #[cfg(feature = "ui")]
@@ -1409,7 +1422,10 @@ mod tests {
         let first = app.world_mut().spawn(Name::new("Twin")).id();
         let second = app.world_mut().spawn(Name::new("Twin")).id();
         let problem = name_failure(&mut app, serde_json::json!({"name": "Twin"}));
-        assert!(problem.starts_with(r#"2 entities are named "Twin" ("#), "{problem}");
+        assert!(
+            problem.starts_with(r#"2 entities are named "Twin" ("#),
+            "{problem}"
+        );
         assert!(problem.contains(&first.to_string()), "{problem}");
         assert!(problem.contains(&second.to_string()), "{problem}");
     }
@@ -1429,7 +1445,10 @@ mod tests {
         let disabled = name_failure(&mut app, serde_json::json!({"name": "Off"}));
         assert!(disabled.contains("is disabled"), "{disabled}");
         let bare = name_failure(&mut app, serde_json::json!({"name": "Bare"}));
-        assert!(bare.contains("neither a UI node nor a GlobalTransform"), "{bare}");
+        assert!(
+            bare.contains("neither a UI node nor a GlobalTransform"),
+            "{bare}"
+        );
     }
 
     #[test]
@@ -1518,13 +1537,14 @@ mod tests {
     #[test]
     fn a_turned_node_is_boxed_by_its_four_corners() {
         use bevy::math::Affine2;
-        let turned = Affine2::from_angle_translation(
-            std::f32::consts::FRAC_PI_2,
-            Vec2::new(100.0, 50.0),
-        );
+        let turned =
+            Affine2::from_angle_translation(std::f32::consts::FRAC_PI_2, Vec2::new(100.0, 50.0));
         let [x, y, width, height] = node_rectangle(turned, Vec2::new(40.0, 20.0), 1.0);
         for (actual, expected) in [(x, 90.0), (y, 30.0), (width, 20.0), (height, 40.0)] {
-            assert!((actual - expected).abs() < 0.001, "{actual} is not {expected}");
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "{actual} is not {expected}"
+            );
         }
     }
 
@@ -1544,8 +1564,14 @@ mod tests {
             "{cell}"
         );
         let missing = region_failure(&mut app, r#""Nothing""#);
-        assert_eq!(missing, r#"region of "shots/a.png": no entity named "Nothing""#);
-        let fraction = region_failure(&mut app, r#"{"target":"name","name":"Rock","fraction":[0,0]}"#);
+        assert_eq!(
+            missing,
+            r#"region of "shots/a.png": no entity named "Nothing""#
+        );
+        let fraction = region_failure(
+            &mut app,
+            r#"{"target":"name","name":"Rock","fraction":[0,0]}"#,
+        );
         assert!(fraction.contains("takes only a name"), "{fraction}");
     }
 

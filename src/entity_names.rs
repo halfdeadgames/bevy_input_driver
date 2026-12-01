@@ -128,7 +128,10 @@ fn replace_markers(index: &EntitiesByName, value: &mut Value) -> Result<(), Enti
     }
 }
 
-pub(crate) fn find_entity_named(index: &EntitiesByName, name: &str) -> Result<Entity, EntityNameError> {
+pub(crate) fn find_entity_named(
+    index: &EntitiesByName,
+    name: &str,
+) -> Result<Entity, EntityNameError> {
     let matches = index.get(name).map_or(&[][..], Vec::as_slice);
     match matches {
         [] => Err(EntityNameError::NotFound(name.to_owned())),

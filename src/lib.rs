@@ -82,9 +82,7 @@ pub mod time_control;
 pub mod window_control;
 
 pub use checks::{CheckOutput, CheckResult, DriverChecks, IntoDriverCheck};
-pub use commands::{
-    CommandParseError, DriverCommand, DriverTarget, PointerPosition, RegionSource,
-};
+pub use commands::{CommandParseError, DriverCommand, DriverTarget, PointerPosition, RegionSource};
 pub use comparison::{Comparison, ComparisonKeys};
 pub use gamepad_injection::{DriverGamepads, GamepadSlot};
 pub use plugin::InputDriverPlugin;

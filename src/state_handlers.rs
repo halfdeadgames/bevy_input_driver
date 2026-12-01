@@ -263,11 +263,7 @@ impl InputDriverAppExt for App {
     }
 
     fn add_driver_state<S: States>(&mut self) -> &mut Self {
-        register_driver_check(
-            self,
-            short_type_name::<S>().to_owned(),
-            current_state::<S>,
-        );
+        register_driver_check(self, short_type_name::<S>().to_owned(), current_state::<S>);
         self
     }
 

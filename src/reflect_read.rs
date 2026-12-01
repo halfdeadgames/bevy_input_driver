@@ -36,8 +36,8 @@ pub(crate) fn short_type_name<T: ?Sized>() -> &'static str {
 
 /// The check behind `add_driver_state`: the current state as its `Debug` text.
 pub(crate) fn current_state<S: States>(state: Option<Res<State<S>>>) -> Result<String> {
-    let state = state
-        .ok_or_else(|| format!("{} does not exist right now", short_type_name::<S>()))?;
+    let state =
+        state.ok_or_else(|| format!("{} does not exist right now", short_type_name::<S>()))?;
     Ok(format!("{:?}", state.get()))
 }
 
@@ -124,8 +124,7 @@ fn find_registration<'registry>(
     let matches: Vec<&TypeRegistration> = registry
         .iter()
         .filter(|registration| {
-            accepts(registration)
-                && registration.type_info().type_path_table().short_path() == name
+            accepts(registration) && registration.type_info().type_path_table().short_path() == name
         })
         .collect();
     match matches.as_slice() {
@@ -176,9 +175,8 @@ fn serialize_at_path(
         return Err(format!("{label}{path} is NaN or infinite"));
     }
     // Through text so an f32 keeps its shortest digits (0.83) instead of widening to a double.
-    let cannot = |problem: &dyn std::fmt::Display| {
-        format!("{label}{path} cannot be serialized: {problem}")
-    };
+    let cannot =
+        |problem: &dyn std::fmt::Display| format!("{label}{path} cannot be serialized: {problem}");
     let text = serde_json::to_string(&TypedReflectSerializer::new(target, registry))
         .map_err(|problem| cannot(&problem))?;
     serde_json::from_str(&text).map_err(|problem| cannot(&problem))
@@ -190,7 +188,10 @@ fn read_resource(In(arguments): In<Value>, world: &World) -> Result<Value, Strin
     let registry_handle = type_registry_of(world)?;
     let registry = registry_handle.read();
     let registration = find_registration(&registry, &type_name, is_resource_type)?;
-    let label = format!("resource {}", registration.type_info().type_path_table().short_path());
+    let label = format!(
+        "resource {}",
+        registration.type_info().type_path_table().short_path()
+    );
     if registration.data::<ReflectResource>().is_none() {
         return Err(format!("{label} has no #[reflect(Resource)]"));
     }
@@ -329,7 +330,13 @@ mod tests {
             mode: Mode::Easy,
         });
         world.insert_resource(first::Twin(1));
-        world.spawn((Name::new("Player"), Health { current: 3, maximum: 9 }));
+        world.spawn((
+            Name::new("Player"),
+            Health {
+                current: 3,
+                maximum: 9,
+            },
+        ));
         world.spawn((Name::new("Rock"), Shield));
         world
     }
@@ -356,7 +363,11 @@ mod tests {
             Ok(json!(0.5))
         );
         assert_eq!(
-            run_check(&mut world, "resource", json!({"type": "Volume", "path": ".0"})),
+            run_check(
+                &mut world,
+                "resource",
+                json!({"type": "Volume", "path": ".0"})
+            ),
             Ok(json!(0.5))
         );
         assert_eq!(
@@ -364,7 +375,11 @@ mod tests {
             Ok(json!({"points": 7, "mode": "Easy"}))
         );
         assert_eq!(
-            run_check(&mut world, "resource", json!({"type": "Score", "path": ".mode"})),
+            run_check(
+                &mut world,
+                "resource",
+                json!({"type": "Score", "path": ".mode"})
+            ),
             Ok(json!("Easy"))
         );
     }
@@ -374,7 +389,11 @@ mod tests {
         let mut world = world_with_types();
         world.insert_resource(Volume(0.83));
         assert_eq!(
-            run_check(&mut world, "resource", json!({"type": "Volume", "path": ".0"})),
+            run_check(
+                &mut world,
+                "resource",
+                json!({"type": "Volume", "path": ".0"})
+            ),
             Ok(json!(0.83))
         );
     }
@@ -444,7 +463,11 @@ mod tests {
             Ok(json!(5))
         );
         assert_eq!(
-            run_check(&mut world, "component", json!({"entity": "Holder", "type": "Shared"})),
+            run_check(
+                &mut world,
+                "component",
+                json!({"entity": "Holder", "type": "Shared"})
+            ),
             Ok(json!(6))
         );
     }
@@ -453,7 +476,11 @@ mod tests {
     fn a_non_finite_float_is_an_error_not_null() {
         let mut world = world_with_types();
         world.insert_resource(Volume(f32::NAN));
-        let message = failure(&mut world, "resource", json!({"type": "Volume", "path": ".0"}));
+        let message = failure(
+            &mut world,
+            "resource",
+            json!({"type": "Volume", "path": ".0"}),
+        );
         assert_eq!(message, "resource Volume.0 is NaN or infinite");
     }
 
@@ -506,7 +533,10 @@ mod tests {
             "resource",
             json!({"type": "Score", "path": ".missing"}),
         );
-        assert!(message.starts_with("bad path \".missing\" on resource Score: "), "{message}");
+        assert!(
+            message.starts_with("bad path \".missing\" on resource Score: "),
+            "{message}"
+        );
         assert!(message.contains("missing"), "{message}");
     }
 
@@ -514,7 +544,10 @@ mod tests {
     fn bad_arguments_name_the_check() {
         let mut world = world_with_types();
         let message = failure(&mut world, "resource", json!({"path": ".0"}));
-        assert!(message.starts_with("check resource has bad arguments: "), "{message}");
+        assert!(
+            message.starts_with("check resource has bad arguments: "),
+            "{message}"
+        );
     }
 
     #[test]
@@ -525,6 +558,9 @@ mod tests {
         let mut world = World::new();
         crate::checks::register_driver_check_in_world(&mut world, "resource".to_owned(), custom);
         register_reflect_checks(&mut world);
-        assert_eq!(run_check(&mut world, "resource", Value::Null), Ok(json!(42)));
+        assert_eq!(
+            run_check(&mut world, "resource", Value::Null),
+            Ok(json!(42))
+        );
     }
 }
