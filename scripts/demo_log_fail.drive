@@ -1,6 +1,9 @@
-# A log that names a check nobody registered fails the command, like an unknown check in expect.
+# A log that names a check nobody registered stops the run before it starts, like an unknown check
+# in expect.
 # Run from the crate folder:
 #   cargo run --example driver_demo -- --input-script scripts/demo_log_fail.drive --seed 42
-# Expected: an error naming `no_such_check` and the registered checks, and exit code 1.
+# expected exit code: 2
+# Expected: an error naming `no_such_check` and the registered checks, nothing runs, and exit
+# code 2.
 log "{no_such_check}"
 quit

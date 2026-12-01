@@ -954,6 +954,16 @@ impl DriverQueue {
         skipped
     }
 
+    /// The first queued command that came from a script line and has not started, or none when
+    /// no such command is left. The `quit` the driver adds at the end of a script has no line, so
+    /// it never counts.
+    pub(crate) fn next_script_command(&self) -> Option<Arc<CommandOrigin>> {
+        self.steps.iter().find_map(|step| match step {
+            DriverStep::BeginCommand(origin) if origin.line.is_some() => Some(Arc::clone(origin)),
+            _ => None,
+        })
+    }
+
     /// Records that a target resolution was queued and has not run yet, so the queue is not idle
     /// even though the command's steps are not queued yet.
     pub fn begin_target_resolution(&mut self) {

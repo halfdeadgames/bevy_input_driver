@@ -328,11 +328,13 @@ pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
 }
 
 /// Queues a world command that exits the app. It reads the failure counts only when it runs, so
-/// an `expect` queued earlier in the same frame is already counted.
+/// an `expect` queued earlier in the same frame is already counted. It also marks the exit as the
+/// driver's own, so the driver does not report it as the game exiting early.
 pub fn queue_quit(commands: &mut Commands) {
     commands.queue(|world: &mut World| {
-        let status = world.resource::<DriverStatus>();
-        let exit = exit_for_failures(status);
+        let mut status = world.resource_mut::<DriverStatus>();
+        status.driver_exit_written = true;
+        let exit = exit_for_failures(&status);
         world.resource_mut::<Messages<AppExit>>().write(exit);
     });
 }

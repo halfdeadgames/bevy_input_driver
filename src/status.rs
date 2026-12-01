@@ -175,6 +175,12 @@ pub struct DriverStatus {
     pub(crate) active_command: Option<ActiveCommand>,
     #[serde(skip)]
     pub(crate) stop_request: Option<StopRequest>,
+    /// True once the driver itself wrote an `AppExit`, so a later exit is the driver's own.
+    #[serde(skip)]
+    pub(crate) driver_exit_written: bool,
+    /// True once the run reached a `quit` step, which is the end of a script run.
+    #[serde(skip)]
+    pub(crate) quit_reached: bool,
 }
 
 /// How one command ended.
@@ -399,6 +405,11 @@ impl DriverStatus {
         {
             self.push_result(&active.origin, CommandOutcome::Ok, None);
         }
+    }
+
+    /// Where the command that is running now came from, if one is running.
+    pub(crate) fn active_origin(&self) -> Option<&CommandOrigin> {
+        self.active_command.as_ref().map(|active| active.origin.as_ref())
     }
 
     /// Forgets the current command without a result, and any pending request to stop the queue,

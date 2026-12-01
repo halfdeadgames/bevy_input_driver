@@ -1191,7 +1191,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
 }
 
 // The candidate closest to `name`, when it is close enough to be a likely typo.
-fn closest<'candidate>(
+pub(crate) fn closest<'candidate>(
     name: &str,
     candidates: impl Iterator<Item = &'candidate str>,
 ) -> Option<&'candidate str> {
@@ -1203,7 +1203,7 @@ fn closest<'candidate>(
         .map(|(_, candidate)| candidate)
 }
 
-fn did_you_mean(suggestion: Option<&str>) -> String {
+pub(crate) fn did_you_mean(suggestion: Option<&str>) -> String {
     suggestion.map_or_else(String::new, |close| format!("; did you mean \"{close}\"?"))
 }
 

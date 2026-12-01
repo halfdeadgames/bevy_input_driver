@@ -119,6 +119,7 @@ fn main() -> AppExit {
             (
                 collect_typed_text,
                 step_demo_state,
+                quit_on_escape,
                 accumulate_scroll,
                 accumulate_pinch,
                 accumulate_rotation,
@@ -236,6 +237,13 @@ fn step_demo_state(
             DemoState::Idle | DemoState::Paused => DemoState::Running,
             DemoState::Running => DemoState::Paused,
         });
+    }
+}
+
+/// Escape quits like in a normal game; `scripts/demo_game_exits_fail.drive` uses it.
+fn quit_on_escape(keys: Res<ButtonInput<KeyCode>>, mut exits: MessageWriter<AppExit>) {
+    if keys.just_pressed(KeyCode::Escape) {
+        exits.write(AppExit::Success);
     }
 }
 

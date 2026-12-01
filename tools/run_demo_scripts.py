@@ -2,20 +2,37 @@
 """Runs every scripts/*.jsonl and scripts/*.drive through the driver demo, one at a time.
 
 A script whose name ends in `_fail.jsonl` or `_fail.drive` must exit with code 1; every other
-script must exit with code 0. Prints a pass/fail table and exits non-zero if any script gives
-another code.
+script must exit with code 0. A script can name another code in a comment line near its top,
+such as `# expected exit code: 2` (`//` works in a .jsonl file); that line wins over the name.
+Prints a pass/fail table and exits non-zero if any script gives another code.
 
 Usage: python tools/run_demo_scripts.py [script.jsonl|script.drive ...]
 """
 
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DECLARED_EXIT_CODE = re.compile(r"^\s*(?:#|//)\s*expected exit code:\s*(\d+)\s*$", re.IGNORECASE)
+# Only the header is searched, so a comment deep in a script is never mistaken for the rule.
+HEADER_LINES = 20
+
+
+def declared_exit_code(script: Path) -> int | None:
+    with script.open(encoding="utf-8-sig") as lines:
+        for _, line in zip(range(HEADER_LINES), lines):
+            match = DECLARED_EXIT_CODE.match(line)
+            if match:
+                return int(match.group(1))
+    return None
 
 
 def expected_exit_code(script: Path) -> int:
+    declared = declared_exit_code(script)
+    if declared is not None:
+        return declared
     return 1 if script.stem.endswith("_fail") else 0
 
 

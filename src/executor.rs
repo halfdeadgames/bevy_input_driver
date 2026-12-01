@@ -24,6 +24,7 @@ use crate::{
     remote_call::queue_remote_call,
     render_readiness::RenderReadiness,
     screenshot::{ScreenshotCrop, request_screenshot},
+    script_file::GAME_EXITED_EARLY_EXIT_CODE,
     seed::queue_set_seed,
     state_handlers::queue_state_operation,
     status::DriverStatus,
@@ -45,8 +46,55 @@ impl Plugin for DriverExecutorPlugin {
                 (refresh_window_status, execute_driver_steps)
                     .chain()
                     .before(InputSystems),
-            );
+            )
+            .add_systems(Last, report_game_exit_before_script_end);
     }
+}
+
+/// Turns an exit the game made before its launch script reached `quit` into exit code
+/// [`GAME_EXITED_EARLY_EXIT_CODE`], and records which script line did not run.
+///
+/// The driver's own exits are not touched: they set `driver_exit_written` when they are written.
+/// An error exit the game wrote itself comes first in the queue, so Bevy keeps the game's code. A
+/// game that writes its exit later in `Last` than this system is not seen until the next frame,
+/// which never comes.
+pub fn report_game_exit_before_script_end(
+    mut exits: MessageReader<AppExit>,
+    mut commands: Commands,
+    mut status: ResMut<DriverStatus>,
+    queue: Res<DriverQueue>,
+) {
+    let script_running = status.script_loaded.is_some()
+        && !status.quit_reached
+        && !status.driver_exit_written;
+    // Read every exit even when the script is not running, so an old one is never seen later.
+    let game_exited = exits.read().count() > 0;
+    if !script_running || !game_exited {
+        return;
+    }
+    // A script command still running (a wait, a drag) is the line that did not finish; otherwise
+    // name the first line that had not started.
+    let running = status.active_origin().filter(|origin| origin.line.is_some());
+    let message = match running {
+        Some(origin) => format!(
+            "the game exited before the script finished; running line: {}",
+            origin.location()
+        ),
+        None => match queue.next_script_command() {
+            Some(origin) => format!(
+                "the game exited before the script finished; next line: {}",
+                origin.location()
+            ),
+            None => "the game exited before the script finished".to_owned(),
+        },
+    };
+    status.record_error(format!(
+        "{message} (exiting with code {GAME_EXITED_EARLY_EXIT_CODE})"
+    ));
+    status.driver_exit_written = true;
+    // A system cannot read and write `AppExit` at once; the command runs at the end of `Last`,
+    // before the app checks for an exit.
+    commands.write_message(AppExit::from_code(GAME_EXITED_EARLY_EXIT_CODE));
 }
 
 /// Copies the primary window's physical size and winit's minimized and focus answers into
@@ -168,6 +216,7 @@ pub fn execute_driver_steps(
             match step {
                 DriverStep::EndFrame => break,
                 DriverStep::Quit => {
+                    status.quit_reached = true;
                     queue.begin_quit_wait(now);
                     break;
                 }
@@ -1016,6 +1065,81 @@ mod tests {
         let status = app.world().resource::<DriverStatus>();
         assert_eq!(status.commands_skipped, 1);
         assert_eq!(status.checks_failed, 2);
+    }
+
+    #[derive(Resource)]
+    struct GameExitsNow(AppExit);
+
+    fn game_exits(wanted: Res<GameExitsNow>, mut exits: MessageWriter<AppExit>) {
+        exits.write(wanted.0.clone());
+    }
+
+    fn script_app(lines: &[&str]) -> App {
+        let mut app = wait_until_app();
+        app.add_message::<AppExit>();
+        app.add_systems(Update, game_exits.run_if(resource_exists::<GameExitsNow>));
+        enqueue_lines(&mut app, "t.drive", lines);
+        app.world_mut().resource_mut::<DriverStatus>().script_loaded = Some("t.drive".to_owned());
+        app
+    }
+
+    #[test]
+    fn a_game_exit_during_a_script_line_becomes_code_three_and_names_the_running_line() {
+        let mut app = script_app(&["wait_frames 3", "wait_frames 3", "quit"]);
+        app.update();
+        app.insert_resource(GameExitsNow(AppExit::Success));
+        app.update();
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            status.errors,
+            vec![
+                "the game exited before the script finished; running line: t.drive:1 (exiting with \
+                 code 3)"
+                    .to_owned()
+            ]
+        );
+        assert_eq!(
+            written::<AppExit>(&app),
+            vec![AppExit::Success, AppExit::from_code(3)]
+        );
+    }
+
+    #[test]
+    fn a_game_error_exit_comes_before_the_driver_code_so_bevy_keeps_it() {
+        let mut app = script_app(&["wait_frames 3", "wait_frames 3", "quit"]);
+        app.update();
+        app.insert_resource(GameExitsNow(AppExit::from_code(7)));
+        app.update();
+
+        let exits = written::<AppExit>(&app);
+        assert_eq!(exits.first(), Some(&AppExit::from_code(7)));
+    }
+
+    #[test]
+    fn the_drivers_own_quit_is_not_reported_as_the_game_exiting() {
+        let mut app = script_app(&["wait_frames 1", "quit"]);
+        update_until_idle(&mut app);
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+        assert!(app.world().resource::<DriverStatus>().errors.is_empty());
+    }
+
+    #[test]
+    fn a_game_exit_after_the_script_reached_quit_is_left_alone() {
+        let mut app = script_app(&["quit"]);
+        app.world_mut().resource_mut::<DriverStatus>().quit_reached = true;
+        app.insert_resource(GameExitsNow(AppExit::Success));
+        app.update();
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn a_game_exit_without_a_launch_script_is_left_alone() {
+        let mut app = script_app(&["wait_frames 3", "quit"]);
+        app.world_mut().resource_mut::<DriverStatus>().script_loaded = None;
+        app.insert_resource(GameExitsNow(AppExit::Success));
+        app.update();
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
     }
 
     fn position_check() -> [f64; 2] {

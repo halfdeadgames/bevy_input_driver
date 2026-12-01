@@ -44,6 +44,11 @@
 //! point inside a UI node. A game that registers its own target called `name` replaces the
 //! built-in one; registering any other name twice panics at startup. The default `ui` feature enables UI nodes and `fraction`.
 //!
+//! A launch script run ends like `quit` after its last command, so `quit` is optional. The exit
+//! code is 0 when everything passed, 1 when a command failed, 2 when the script could not be used
+//! (a missing file, a bad line, or a check or target name nothing is registered under; nothing
+//! runs), and 3 when the game exited before the script finished. A panic keeps Rust's code 101.
+//!
 //! A launch script whose path ends in `.drive` uses the text format instead of JSON Lines, for
 //! example `key_tap Space hold_frames=3` and `expect player_hp >= 3`. See
 //! [`text_script`] and `docs/script-format.md`. `drive/send` also takes `.drive` lines as strings.

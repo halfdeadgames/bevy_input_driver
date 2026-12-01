@@ -9,19 +9,29 @@ use std::{
 use bevy::{app::AppExit, log::info, prelude::*};
 
 use crate::{
+    checks::DriverChecks,
     commands::{CommandParseError, DriverCommand, parse_marked_command_text},
     plugin::DriverSettings,
     real_input::RealInputBlocking,
     status::DriverStatus,
     steps::{DriverQueue, SourcedCommand},
-    text_script::{TextParseError, parse_marked_text_line, strip_text_comment},
+    targets::DriverTargets,
+    text_script::{
+        TextParseError, closest, did_you_mean, parse_marked_text_line, strip_text_comment,
+    },
 };
 
 const SCRIPT_ARGUMENT: &str = "--input-script";
 
-/// Exit code when a launch script cannot be used, so the run ends instead of idling. It differs
-/// from code 1 (a failed check or target) so a caller can tell "never started" from "failed".
+/// Exit code when a launch script cannot be used, so the run ends instead of idling: the file is
+/// missing or has a bad line, or a command names a check or target that nothing is registered
+/// under. It differs from code 1 (a failed command) so a caller can tell "never started" from
+/// "failed".
 pub const SCRIPT_NOT_RUN_EXIT_CODE: u8 = 2;
+
+/// Exit code when the game exited on its own (or its window closed) before the launch script
+/// reached its `quit`. A panic is not covered and keeps Rust's code 101.
+pub const GAME_EXITED_EARLY_EXIT_CODE: u8 = 3;
 
 /// Why a launch script could not be used.
 #[derive(Debug)]
@@ -52,6 +62,19 @@ pub enum ScriptFileError {
         line: usize,
         /// Parse failure, with the column.
         source: TextParseError,
+    },
+    /// A command names a check or target that nothing is registered under.
+    UnknownName {
+        /// Script path.
+        path: PathBuf,
+        /// One-based line number.
+        line: usize,
+        /// What the name is for: `check` or `target`.
+        kind: &'static str,
+        /// The name the script used.
+        name: String,
+        /// Every name registered for that kind, sorted.
+        registered: Vec<String>,
     },
 }
 
@@ -85,6 +108,25 @@ impl fmt::Display for ScriptFileError {
                     source.message
                 ),
             },
+            Self::UnknownName {
+                path,
+                line,
+                kind,
+                name,
+                registered,
+            } => {
+                let suggestion = closest(name, registered.iter().map(String::as_str));
+                let hint = match suggestion {
+                    Some(_) => did_you_mean(suggestion),
+                    None if registered.is_empty() => format!("; no {kind}s are registered"),
+                    None => format!("; registered {kind}s: {}", registered.join(", ")),
+                };
+                write!(
+                    formatter,
+                    "script {} line {line}: unknown {kind} \"{name}\"{hint}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -208,54 +250,127 @@ fn load_script_commands(path: &Path) -> Result<Vec<ScriptCommand>, ScriptFileErr
     parse_script_text(path, &text)
 }
 
+/// The text of the `quit` the driver adds when a script does not end with one.
+const END_OF_SCRIPT_QUIT_TEXT: &str = "quit (end of script)";
+
+/// Queues the script's commands in order. A script whose last command is not `quit` gets one more
+/// `quit`, so reaching the end of a script exits the same way `quit` does.
+///
+/// The added `quit` has no line and is marked `always`, so a failure that drops the rest of the
+/// script still ends the run through it.
+fn sourced_script_commands(source: &str, commands: Vec<ScriptCommand>) -> Vec<SourcedCommand> {
+    let ends_with_quit = commands
+        .last()
+        .is_some_and(|last| last.command == DriverCommand::Quit {});
+    let mut sourced: Vec<SourcedCommand> = commands
+        .into_iter()
+        .map(|script_command| SourcedCommand {
+            source: source.to_owned(),
+            line: Some(script_command.line),
+            text: script_command.text,
+            always: script_command.always,
+            command: script_command.command,
+        })
+        .collect();
+    if !ends_with_quit {
+        sourced.push(SourcedCommand {
+            source: source.to_owned(),
+            line: None,
+            text: END_OF_SCRIPT_QUIT_TEXT.to_owned(),
+            always: true,
+            command: DriverCommand::Quit {},
+        });
+    }
+    sourced
+}
+
+/// Finds every check or target name in the script that nothing is registered under, in script
+/// order. Entity `Name` lookups are not checked here: those entities do not exist yet.
+fn unknown_name_errors(
+    path: &Path,
+    commands: &[ScriptCommand],
+    checks: &DriverChecks,
+    targets: &DriverTargets,
+) -> Vec<ScriptFileError> {
+    let registered_checks = checks.names();
+    let registered_targets = targets.names();
+    let mut problems = Vec::new();
+    for script_command in commands {
+        let names = script_command.command.referenced_names();
+        let unknown = [
+            ("check", names.checks, &registered_checks),
+            ("target", names.targets, &registered_targets),
+        ];
+        for (kind, used, registered) in unknown {
+            for name in used.into_iter().filter(|name| !registered.contains(name)) {
+                problems.push(ScriptFileError::UnknownName {
+                    path: path.to_path_buf(),
+                    line: script_command.line,
+                    kind,
+                    name,
+                    registered: registered.clone(),
+                });
+            }
+        }
+    }
+    problems
+}
+
 /// Startup system: loads the launch script, if one is named, and queues its commands.
 ///
-/// The `--input-script` process argument overrides the path set on the plugin. On any error
-/// nothing is queued, the error is recorded in [`DriverStatus::errors`], and the app exits with
-/// [`SCRIPT_NOT_RUN_EXIT_CODE`]. A loaded script also starts blocking real input.
+/// The `--input-script` process argument overrides the path set on the plugin. A script that does
+/// not end with `quit` gets one, so the run ends after its last command. On any error nothing is
+/// queued, every error is recorded in [`DriverStatus::errors`], and the app exits with
+/// [`SCRIPT_NOT_RUN_EXIT_CODE`]. A check or target name that nothing is registered under is such
+/// an error. A loaded script also starts blocking real input.
 pub fn load_script_file(
     settings: Res<DriverSettings>,
     mut queue: ResMut<DriverQueue>,
     mut status: ResMut<DriverStatus>,
     mut blocking: ResMut<RealInputBlocking>,
     mut exits: MessageWriter<AppExit>,
+    checks: Res<DriverChecks>,
+    targets: Res<DriverTargets>,
 ) {
     let from_arguments = match script_path_from_arguments(std::env::args().skip(1)) {
         Ok(path) => path,
         Err(problem) => {
-            fail_script_run(&problem, &mut status, &mut exits);
+            fail_script_run(&[problem], &mut status, &mut exits);
             return;
         }
     };
     let Some(path) = from_arguments.or_else(|| settings.script_path.clone()) else {
         return;
     };
-    match load_script_commands(&path) {
-        Ok(commands) => {
-            let source = path.display().to_string();
-            let sourced = commands.into_iter().map(|script_command| SourcedCommand {
-                source: source.clone(),
-                line: Some(script_command.line),
-                text: script_command.text,
-                always: script_command.always,
-                command: script_command.command,
-            });
-            queue.enqueue_sourced_commands(sourced);
-            blocking.block_for_first_command();
-            status.script_loaded = Some(source);
+    let commands = match load_script_commands(&path) {
+        Ok(commands) => commands,
+        Err(problem) => {
+            fail_script_run(&[problem], &mut status, &mut exits);
+            return;
         }
-        Err(problem) => fail_script_run(&problem, &mut status, &mut exits),
+    };
+    let problems = unknown_name_errors(&path, &commands, &checks, &targets);
+    if !problems.is_empty() {
+        fail_script_run(&problems, &mut status, &mut exits);
+        return;
     }
+    let source = path.display().to_string();
+    queue.enqueue_sourced_commands(sourced_script_commands(&source, commands));
+    blocking.block_for_first_command();
+    status.script_loaded = Some(source);
 }
 
 fn fail_script_run(
-    problem: &ScriptFileError,
+    problems: &[ScriptFileError],
     status: &mut DriverStatus,
     exits: &mut MessageWriter<AppExit>,
 ) {
-    status.record_error(format!(
-        "{problem}; exiting with code {SCRIPT_NOT_RUN_EXIT_CODE}"
-    ));
+    for problem in problems {
+        status.record_error(format!(
+            "{problem} (exiting with code {SCRIPT_NOT_RUN_EXIT_CODE})"
+        ));
+    }
+    status.driver_exit_written = true;
     exits.write(AppExit::from_code(SCRIPT_NOT_RUN_EXIT_CODE));
 }
 
@@ -290,6 +405,8 @@ mod tests {
         });
         world.init_resource::<DriverQueue>();
         world.init_resource::<DriverStatus>();
+        world.init_resource::<DriverChecks>();
+        world.init_resource::<DriverTargets>();
         world.init_resource::<RealInputBlocking>();
         world.init_resource::<Messages<AppExit>>();
         world
@@ -341,6 +458,118 @@ mod tests {
             written_exits(&world),
             vec![AppExit::from_code(SCRIPT_NOT_RUN_EXIT_CODE)]
         );
+    }
+
+    fn returns_five() -> u32 {
+        5
+    }
+
+    fn script_command(line: usize, command: DriverCommand) -> ScriptCommand {
+        ScriptCommand {
+            line,
+            text: command.name().to_owned(),
+            always: false,
+            command,
+        }
+    }
+
+    #[test]
+    fn a_script_without_a_final_quit_gets_one() {
+        let commands = vec![script_command(3, DriverCommand::WaitFrames { frames: 1 })];
+        let sourced = sourced_script_commands("t.drive", commands);
+        assert_eq!(sourced.len(), 2);
+        assert_eq!(sourced[0].line, Some(3));
+        assert_eq!(sourced[1].command, DriverCommand::Quit {});
+        assert_eq!(sourced[1].line, None);
+        assert_eq!(sourced[1].source, "t.drive");
+        assert!(sourced[1].always);
+    }
+
+    #[test]
+    fn a_script_ending_with_quit_gets_no_second_one() {
+        let commands = vec![
+            script_command(1, DriverCommand::WaitFrames { frames: 1 }),
+            script_command(2, DriverCommand::Quit {}),
+        ];
+        assert_eq!(sourced_script_commands("t.drive", commands).len(), 2);
+    }
+
+    #[test]
+    fn an_empty_script_is_just_the_quit() {
+        let sourced = sourced_script_commands("t.drive", Vec::new());
+        assert_eq!(sourced.len(), 1);
+        assert_eq!(sourced[0].command, DriverCommand::Quit {});
+    }
+
+    #[test]
+    fn a_loaded_script_without_quit_queues_the_added_quit() {
+        let script_path = std::env::temp_dir().join(format!(
+            "bevy_input_driver_no_quit_{}.drive",
+            std::process::id()
+        ));
+        fs::write(&script_path, "wait_frames 1\n").expect("temp script should write");
+        let mut world = run_loader_with_plugin_script(script_path.clone());
+        let _ = fs::remove_file(&script_path);
+        assert!(written_exits(&world).is_empty());
+        let skipped = world
+            .resource_mut::<DriverQueue>()
+            .stop_after_failure(true);
+        assert_eq!(skipped.len(), 1);
+    }
+
+    #[test]
+    fn every_unknown_check_and_target_name_is_reported_with_its_line() {
+        let mut world = World::new();
+        crate::checks::register_driver_check_in_world(&mut world, "five".to_owned(), returns_five);
+        world.init_resource::<DriverTargets>();
+        let text = "{\"command\":\"expect\",\"check\":\"five\"}\n\
+                    {\"command\":\"expect\",\"check\":\"fiv\"}\n\
+                    {\"command\":\"click\",\"at\":{\"target\":\"cell\",\"column\":3}}\n\
+                    {\"command\":\"log\",\"text\":\"hp {five} {nope}\"}\n";
+        let path = Path::new("t.jsonl");
+        let commands = parse_script_text(path, text).expect("script should parse");
+        let problems = unknown_name_errors(
+            path,
+            &commands,
+            world.resource::<DriverChecks>(),
+            world.resource::<DriverTargets>(),
+        );
+        let messages: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            vec![
+                "script t.jsonl line 2: unknown check \"fiv\"; did you mean \"five\"?".to_owned(),
+                "script t.jsonl line 3: unknown target \"cell\"; no targets are registered"
+                    .to_owned(),
+                "script t.jsonl line 4: unknown check \"nope\"; registered checks: five".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_script_with_unknown_names_exits_with_the_script_not_run_code_before_anything_runs() {
+        let script_path = std::env::temp_dir().join(format!(
+            "bevy_input_driver_unknown_names_{}.jsonl",
+            std::process::id()
+        ));
+        fs::write(
+            &script_path,
+            "{\"command\":\"expect\",\"check\":\"nope\"}\n\
+             {\"command\":\"click\",\"at\":{\"target\":\"cell\"}}\n",
+        )
+        .expect("temp script should write");
+        let world = run_loader_with_plugin_script(script_path.clone());
+        let _ = fs::remove_file(&script_path);
+        assert_eq!(
+            written_exits(&world),
+            vec![AppExit::from_code(SCRIPT_NOT_RUN_EXIT_CODE)]
+        );
+        let status = world.resource::<DriverStatus>();
+        assert!(status.script_loaded.is_none());
+        assert_eq!(status.errors.len(), 2, "{:?}", status.errors);
+        assert!(status.errors[0].contains("line 1"), "{:?}", status.errors);
+        assert!(status.errors[1].contains("line 2"), "{:?}", status.errors);
+        assert_eq!(world.resource::<DriverQueue>().step_count(), 0);
     }
 
     #[test]

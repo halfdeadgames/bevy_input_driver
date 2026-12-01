@@ -531,7 +531,9 @@ pub enum DriverCommand {
     },
     /// Release every key and button the driver holds.
     ReleaseAll {},
-    /// Exit the app: `AppExit::Success`, or `AppExit::error()` (code 1) when any `expect` failed.
+    /// Exit the app: `AppExit::Success` (code 0), or `AppExit::error()` (code 1) when any command
+    /// failed. A launch script that does not end with `quit` gets one when it loads, so `quit` is
+    /// optional there.
     Quit {},
     /// Choose what a failure does from this command on, until another `on_failure` changes it.
     OnFailure {
@@ -777,6 +779,15 @@ fn screenshot_region_problem(
     })
 }
 
+/// The names a command refers to that the game must have registered.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReferencedNames {
+    /// Check names, from `expect`, `wait_until`, and `log` placeholders.
+    pub checks: Vec<String>,
+    /// Target kinds (the `target` key), from every position or region the command names.
+    pub targets: Vec<String>,
+}
+
 /// One piece of a `log` text: plain text, or the name of a check to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LogPiece {
@@ -937,6 +948,42 @@ impl DriverCommand {
             Self::Screenshot { region, .. } => matches!(region, Some(RegionSource::Target(_))),
             _ => false,
         }
+    }
+
+    /// The check names and target kinds the command refers to, in reading order. A `log` text
+    /// that does not parse adds nothing here, because the command reports that itself when it
+    /// runs.
+    pub(crate) fn referenced_names(&self) -> ReferencedNames {
+        let mut names = ReferencedNames::default();
+        let mut add_target = |target: &DriverTarget| names.targets.push(target.target.clone());
+        match self {
+            Self::MouseMove { at, .. } | Self::Click { at, .. } | Self::Touch { at, .. } => {
+                at.iter().for_each(&mut add_target);
+            }
+            Self::Drag { from, to, .. } | Self::TouchDrag { from, to, .. } => {
+                for position in std::iter::once(from).chain(to.as_ref()) {
+                    if let PointerPosition::Target(target) = position {
+                        add_target(target);
+                    }
+                }
+            }
+            Self::Screenshot {
+                region: Some(RegionSource::Target(target)),
+                ..
+            } => add_target(target),
+            Self::Expect { check, .. } | Self::WaitUntil { check, .. } => {
+                names.checks.push(check.clone());
+            }
+            Self::Log { text } => {
+                for piece in parse_log_template(text).unwrap_or_default() {
+                    if let LogPiece::Placeholder(name) = piece {
+                        names.checks.push(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+        names
     }
 
     /// The command's name as written in scripts, for messages.

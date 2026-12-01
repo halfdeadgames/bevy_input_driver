@@ -250,7 +250,7 @@ A failure is a failed `expect`, a `wait_until` that timed out, a target that cou
 - Every queued command that is not marked `always` is dropped. Each one gets a result with the outcome `skipped` and the message `skipped after the failure at <path>:<line>` (`command <id>` over `drive/send`), and adds 1 to `commands_skipped` in `drive/status`.
 - Everything the driver holds (keys, buttons, touches, gamepad inputs) is released, as `drive/clear` does.
 - The commands marked `always` then run in order, for cleanup such as a final screenshot.
-- A launch script then exits with code 1 once those commands are done, even though its `quit` line was skipped. Over BRP a stop drops the queued rest the same way and does not quit, unless a launch script is still queued: a stop that drops or keeps any command from a launch script quits by itself, whoever sent the failing command.
+- A launch script then exits with code 1 once those commands are done, even though its `quit` line (or the one added at the end of the script) was skipped. Over BRP a stop drops the queued rest the same way and does not quit, unless a launch script is still queued: a stop that drops or keeps any command from a launch script quits by itself, whoever sent the failing command.
 - Every `quit` first waits until no screenshot is pending, for at most 5 seconds. On the cap it records an error naming the pending paths and exits anyway. A `quit` right after a `screenshot` therefore needs no `wait_frames` before it; existing `wait_frames` lines stay harmless.
 
 `on_failure stop` and `on_failure continue` choose the mode. The command takes effect when it runs, in queue order, and stays until another `on_failure` changes it. Under `continue`, a failure only records its message and counts; every command still runs, and `quit` exits with code 1 if any failure was counted.
@@ -297,7 +297,7 @@ Section 6 covers `expect` in full.
 
 `log` writes a note that a script reader, an AI agent, or a test runner can read later. It writes an `info!` line such as `input driver log: scripts/x.drive:17: player ended at [13.12,3.25]` and adds an entry to the `notes` list of `drive/status`: the command's `id`, `source`, and `line` (as in `results`) and the filled-in `text`. The list keeps the latest 50 entries, oldest first.
 
-A name in braces is replaced by the value of the check with that name, read when the command runs. Only checks that take no arguments can be named, and the braces hold the name and nothing else. A string value is written without quotes; any other value is compact JSON, such as `[13.12,3.25]`. Write `{{` and `}}` for a literal `{` and `}`; an unclosed `{` or a lone `}` is a parse error. Reading a check for a note is not an `expect`: it adds nothing to `checks` and never counts in `checks_failed`. A name that no check has fails the `log` command, like an unknown check in `expect`; it counts in `logs_failed` of `drive/status`, so a `quit` exits with code 1. A check that exists but returns an error right now is written inline as `{player_position: error: <message>}`, and the command passes. Like any command, `log` is skipped after an earlier failure unless it is marked `always`.
+A name in braces is replaced by the value of the check with that name, read when the command runs. Only checks that take no arguments can be named, and the braces hold the name and nothing else. A string value is written without quotes; any other value is compact JSON, such as `[13.12,3.25]`. Write `{{` and `}}` for a literal `{` and `}`; an unclosed `{` or a lone `}` is a parse error. Reading a check for a note is not an `expect`: it adds nothing to `checks` and never counts in `checks_failed`. In a launch script, a name that no check has stops the run before it starts, with code 2 (see section 7). Sent over `drive/send`, the same unknown name fails the `log` command instead, like an unknown check in `expect`; it counts in `logs_failed` of `drive/status`, so a `quit` exits with code 1. A check that exists but returns an error right now is written inline as `{player_position: error: <message>}`, and the command passes. Like any command, `log` is skipped after an earlier failure unless it is marked `always`.
 
 ### Remote
 
@@ -378,7 +378,7 @@ The driver offers four ways to read game data without a check system written by 
 
 ## 7. Errors
 
-A script is parsed completely before anything runs, as JSON Lines is today. The first bad line stops loading. Nothing runs, and the process exits with code 2 (`SCRIPT_NOT_RUN_EXIT_CODE`, the same code as an unreadable or invalid JSONL script). Code 1 stays for a failed check or target.
+A script is parsed completely before anything runs, as JSON Lines is today. The first bad line stops loading. Nothing runs, and the process exits with code 2 (`SCRIPT_NOT_RUN_EXIT_CODE`, the same code as an unreadable or invalid JSONL script). Code 1 stays for a command that fails while the script runs. The full list of exit codes is at the end of this section.
 
 A parse error reports the file, line, column, what was found, and what was expected. The column is one-based and counts characters, not bytes. It is omitted only if the error concerns the whole line.
 
@@ -411,6 +411,26 @@ Rules:
 - Unknown command and unknown field messages list the valid names and may suggest the closest one.
 - A missing script file or unreadable file keeps the existing `cannot read file` message and exit code 2.
 - `Display` for the loader error prints the path as given.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every command ran and none failed. |
+| 1 | A command failed while the script ran. |
+| 2 | The script could not be used, so nothing ran. |
+| 3 | The game exited before the script finished. |
+| 101 | The game panicked. This is Rust's own code; the driver does not change it. |
+
+- The end of a launch script quits, exactly like a `quit` line, so `quit` is optional. A script whose last command is `quit` gets no second one.
+- After the script parses, and before any command runs, the driver checks every name that must be registered: the check in `expect` and `wait_until`, each `{check}` placeholder in `log`, and the target kind in every position or region (`click cell(column=3)` names the target `cell`). Each unknown name is reported with the script path and line, and a close match is suggested. All of them are listed, not only the first, and the run exits with code 2.
+- Entity names (`click "New Game"`) are not checked this way, because the entities spawn later. They fail at run time with code 1, as do names sent over `drive/send` and `remote` method names.
+- Code 3 means the game wrote its own exit, or its last window closed, before the script reached its `quit`. The error names the script line still running (`running line: t.drive:6`), or else the next line that had not started: `the game exited before the script finished; next line: t.drive:7`. If the game exited with its own error code (1 or higher), that code is kept, so code 3 only appears when the game's own exit was a success.
+
+```
+script a.drive line 8: unknown check "button_is_gren"; did you mean "button_is_green"?
+script a.drive line 9: unknown target "no_such_target"; registered targets: entity_center, name
+```
 
 ## 8. Worked example
 

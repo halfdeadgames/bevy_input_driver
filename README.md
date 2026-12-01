@@ -75,7 +75,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `resize` | `{"command":"resize","width":800,"height":600}` (really resizes the primary window, in logical pixels; each side above 0 and at most 8192, and at most 8192 physical pixels after the window's scale factor) |
 | `real_input` | `{"command":"real_input","blocked":false}` (`blocked` is required; see [Blocking real input](#blocking-real-input)) |
 | `release_all` | `{"command":"release_all"}` |
-| `quit` | `{"command":"quit"}` (exit code 1 if any `expect` check, target, or `log` failed, otherwise 0) |
+| `quit` | `{"command":"quit"}` (exit code 1 if any command failed, otherwise 0; a launch script also quits by itself when it ends, see [Exit codes](#exit-codes)) |
 | `expect` | `{"command":"expect","check":"score","arguments":{"player":1},"equals":5}` (runs your registered check; `arguments` and the comparison are optional, and `not_equals`, `less_than`, `at_most`, `greater_than`, `at_least`, and `within` can replace or extend `equals`; see [Checks](#checks); `hovered_entities` is built in) |
 | `log` | `{"command":"log","text":"player ended at {player_position}"}` (writes a note with each `{check}` replaced by that check's value; see [Log notes](#log-notes)) |
 | `set_seed` | `{"command":"set_seed","seed":42}` (sets `DriverSeed`) |
@@ -121,13 +121,31 @@ Start the game with `--drive-port <port>` first, such as `cargo run --example dr
 
 ## Launch file
 
-A JSON Lines file with one command per line. Blank lines and lines starting with `//` or `#` are skipped. The whole file is parsed first. If the file can't be read, a line is not a valid command, or `--input-script` has no path after it, nothing is queued. The problem, with the file name and line number where they apply, is logged and recorded in `drive/status` under `errors`, and the game exits with code 2. A mistyped path ends the run instead of leaving the game idle. Code 2 tells a test runner the script never ran. Code 1 means it ran and a check failed.
+A JSON Lines file with one command per line. Blank lines and lines starting with `//` or `#` are skipped. The whole file is parsed first. If the file can't be read, a line is not a valid command, or `--input-script` has no path after it, nothing is queued. The problem, with the file name and line number where they apply, is logged and recorded in `drive/status` under `errors`, and the game exits with code 2. A mistyped path ends the run instead of leaving the game idle. Code 2 tells a test runner the script never ran. Code 1 means it ran and a command failed.
 
 ```text
 cargo run -- --input-script tests/smoke.jsonl
 ```
 
 `--input-script` overrides `InputDriverPlugin::script_path`.
+
+### Exit codes
+
+A launch script run ends with one of these codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every command ran and none failed. |
+| 1 | A command failed (a check, a target, a `remote` call, a `wait_until_drawn`, or a `log`). |
+| 2 | The script could not be used, so nothing ran. |
+| 3 | The game exited before the script finished. |
+| 101 | The game panicked. This is Rust's own code; the driver does not change it. |
+
+- The end of a script quits, exactly like a `quit` line, so `quit` is optional. A script that already ends with `quit` gets no second one.
+- Code 2 covers a missing file, a bad line, and a check or target name that nothing is registered under. Every unknown name is reported with the script path and line, and a close match is suggested, such as `script t.drive line 8: unknown check "button_is_gren"; did you mean "button_is_green"?`. This is checked before any command runs.
+- Entity names (`click "New Game"`) are not checked up front, because the entities do not exist yet. A name that matches nothing fails at run time, so the exit code is 1. The same goes for names sent live over `drive/send`, and for `remote` method names.
+- Code 3 means the game wrote its own exit, or its last window closed, before the script reached its `quit`. The driver records an error that names the script line still running, or else the next line that had not started, such as `the game exited before the script finished; next line: t.drive:7`. If the game exited with its own error code (1 or higher), that code is kept, so code 3 only appears when the game's own exit was a success.
+- Try `cargo run --example driver_demo -- --input-script scripts/demo_no_quit.drive` (exits 0), `scripts/demo_unknown_name_fail.drive` (exits 2), and `scripts/demo_game_exits_fail.drive` (exits 3). Pressing Escape quits the demo. `tools/run_demo_scripts.py` reads a line such as `# expected exit code: 2` in a script's header.
 
 ### Stopping on the first failure
 
@@ -137,7 +155,7 @@ Every failure message in `errors` starts with where the command came from: `scri
 
 Mark a command that must run even after a failure, such as a final screenshot, with `always`: a word before the command in a `.drive` file (`always screenshot out/after.png`), or `"always": true` in a JSON command (`{"command":"screenshot","path":"out/after.png","always":true}`). `on_failure continue` (JSON `{"command":"on_failure","action":"continue"}`) keeps every command running after a failure, so one run reports every failure and `quit` still exits with code 1; `on_failure stop` switches back. See `scripts/demo_stop.drive` (exits 0) and `scripts/demo_stop_fail.drive` (exits 1).
 
-A script with `expect` lines and a final `quit` is a self-checking test: the process exits with code 1 if any check failed, so a test runner only needs the exit code. Try `cargo run --example driver_demo -- --input-script scripts/demo_checks.jsonl` (exits 0) and `scripts/demo_checks_fail.jsonl` (exits 1).
+A script with `expect` lines is a self-checking test: the process exits with code 1 if any check failed, so a test runner only needs the exit code. A final `quit` is optional, because the end of a script quits (see [Exit codes](#exit-codes)). Try `cargo run --example driver_demo -- --input-script scripts/demo_checks.jsonl` (exits 0) and `scripts/demo_checks_fail.jsonl` (exits 1).
 
 ## Text scripts (`.drive`)
 
@@ -156,7 +174,7 @@ expect player_pos within 0.5 of [14, 3.25]
 quit
 ```
 
-The file is parsed completely before anything runs. A bad line stops the run with exit code 2 and a message such as `script tests/menu.drive line 3 column 1: unknown command "key_tapp"; did you mean "key_tap"?`. `drive/send` also takes `.drive` lines as JSON strings, and `tools/drive.py send 'key_tap Space'` or `send-file tests/menu.drive` use that. Try `cargo run --example driver_demo -- --input-script scripts/demo_text.drive` (exits 0) and `scripts/demo_text_fail.drive` (exits 1). The full format is in `docs/script-format.md`.
+The file is parsed completely before anything runs. A bad line, or a check or target name that nothing is registered under, stops the run with exit code 2 and a message such as `script tests/menu.drive line 3 column 1: unknown command "key_tapp"; did you mean "key_tap"?`. `drive/send` also takes `.drive` lines as JSON strings, and `tools/drive.py send 'key_tap Space'` or `send-file tests/menu.drive` use that. Try `cargo run --example driver_demo -- --input-script scripts/demo_text.drive` (exits 0) and `scripts/demo_text_fail.drive` (exits 1). The full format is in `docs/script-format.md`.
 
 ## Blocking real input
 
@@ -315,7 +333,7 @@ Each result is added to `checks` in `drive/status` with `check`, `passed`, `valu
 
 Return an error from a check instead of panicking. A panic, such as an `unwrap()` on a missing resource, crashes the game with a non-zero exit code, and nothing is recorded in `checks`.
 
-`quit` exits with code 1 if `checks_failed` is above 0. The exit code reaches the operating system only if `main` returns the `AppExit` from `App::run()`: write `fn main() -> AppExit { App::new() ... .run() }`.
+`quit` exits with code 1 if `checks_failed` is above 0, and so does the end of a launch script. The exit code reaches the operating system only if `main` returns the `AppExit` from `App::run()`: write `fn main() -> AppExit { App::new() ... .run() }`.
 
 ### Reading states, resources, and components without a check system
 
