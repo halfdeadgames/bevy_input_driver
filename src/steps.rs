@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::{
     checks::{CheckResult, truncate_message},
     clipboard_injection::ClipboardAction,
-    commands::{DriverCommand, PointerPosition, ScrollUnit, TouchCommandPhase},
+    commands::{DriverCommand, PointerPosition, RegionSource, ScrollUnit, TouchCommandPhase},
     comparison::Comparison,
     gamepad_injection::{GamepadAction, GamepadSlot},
     injection::{FileDragAction, ImeAction},
@@ -171,6 +171,10 @@ pub enum DriverStep {
     Screenshot {
         /// Output path.
         path: String,
+        /// `[x, y, width, height]` in logical pixels to keep, or none for the whole window.
+        region: Option<[f32; 4]>,
+        /// Logical pixels added on every side of `region`.
+        padding: f32,
     },
     /// Ask for the primary window to be minimized, restored, or resized.
     Window(WindowAction),
@@ -476,9 +480,20 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
             timeout_seconds: *timeout_seconds,
             settle_frames: *settle_frames,
         }),
-        DriverCommand::Screenshot { path } => {
-            then_end_frame(DriverStep::Screenshot { path: path.clone() })
-        }
+        // A target region never gets here: `has_targets` sent it through `ResolveTargets`, which
+        // swaps it for pixels first.
+        DriverCommand::Screenshot {
+            path,
+            region,
+            padding,
+        } => then_end_frame(DriverStep::Screenshot {
+            path: path.clone(),
+            region: match region {
+                Some(RegionSource::Pixels(rectangle)) => Some(*rectangle),
+                Some(RegionSource::Target(_)) | None => None,
+            },
+            padding: *padding,
+        }),
         DriverCommand::WindowMinimize {} => {
             then_end_frame(DriverStep::Window(WindowAction::Minimize))
         }
@@ -1577,6 +1592,27 @@ mod tests {
         let before = queue.generation();
         queue.clear_and_release_all();
         assert_ne!(queue.generation(), before);
+    }
+
+    #[test]
+    fn a_screenshot_region_in_pixels_expands_to_one_step_and_a_name_is_deferred() {
+        assert_eq!(
+            expand(r#"{"command":"screenshot","path":"a.png","region":[1,2,3,4],"padding":2}"#),
+            vec![
+                DriverStep::Screenshot {
+                    path: "a.png".to_owned(),
+                    region: Some([1.0, 2.0, 3.0, 4.0]),
+                    padding: 2.0,
+                },
+                DriverStep::EndFrame
+            ]
+        );
+        let command = parse_command_text(r#"{"command":"screenshot","path":"a.png","region":"P"}"#)
+            .expect("command should parse");
+        assert_eq!(
+            expand_command(&command),
+            vec![DriverStep::ResolveTargets(command)]
+        );
     }
 
     #[test]

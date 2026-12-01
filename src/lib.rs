@@ -78,7 +78,9 @@ pub mod time_control;
 pub mod window_control;
 
 pub use checks::{CheckOutput, CheckResult, DriverChecks, IntoDriverCheck};
-pub use commands::{CommandParseError, DriverCommand, DriverTarget, PointerPosition};
+pub use commands::{
+    CommandParseError, DriverCommand, DriverTarget, PointerPosition, RegionSource,
+};
 pub use comparison::{Comparison, ComparisonKeys};
 pub use gamepad_injection::{DriverGamepads, GamepadSlot};
 pub use plugin::InputDriverPlugin;
@@ -86,7 +88,7 @@ pub use real_input::DriverGamepad;
 pub use render_readiness::{FailedPipeline, RenderReadiness};
 pub use seed::DriverSeed;
 pub use state_handlers::{DriverStateHandlers, InputDriverAppExt};
-pub use status::DriverStatus;
+pub use status::{DriverStatus, ScreenshotRegion};
 pub use steps::{DriverQueue, DriverStep};
 pub use targets::{DriverTargets, IntoDriverTarget, TargetError, TargetOutput};
 pub use text_script::{TextParseError, parse_text_line};

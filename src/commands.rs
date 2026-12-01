@@ -118,6 +118,43 @@ impl<'de> Deserialize<'de> for PointerPosition {
     }
 }
 
+/// The part of the window a `screenshot` keeps: pixels or something that has a rectangle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RegionSource {
+    /// `[x, y, width, height]` in logical pixels, origin top left.
+    Pixels([f32; 4]),
+    /// A UI node by `Name` (a bare string or `{"target":"name","name":"..."}`), or a game target.
+    /// Only a UI node has a rectangle; anything else fails when the command runs.
+    Target(DriverTarget),
+}
+
+impl<'de> Deserialize<'de> for RegionSource {
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
+    where
+        DeserializerType: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        match value {
+            Value::Array(_) => serde_json::from_value(value)
+                .map(Self::Pixels)
+                .map_err(|_| {
+                    DeserializerType::Error::custom(
+                        "a region given as numbers must be [x, y, width, height]",
+                    )
+                }),
+            Value::Object(_) | Value::String(_) => serde_json::from_value(value)
+                .map(Self::Target)
+                .map_err(DeserializerType::Error::custom),
+            _ => Err(DeserializerType::Error::custom(
+                "a region must be [x, y, width, height], a UI node's Name string, or an object \
+                 with a \"target\" key",
+            )),
+        }
+    }
+}
+
 const DEFAULT_TAP_HOLD_FRAMES: u32 = 1;
 const DEFAULT_DRAG_FRAMES: u32 = 10;
 /// Largest frame count one command may use.
@@ -389,6 +426,16 @@ pub enum DriverCommand {
     Screenshot {
         /// Output path.
         path: String,
+        /// Keep only this part of the window: `[x, y, width, height]` in logical pixels, or a UI
+        /// node by `Name`. Default: the whole window. A node's rectangle is read when the command
+        /// runs, not when the capture completes, and only the window edge clips it (a parent
+        /// node's clipping and scroll containers are ignored).
+        #[serde(default)]
+        region: Option<RegionSource>,
+        /// Logical pixels added on every side of `region` before it is clipped to the window.
+        /// A number of at least 0; default 0.
+        #[serde(default)]
+        padding: f32,
     },
     /// Ask Bevy to minimize the primary window. Only requests the change; use `wait_frames` and
     /// read `window_minimized` in `drive/status` to see it happen.
@@ -655,6 +702,35 @@ fn window_size_problem(width: f32, height: f32) -> Option<String> {
     })
 }
 
+fn screenshot_region_problem(
+    path: &str,
+    region: Option<&RegionSource>,
+    padding: f32,
+) -> Option<String> {
+    if !padding.is_finite() || padding < 0.0 {
+        return Some(format!(
+            "screenshot {path}: padding must be a finite number of at least 0, got {padding}"
+        ));
+    }
+    let Some(RegionSource::Pixels([x, y, width, height])) = region else {
+        return None;
+    };
+    if ![x, y, width, height]
+        .iter()
+        .all(|number| number.is_finite())
+    {
+        return Some(format!(
+            "screenshot {path}: region numbers must be finite, got [{x}, {y}, {width}, {height}]"
+        ));
+    }
+    (*width <= 0.0 || *height <= 0.0).then(|| {
+        format!(
+            "screenshot {path}: region width and height must be above 0, got [{x}, {y}, {width}, \
+             {height}]"
+        )
+    })
+}
+
 fn remote_method_problem(method: &str) -> Option<String> {
     if method.trim().is_empty() {
         return Some("remote method must not be empty".to_owned());
@@ -740,6 +816,7 @@ impl DriverCommand {
                 matches!(from, PointerPosition::Target(_))
                     || matches!(to, PointerPosition::Target(_))
             }
+            Self::Screenshot { region, .. } => matches!(region, Some(RegionSource::Target(_))),
             _ => false,
         }
     }
@@ -753,6 +830,7 @@ impl DriverCommand {
             Self::Drag { .. } => "drag",
             Self::Touch { .. } => "touch",
             Self::TouchDrag { .. } => "touch_drag",
+            Self::Screenshot { .. } => "screenshot",
             _ => "command",
         }
     }
@@ -949,6 +1027,11 @@ impl DriverCommand {
                 cursor: Some(cursor),
             } => preedit_cursor_problem(text, *cursor),
             Self::Remote { method, .. } => remote_method_problem(method),
+            Self::Screenshot {
+                path,
+                region,
+                padding,
+            } => screenshot_region_problem(path, region.as_ref(), *padding),
             Self::Expect { .. } | Self::WaitUntil { .. } => self.expect_comparison().err(),
             _ => None,
         }
@@ -1079,6 +1162,60 @@ mod tests {
                 frames: 10
             }
         );
+    }
+
+    #[test]
+    fn parses_screenshot_regions_and_padding() {
+        let DriverCommand::Screenshot {
+            region: Some(RegionSource::Target(target)),
+            padding,
+            ..
+        } = parse(r#"{"command":"screenshot","path":"a.png","region":"Panel","padding":8}"#)
+        else {
+            unreachable!("a screenshot with a Name region");
+        };
+        assert_eq!(target.target, NAME_TARGET);
+        assert_eq!(target.arguments["name"], "Panel");
+        assert_eq!(padding, 8.0);
+        assert_eq!(
+            parse(r#"{"command":"screenshot","path":"a.png","region":[0,1,320,120]}"#),
+            DriverCommand::Screenshot {
+                path: "a.png".to_owned(),
+                region: Some(RegionSource::Pixels([0.0, 1.0, 320.0, 120.0])),
+                padding: 0.0,
+            }
+        );
+        let from_object = parse(
+            r#"{"command":"screenshot","path":"a.png","region":{"target":"name","name":"P"}}"#,
+        );
+        let from_string = parse(r#"{"command":"screenshot","path":"a.png","region":"P"}"#);
+        assert_eq!(from_object, from_string);
+        assert!(from_string.has_targets());
+    }
+
+    #[test]
+    fn unusable_screenshot_regions_and_padding_are_refused() {
+        for (text, expected) in [
+            (
+                r#"{"command":"screenshot","path":"a.png","region":[0,0,0,10]}"#,
+                "region width and height must be above 0",
+            ),
+            (
+                r#"{"command":"screenshot","path":"a.png","region":[0,0,10]}"#,
+                "[x, y, width, height]",
+            ),
+            (
+                r#"{"command":"screenshot","path":"a.png","region":5}"#,
+                "a region must be",
+            ),
+            (
+                r#"{"command":"screenshot","path":"a.png","padding":-1}"#,
+                "padding must be a finite number of at least 0",
+            ),
+        ] {
+            let problem = parse_command_text(text).expect_err("the command is unusable");
+            assert!(problem.to_string().contains(expected), "{text}: {problem}");
+        }
     }
 
     #[test]
@@ -1343,7 +1480,9 @@ mod tests {
         assert_eq!(
             parse(r#"{"command":"screenshot","path":"shots/a.png"}"#),
             DriverCommand::Screenshot {
-                path: "shots/a.png".to_owned()
+                path: "shots/a.png".to_owned(),
+                region: None,
+                padding: 0.0,
             }
         );
         assert_eq!(

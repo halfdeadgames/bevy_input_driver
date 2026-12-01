@@ -19,6 +19,22 @@ const MAXIMUM_RECORDED_ERRORS: usize = 50;
 const MAXIMUM_RECORDED_STATE_OPERATIONS: usize = 50;
 const MAXIMUM_RECORDED_CHECKS: usize = 50;
 
+const MAXIMUM_RECORDED_SCREENSHOT_REGIONS: usize = 50;
+
+/// A saved screenshot that was cropped to a region.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScreenshotRegion {
+    /// Where the file was written.
+    pub path: String,
+    /// The region kept as `[x, y, width, height]` in logical pixels, after padding and clipping to
+    /// the window.
+    pub region: [f32; 4],
+    /// Width and height of the saved file in pixels.
+    pub image: [u32; 2],
+    /// True when padding or the node reached outside the window and the region was cut to fit.
+    pub clipped: bool,
+}
+
 /// A finger the driver put down and has not lifted.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct HeldTouch {
@@ -49,6 +65,9 @@ pub struct DriverStatus {
     pub pending_screenshots: Vec<String>,
     /// Screenshot paths written successfully.
     pub screenshots_saved: Vec<String>,
+    /// The latest 50 saved screenshots that were cropped to a region, oldest first. Older entries
+    /// are dropped here; `screenshots_saved` keeps every path.
+    pub screenshot_regions: Vec<ScreenshotRegion>,
     /// The most recent 50 errors.
     pub errors: Vec<String>,
     /// Path of the launch script that was loaded, if any.
@@ -295,6 +314,18 @@ impl DriverStatus {
     pub fn note_screenshot_saved(&mut self, path: &str) {
         self.remove_one_pending_screenshot(path);
         self.screenshots_saved.push(path.to_owned());
+    }
+
+    /// Records a finished screenshot like [`DriverStatus::note_screenshot_saved`] and keeps what
+    /// region it was cropped to, dropping the oldest past 50.
+    pub fn note_region_screenshot_saved(&mut self, saved: ScreenshotRegion) {
+        self.note_screenshot_saved(&saved.path);
+        self.screenshot_regions.push(saved);
+        let excess = self
+            .screenshot_regions
+            .len()
+            .saturating_sub(MAXIMUM_RECORDED_SCREENSHOT_REGIONS);
+        self.screenshot_regions.drain(..excess);
     }
 
     /// Removes one matching screenshot from the pending list after it failed.

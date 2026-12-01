@@ -1,0 +1,14 @@
+// Self-checking test of region screenshots for examples/driver_demo.rs. Run from the crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_region.jsonl --seed 42
+// Expected: three cropped files appear in target/driver-region, no target fails, and the process
+// exits with code 0.
+{"command":"wait_until_drawn"}
+// A UI node by Name: the button (200 by 80 at (40, 40)) plus 8 pixels on every side.
+{"command":"screenshot","path":"target/driver-region/button.png","region":"button","padding":8}
+// A pixel rectangle: x, y, width, height in logical pixels.
+{"command":"screenshot","path":"target/driver-region/top-left.png","region":[0,0,320,120]}
+// Partly outside the window: the part left of and above the window is cut and clipped is reported.
+{"command":"screenshot","path":"target/driver-region/clipped.png","region":[-20,-20,100,100]}
+// Gives the asynchronous captures time to be written before the app exits.
+{"command":"wait_frames","frames":10}
+{"command":"quit"}

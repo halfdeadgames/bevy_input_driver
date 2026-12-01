@@ -1,0 +1,11 @@
+// Deliberately failing test of region screenshots for examples/driver_demo.rs. Run from the crate
+// folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_region_fail.jsonl --seed 42
+// Expected: two region errors appear, no file is written, and the process exits with code 1.
+{"command":"wait_until_drawn"}
+// Proves a name that no entity has fails: the error names the screenshot path, and no file is
+// written. A failed Name lookup counts in targets_failed, which makes quit exit with code 1.
+{"command":"screenshot","path":"target/driver-region-fail/nothing.png","region":"Nothing"}
+// Proves a game target fails as a region: it only gives a point, and the error says so.
+{"command":"screenshot","path":"target/driver-region-fail/point.png","region":{"target":"entity_center","entity":{"entity_named":"button"}}}
+{"command":"quit"}

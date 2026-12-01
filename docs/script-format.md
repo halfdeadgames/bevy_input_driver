@@ -196,13 +196,21 @@ Rules for every table:
 
 | Command | Positional | Optional | Example text | Equivalent JSON |
 | --- | --- | --- | --- | --- |
-| `screenshot` | `path` | | `screenshot shots/menu.png` | `{"command":"screenshot","path":"shots/menu.png"}` |
+| `screenshot` | `path` | `region` (a UI node's `Name` or `[x, y, width, height]`), `padding` (logical pixels, 0 or more, default 0) | `screenshot shots/menu.png` | `{"command":"screenshot","path":"shots/menu.png"}` |
+| `screenshot` with a region | `path` | `region`, `padding` | `screenshot shots/inv.png region="Inventory Panel" padding=8` | `{"command":"screenshot","path":"shots/inv.png","region":"Inventory Panel","padding":8}` |
 | `window_minimize` | | | `window_minimize` | `{"command":"window_minimize"}` |
 | `window_restore` | | | `window_restore` | `{"command":"window_restore"}` |
 | `focus` | `focused` | | `focus false` | `{"command":"focus","focused":false}` |
 | `resize` | `width`, `height` | | `resize 800 600` | `{"command":"resize","width":800,"height":600}` |
 
 A path with a space, `#`, or a character outside the bare-word set must be quoted. `shots/menu.png` is a bare word because `/` and `.` are allowed in bare words.
+
+A screenshot `region` can be:
+
+- A UI node by `Name`: a bare string, or `{"target":"name","name":"Inventory Panel"}`. The region is the smallest box around the node's four transformed corners, in logical pixels, so a rotated node gets its bounding box. It is looked up when the command runs, not when the capture completes, so a node that moves in between is cropped where it was. Clipping by a parent node and scroll containers is ignored: only the window edge clips, and `clipped` means that. Both the `name` point target and regions give logical window pixels, with `UiScale` taken out.
+- Pixels: `[x, y, width, height]` in logical pixels, origin top left, with width and height above 0 (text form: `screenshot shots/top.png region=[0, 0, 320, 120]`).
+
+A non-UI entity or a game-registered target only gives a point, so it fails with `region needs a UI node or [x, y, width, height]` and what was found; a failed Name lookup counts in `targets_failed`, so `quit` exits with code 1. Padding is added on every side, then the region is clipped to the window. A clipped region is reported with `clipped: true` in `screenshot_regions` of `drive/status`, next to the final `region` and the saved file's `image` size. `screenshot_regions` keeps the latest 50 entries; `screenshots_saved` keeps every path. A region fully outside the window, a window resized between the request and the capture, or a capture of 1 by 1 pixels or less (a minimized window) records an error and writes no file. Edges round outward to whole pixels after the scale factor is applied. Without the `ui` feature, a Name region fails with a message saying so, and pixel regions still work.
 
 ### Files and IME
 

@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::{
     checks::{bevy_error_message, truncate_message},
-    commands::{DriverCommand, DriverTarget},
+    commands::{DriverCommand, DriverTarget, RegionSource},
     entity_names::{EntityNameError, find_entity_named, index_names, resolve_entity_names},
     status::DriverStatus,
     steps::{DriverQueue, expand_command},
@@ -94,6 +94,13 @@ pub enum TargetError {
         /// The message the target returned.
         problem: String,
     },
+    /// A `screenshot` region by `Name` or target did not give a rectangle.
+    Region {
+        /// Output path of the screenshot.
+        path: String,
+        /// Why there is no rectangle.
+        problem: String,
+    },
     /// The target returned a position with a NaN or infinite coordinate.
     NotFinite {
         /// Name of the target.
@@ -135,6 +142,9 @@ impl fmt::Display for TargetError {
                 write!(formatter, "target \"{name}\" {problem}")
             }
             Self::Failed { name, problem } => write!(formatter, "target \"{name}\": {problem}"),
+            Self::Region { path, problem } => {
+                write!(formatter, "region of \"{path}\": {problem}")
+            }
             Self::NotFinite { name, position } => write!(
                 formatter,
                 "target \"{name}\" returned a position that is not finite: {position}"
@@ -192,16 +202,63 @@ pub fn resolve_target(world: &mut World, target: &DriverTarget) -> Result<Vec2, 
     }
 }
 
-/// Replaces every target in `command` with the position its system returns.
+/// Replaces every target in `command` with the position its system returns. A `screenshot`
+/// region that names a UI node becomes that node's `[x, y, width, height]` instead.
 ///
 /// # Errors
 ///
-/// Returns the first [`TargetError`] from [`resolve_target`].
+/// Returns the first [`TargetError`] from [`resolve_target`], or [`TargetError::Region`] when a
+/// screenshot region has no rectangle.
 pub fn resolve_command(
     world: &mut World,
     command: DriverCommand,
 ) -> Result<DriverCommand, TargetError> {
+    if let DriverCommand::Screenshot {
+        path,
+        region: Some(RegionSource::Target(target)),
+        padding,
+    } = &command
+    {
+        let rectangle =
+            resolve_region_target(world, target).map_err(|problem| TargetError::Region {
+                path: path.clone(),
+                problem,
+            })?;
+        return Ok(DriverCommand::Screenshot {
+            path: path.clone(),
+            region: Some(RegionSource::Pixels(rectangle)),
+            padding: *padding,
+        });
+    }
     command.resolve_targets(|target| resolve_target(world, target))
+}
+
+const REGION_NEEDS_RECTANGLE: &str = "region needs a UI node or [x, y, width, height]";
+
+/// The logical `[x, y, width, height]` of the UI node a region names. A game target only yields a
+/// point, so it is run to say what it found and then refused.
+fn resolve_region_target(world: &mut World, target: &DriverTarget) -> Result<[f32; 4], String> {
+    if target.target != NAME_TARGET {
+        let position = resolve_target(world, target).map_err(|problem| problem.to_string())?;
+        return Err(format!(
+            "{REGION_NEEDS_RECTANGLE}; target {:?} only gives the point ({}, {})",
+            target.target, position.x, position.y
+        ));
+    }
+    if let Some(key) = target.arguments.keys().find(|key| key.as_str() != "name") {
+        return Err(format!("a Name region takes only a name, not {key:?}"));
+    }
+    let name = target
+        .arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("a Name region needs a name string")?;
+    world
+        .run_system_cached_with::<In<String>, Result<[f32; 4], String>, _, _>(
+            region_rectangle,
+            name.to_owned(),
+        )
+        .map_err(|problem| problem.to_string())?
 }
 
 // A clear between queueing and running means the script was abandoned, so the command must not
@@ -474,10 +531,29 @@ type UiPart = Option<(&'static UiGlobalTransform, &'static ComputedNode)>;
 #[cfg(not(feature = "ui"))]
 type UiPart = ();
 
+// `ComputedNode::inverse_scale_factor` is 1 / (window scale factor * `UiScale`), so physical
+// pixels times it are UI units. Multiplying by `UiScale` again gives logical window pixels.
+#[cfg(feature = "ui")]
+type UiScaleParam<'world> = Option<Res<'world, bevy::ui::UiScale>>;
+#[cfg(not(feature = "ui"))]
+type UiScaleParam<'world> = ();
+
+/// `UiScale`, or 1 when the app has no UI plugin and so no UI scaling.
+#[cfg(feature = "ui")]
+fn ui_scale_value(ui_scale: &UiScaleParam) -> f32 {
+    ui_scale.as_ref().map_or(1.0, |scale| scale.0)
+}
+
+#[cfg(not(feature = "ui"))]
+fn ui_scale_value(_ui_scale: &UiScaleParam) -> f32 {
+    1.0
+}
+
 /// None when the entity is not a UI node.
 #[cfg(feature = "ui")]
 fn ui_position(
     ui: Option<(&UiGlobalTransform, &ComputedNode)>,
+    ui_scale: f32,
     fraction: Vec2,
     name: &str,
 ) -> Option<Result<Vec2, String>> {
@@ -490,13 +566,18 @@ fn ui_position(
     Some(Ok(point_in_node(
         transform.affine(),
         computed.size,
-        computed.inverse_scale_factor,
+        computed.inverse_scale_factor * ui_scale,
         fraction,
     )))
 }
 
 #[cfg(not(feature = "ui"))]
-fn ui_position(_ui: (), _fraction: Vec2, _name: &str) -> Option<Result<Vec2, String>> {
+fn ui_position(
+    _ui: (),
+    _ui_scale: f32,
+    _fraction: Vec2,
+    _name: &str,
+) -> Option<Result<Vec2, String>> {
     None
 }
 
@@ -556,6 +637,94 @@ fn single_entity_named(
     }
 }
 
+/// `[x, y, width, height]` in logical pixels of the axis-aligned box around a node's four
+/// transformed corners.
+#[cfg(feature = "ui")]
+fn node_rectangle(
+    transform: bevy::math::Affine2,
+    physical_size: Vec2,
+    inverse_scale_factor: f32,
+) -> [f32; 4] {
+    let corners = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(0.0, 1.0),
+    ]
+    .map(|fraction| point_in_node(transform, physical_size, inverse_scale_factor, fraction));
+    let minimum = corners[1..].iter().fold(corners[0], |lowest, corner| lowest.min(*corner));
+    let maximum = corners[1..].iter().fold(corners[0], |highest, corner| highest.max(*corner));
+    let size = maximum - minimum;
+    [minimum.x, minimum.y, size.x, size.y]
+}
+
+/// None when the entity is not a UI node.
+#[cfg(feature = "ui")]
+fn ui_rectangle(
+    ui: Option<(&UiGlobalTransform, &ComputedNode)>,
+    ui_scale: f32,
+    name: &str,
+) -> Option<Result<[f32; 4], String>> {
+    let (transform, computed) = ui?;
+    if computed.size.x <= 0.0 || computed.size.y <= 0.0 {
+        return Some(Err(format!(
+            "{name:?} is not laid out yet or has display none"
+        )));
+    }
+    Some(Ok(node_rectangle(
+        transform.affine(),
+        computed.size,
+        computed.inverse_scale_factor * ui_scale,
+    )))
+}
+
+#[cfg(not(feature = "ui"))]
+fn ui_rectangle(_ui: (), _ui_scale: f32, _name: &str) -> Option<Result<[f32; 4], String>> {
+    None
+}
+
+#[cfg(feature = "ui")]
+const UI_FEATURE_NOTE: &str = "";
+#[cfg(not(feature = "ui"))]
+const UI_FEATURE_NOTE: &str =
+    " (the `ui` feature of bevy_input_driver is off, so no entity counts as a UI node)";
+
+/// What [`region_rectangle`] reads from each named entity, disabled ones included.
+type RegionEntities<'world, 'state> = Query<
+    'world,
+    'state,
+    (Has<Disabled>, Option<&'static InheritedVisibility>, UiPart),
+    Allow<Disabled>,
+>;
+
+/// The built-in region lookup: the logical rectangle of the one UI node with `Name` `name`.
+fn region_rectangle(
+    In(name): In<String>,
+    names: NamedEntities,
+    entities: RegionEntities,
+    targets: Option<Res<DriverTargets>>,
+    ui_scale: UiScaleParam,
+) -> Result<[f32; 4], String> {
+    if name.is_empty() {
+        return Err("a Name region needs a non-empty name".to_owned());
+    }
+    let entity = single_entity_named(&names, targets.as_deref(), &name)?;
+    let (is_disabled, visibility, ui) = entities.get(entity).map_err(|_| {
+        format!("the entity named {name:?} ({entity}) disappeared while looking it up")
+    })?;
+    if is_disabled {
+        return Err(format!("the entity named {name:?} ({entity}) is disabled"));
+    }
+    if visibility.is_some_and(|visibility| !visibility.get()) {
+        return Err(format!("the entity named {name:?} ({entity}) is hidden"));
+    }
+    ui_rectangle(ui, ui_scale_value(&ui_scale), &name).unwrap_or_else(|| {
+        Err(format!(
+            "{REGION_NEEDS_RECTANGLE}; {name:?} ({entity}) is not a UI node{UI_FEATURE_NOTE}"
+        ))
+    })
+}
+
 fn camera_position(
     cameras: &Query<(&Camera, &GlobalTransform, &RenderTarget)>,
     primary_window: Entity,
@@ -605,6 +774,7 @@ fn name_target(
     cameras: Query<(&Camera, &GlobalTransform, &RenderTarget)>,
     primary_window: Query<Entity, With<PrimaryWindow>>,
     targets: Option<Res<DriverTargets>>,
+    ui_scale: UiScaleParam,
 ) -> Result<Vec2> {
     let name = arguments.name.as_str();
     if name.is_empty() {
@@ -621,7 +791,9 @@ fn name_target(
     if visibility.is_some_and(|visibility| !visibility.get()) {
         return Err(format!("the entity named {name:?} ({entity}) is hidden").into());
     }
-    if let Some(position) = ui_position(ui, fraction.unwrap_or(Vec2::splat(0.5)), name) {
+    let fraction_or_center = fraction.unwrap_or(Vec2::splat(0.5));
+    if let Some(position) = ui_position(ui, ui_scale_value(&ui_scale), fraction_or_center, name)
+    {
         return Ok(position?);
     }
     if fraction.is_some() {
@@ -1271,6 +1443,111 @@ mod tests {
             serde_json::json!({"name": "Rock", "fraction": [0.5, 0.5]}),
         );
         assert!(problem.contains("fraction"), "{problem}");
+    }
+
+    fn region_failure(app: &mut App, region: &str) -> String {
+        let command = parse_command_text(&format!(
+            r#"{{"command":"screenshot","path":"shots/a.png","region":{region}}}"#
+        ))
+        .expect("command should parse");
+        resolve_command(app.world_mut(), command)
+            .expect_err("the region has no rectangle")
+            .to_string()
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_name_region_becomes_the_logical_rectangle_of_the_ui_node() {
+        let mut app = name_app();
+        // Scale factor 2: 400 by 200 physical pixels centered at (400, 300) physical.
+        app.world_mut().spawn((
+            Name::new("Panel"),
+            UiGlobalTransform::from_translation(Vec2::new(400.0, 300.0)),
+            ComputedNode {
+                size: Vec2::new(400.0, 200.0),
+                inverse_scale_factor: 0.5,
+                ..default()
+            },
+        ));
+        let command = parse_command_text(
+            r#"{"command":"screenshot","path":"a.png","region":"Panel","padding":4}"#,
+        )
+        .expect("command should parse");
+        let resolved = resolve_command(app.world_mut(), command).expect("the node has a rectangle");
+        assert_eq!(
+            resolved,
+            DriverCommand::Screenshot {
+                path: "a.png".to_owned(),
+                region: Some(RegionSource::Pixels([100.0, 100.0, 200.0, 100.0])),
+                padding: 4.0,
+            }
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_scale_does_not_change_logical_window_pixels() {
+        let mut app = name_app();
+        app.world_mut().insert_resource(bevy::ui::UiScale(2.0));
+        // Window scale factor 2 and UiScale 2: Bevy stores 1 / 4 as the inverse scale factor.
+        app.world_mut().spawn((
+            Name::new("Panel"),
+            UiGlobalTransform::from_translation(Vec2::new(400.0, 300.0)),
+            ComputedNode {
+                size: Vec2::new(400.0, 200.0),
+                inverse_scale_factor: 0.25,
+                ..default()
+            },
+        ));
+        let point = target_named(NAME_TARGET, serde_json::json!({"name": "Panel"}));
+        assert_eq!(
+            resolve_target(app.world_mut(), &point),
+            Ok(Vec2::new(200.0, 150.0))
+        );
+        assert_eq!(
+            resolve_region_target(app.world_mut(), &point_target("Panel")),
+            Ok([100.0, 100.0, 200.0, 100.0])
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    fn point_target(name: &str) -> DriverTarget {
+        target_named(NAME_TARGET, serde_json::json!({ "name": name }))
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_turned_node_is_boxed_by_its_four_corners() {
+        use bevy::math::Affine2;
+        let turned = Affine2::from_angle_translation(
+            std::f32::consts::FRAC_PI_2,
+            Vec2::new(100.0, 50.0),
+        );
+        let [x, y, width, height] = node_rectangle(turned, Vec2::new(40.0, 20.0), 1.0);
+        for (actual, expected) in [(x, 90.0), (y, 30.0), (width, 20.0), (height, 40.0)] {
+            assert!((actual - expected).abs() < 0.001, "{actual} is not {expected}");
+        }
+    }
+
+    #[test]
+    fn a_region_that_only_gives_a_point_names_what_it_found() {
+        let mut app = name_app();
+        app.world_mut()
+            .spawn((Name::new("Rock"), GlobalTransform::default()));
+        let rock = region_failure(&mut app, r#""Rock""#);
+        assert!(
+            rock.starts_with(r#"region of "shots/a.png": region needs a UI node or [x, y, width, height]; "Rock" ("#),
+            "{rock}"
+        );
+        let cell = region_failure(&mut app, r#"{"target":"cell","column":3,"row":5}"#);
+        assert!(
+            cell.ends_with(r#"target "cell" only gives the point (30, 50)"#),
+            "{cell}"
+        );
+        let missing = region_failure(&mut app, r#""Nothing""#);
+        assert_eq!(missing, r#"region of "shots/a.png": no entity named "Nothing""#);
+        let fraction = region_failure(&mut app, r#"{"target":"name","name":"Rock","fraction":[0,0]}"#);
+        assert!(fraction.contains("takes only a name"), "{fraction}");
     }
 
     #[test]

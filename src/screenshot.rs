@@ -6,13 +6,16 @@ use bevy::{
     image::Image,
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    window::PrimaryWindow,
 };
 
-use crate::status::DriverStatus;
+use crate::status::{DriverStatus, ScreenshotRegion};
 
 /// Why a captured screenshot could not be written.
 #[derive(Debug)]
 pub enum ScreenshotSaveError {
+    /// The region cannot be cut out of the captured window.
+    Crop(String),
     /// The parent folder could not be created.
     CreateFolder(io::Error),
     /// The captured pixels are in a format that cannot be converted to an image file.
@@ -24,6 +27,7 @@ pub enum ScreenshotSaveError {
 impl fmt::Display for ScreenshotSaveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Crop(source) => write!(formatter, "cannot crop: {source}"),
             Self::CreateFolder(source) => write!(formatter, "cannot create folder: {source}"),
             Self::ConvertImage(source) => write!(formatter, "cannot convert image: {source}"),
             Self::WriteFile(source) => write!(formatter, "cannot write file: {source}"),
@@ -33,45 +37,238 @@ impl fmt::Display for ScreenshotSaveError {
 
 impl std::error::Error for ScreenshotSaveError {}
 
+/// The part of the window a screenshot keeps.
+///
+/// The rectangle is fixed when the command runs (a UI node's rectangle is read then, not when the
+/// capture completes). Only the window edge clips it: a parent node's clipping and scroll
+/// containers are ignored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenshotCrop {
+    /// `[x, y, width, height]` in logical pixels, origin top left.
+    pub rectangle: [f32; 4],
+    /// Logical pixels added on every side of `rectangle` before clipping to the window.
+    pub padding: f32,
+}
+
+/// The primary window as it was when the screenshot was requested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowSnapshot {
+    logical_size: [f32; 2],
+    scale_factor: f32,
+}
+
+impl WindowSnapshot {
+    fn of_primary_window(world: &mut World) -> Result<Self, String> {
+        let window = world
+            .query_filtered::<&Window, With<PrimaryWindow>>()
+            .single(world)
+            .map_err(|_| "there is no single primary window to crop".to_owned())?;
+        Ok(Self {
+            logical_size: [window.width(), window.height()],
+            scale_factor: window.scale_factor(),
+        })
+    }
+
+    /// Why a capture of `image_size` pixels cannot be the window this snapshot was taken of.
+    fn mismatch(&self, image_size: [u32; 2]) -> Option<String> {
+        if image_size[0] <= 1 && image_size[1] <= 1 {
+            return Some(format!(
+                "the capture is {} by {} pixels; the window was probably minimized after the \
+                 screenshot was requested",
+                image_size[0], image_size[1]
+            ));
+        }
+        let [width, height] = self.logical_size;
+        let differs =
+            |logical: f32, actual: u32| (logical * self.scale_factor - actual as f32).abs() > 1.0;
+        (differs(width, image_size[0]) || differs(height, image_size[1])).then(|| {
+            "the window changed size between the screenshot request and the capture".to_owned()
+        })
+    }
+}
+
+/// What [`plan_crop`] decided to cut out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropPlan {
+    /// `[x, y, width, height]` in logical pixels after padding and clipping to the window.
+    pub region: [f32; 4],
+    /// `[x, y, width, height]` in pixels of the captured image, rounded outward.
+    pub pixels: [u32; 4],
+    /// True when padding or the rectangle reached outside the window and was cut to fit.
+    pub clipped: bool,
+}
+
+/// Pads `crop` on every side, clips it to the window, and converts it to whole pixels of the
+/// captured image, rounding outward.
+///
+/// `window_size` is the window's logical size, `scale_factor` converts logical to physical
+/// pixels, and `image_size` is the captured image in pixels.
+///
+/// # Errors
+///
+/// Returns a plain message when nothing of the padded region is inside the window.
+pub fn plan_crop(
+    crop: &ScreenshotCrop,
+    window_size: [f32; 2],
+    scale_factor: f32,
+    image_size: [u32; 2],
+) -> Result<CropPlan, String> {
+    let [x, y, width, height] = crop.rectangle;
+    let left = x - crop.padding;
+    let top = y - crop.padding;
+    let right = x + width + crop.padding;
+    let bottom = y + height + crop.padding;
+    let kept_left = left.max(0.0);
+    let kept_top = top.max(0.0);
+    let kept_right = right.min(window_size[0]);
+    let kept_bottom = bottom.min(window_size[1]);
+    if kept_right <= kept_left || kept_bottom <= kept_top {
+        return Err(format!(
+            "the region [{left}, {top}, {}, {}] (after padding) is outside the {} by {} window",
+            right - left,
+            bottom - top,
+            window_size[0],
+            window_size[1]
+        ));
+    }
+    // Converting pixels to logical and back leaves float noise such as 600.00006, which `ceil`
+    // would turn into one extra pixel, so values are snapped to 1/1000 of a pixel first.
+    let to_pixels = |logical: f32, limit: u32, round_up: bool| {
+        let physical = (logical * scale_factor * 1000.0).round() / 1000.0;
+        let rounded = if round_up {
+            physical.ceil()
+        } else {
+            physical.floor()
+        };
+        (rounded as u32).min(limit)
+    };
+    let pixel_left = to_pixels(kept_left, image_size[0], false);
+    let pixel_top = to_pixels(kept_top, image_size[1], false);
+    let pixel_right = to_pixels(kept_right, image_size[0], true);
+    let pixel_bottom = to_pixels(kept_bottom, image_size[1], true);
+    if pixel_right <= pixel_left || pixel_bottom <= pixel_top {
+        return Err(format!(
+            "the region is empty in the {} by {} pixel capture",
+            image_size[0], image_size[1]
+        ));
+    }
+    Ok(CropPlan {
+        region: [
+            kept_left,
+            kept_top,
+            kept_right - kept_left,
+            kept_bottom - kept_top,
+        ],
+        pixels: [
+            pixel_left,
+            pixel_top,
+            pixel_right - pixel_left,
+            pixel_bottom - pixel_top,
+        ],
+        clipped: left < 0.0 || top < 0.0 || right > window_size[0] || bottom > window_size[1],
+    })
+}
+
 /// Queues a primary window capture and records it as pending.
 ///
 /// When the capture arrives, the image is saved to `path` (the format follows the file
-/// extension, so use `.png`) and [`DriverStatus`] is updated with the result.
+/// extension, so use `.png`) and [`DriverStatus`] is updated with the result. With a `crop`, only
+/// that part of the window is saved, and [`DriverStatus::screenshot_regions`] records what was
+/// kept; a region with nothing inside the window, or a capture whose size no longer matches the
+/// window as it was when this was called, records an error and writes no file.
 ///
 /// While [`DriverStatus::window_minimized`] is true, nothing is captured and an error is
 /// recorded instead.
-pub fn request_screenshot(commands: &mut Commands, status: &mut DriverStatus, path: String) {
+pub fn request_screenshot(
+    commands: &mut Commands,
+    status: &mut DriverStatus,
+    path: String,
+    crop: Option<ScreenshotCrop>,
+) {
     // On Windows, capturing a 0 by 0 window breaks it for good: later captures are 1 by 1 images.
     if status.window_minimized {
         status.record_error(format!("screenshot {path}: window is minimized, skipped"));
         return;
     }
     status.pending_screenshots.push(path.clone());
-    commands.spawn(Screenshot::primary_window()).observe(
-        move |captured: On<ScreenshotCaptured>, mut status: ResMut<DriverStatus>| match save_image(
-            captured.image.clone(),
-            Path::new(&path),
-        ) {
-            Ok(()) => status.note_screenshot_saved(&path),
-            Err(problem) => status.note_screenshot_failed(&path, &problem.to_string()),
-        },
-    );
+    // A world command, so the window's size is read at the moment the capture is queued.
+    commands.queue(move |world: &mut World| {
+        let crop_in_window = match crop {
+            None => None,
+            Some(crop) => match WindowSnapshot::of_primary_window(world) {
+                Ok(snapshot) => Some((crop, snapshot)),
+                Err(problem) => {
+                    world
+                        .resource_mut::<DriverStatus>()
+                        .note_screenshot_failed(&path, &problem);
+                    return;
+                }
+            },
+        };
+        world.spawn(Screenshot::primary_window()).observe(
+            move |captured: On<ScreenshotCaptured>, mut status: ResMut<DriverStatus>| {
+                match save_captured(&captured.image, Path::new(&path), crop_in_window.as_ref()) {
+                    Ok(None) => status.note_screenshot_saved(&path),
+                    Ok(Some(saved)) => status.note_region_screenshot_saved(ScreenshotRegion {
+                        path: path.clone(),
+                        ..saved
+                    }),
+                    Err(problem) => status.note_screenshot_failed(&path, &problem.to_string()),
+                }
+            },
+        );
+    });
 }
 
-fn save_image(image: Image, path: &Path) -> Result<(), ScreenshotSaveError> {
+fn save_captured(
+    image: &Image,
+    path: &Path,
+    crop: Option<&(ScreenshotCrop, WindowSnapshot)>,
+) -> Result<Option<ScreenshotRegion>, ScreenshotSaveError> {
+    // Planned before anything is written, so a region outside the window leaves no file.
+    let plan = crop
+        .map(|(crop, window)| {
+            let image_size = [image.width(), image.height()];
+            if let Some(problem) = window.mismatch(image_size) {
+                return Err(ScreenshotSaveError::Crop(problem));
+            }
+            plan_crop(crop, window.logical_size, window.scale_factor, image_size)
+                .map_err(ScreenshotSaveError::Crop)
+        })
+        .transpose()?;
+    let saved_size = save_image(image.clone(), path, plan.as_ref())?;
+    Ok(plan.map(|plan| ScreenshotRegion {
+        path: String::new(),
+        region: plan.region,
+        image: saved_size,
+        clipped: plan.clipped,
+    }))
+}
+
+fn save_image(
+    image: Image,
+    path: &Path,
+    plan: Option<&CropPlan>,
+) -> Result<[u32; 2], ScreenshotSaveError> {
     if let Some(folder) = path
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
     {
         fs::create_dir_all(folder).map_err(ScreenshotSaveError::CreateFolder)?;
     }
-    let dynamic_image = image
+    let mut dynamic_image = image
         .try_into_dynamic()
         .map_err(|source| ScreenshotSaveError::ConvertImage(source.to_string()))?;
+    if let Some(plan) = plan {
+        let [x, y, width, height] = plan.pixels;
+        dynamic_image = dynamic_image.crop_imm(x, y, width, height);
+    }
+    let saved_size = [dynamic_image.width(), dynamic_image.height()];
     dynamic_image
         .to_rgb8()
         .save(path)
-        .map_err(|source| ScreenshotSaveError::WriteFile(source.to_string()))
+        .map_err(|source| ScreenshotSaveError::WriteFile(source.to_string()))?;
+    Ok(saved_size)
 }
 
 #[cfg(test)]
@@ -80,7 +277,12 @@ mod tests {
 
     fn screenshots_requested_with(mut status: DriverStatus) -> (DriverStatus, usize) {
         let mut world = World::new();
-        request_screenshot(&mut world.commands(), &mut status, "shot.png".to_owned());
+        request_screenshot(
+            &mut world.commands(),
+            &mut status,
+            "shot.png".to_owned(),
+            None,
+        );
         world.flush();
         let capture_count = world.query::<&Screenshot>().iter(&world).count();
         (status, capture_count)
@@ -106,5 +308,120 @@ mod tests {
         assert_eq!(capture_count, 1);
         assert_eq!(status.pending_screenshots, vec!["shot.png".to_owned()]);
         assert!(status.errors.is_empty());
+    }
+
+    // A 200 by 100 logical window captured at `scale_factor`.
+    fn plan(rectangle: [f32; 4], padding: f32, scale_factor: f32) -> Result<CropPlan, String> {
+        let image_size = [
+            (200.0 * scale_factor).round() as u32,
+            (100.0 * scale_factor).round() as u32,
+        ];
+        plan_crop(
+            &ScreenshotCrop { rectangle, padding },
+            [200.0, 100.0],
+            scale_factor,
+            image_size,
+        )
+    }
+
+    fn planned(rectangle: [f32; 4], padding: f32, scale_factor: f32) -> CropPlan {
+        plan(rectangle, padding, scale_factor).expect("the region is inside the window")
+    }
+
+    #[test]
+    fn a_region_inside_the_window_is_kept_as_it_is() {
+        let result = planned([10.0, 10.0, 50.0, 20.0], 0.0, 1.0);
+        assert_eq!(result.region, [10.0, 10.0, 50.0, 20.0]);
+        assert_eq!(result.pixels, [10, 10, 50, 20]);
+        assert!(!result.clipped);
+    }
+
+    #[test]
+    fn padding_grows_every_side_and_a_scale_factor_of_two_doubles_the_pixels() {
+        let result = planned([10.0, 10.0, 50.0, 20.0], 5.0, 2.0);
+        assert_eq!(result.region, [5.0, 5.0, 60.0, 30.0]);
+        assert_eq!(result.pixels, [10, 10, 120, 60]);
+        assert!(!result.clipped);
+    }
+
+    #[test]
+    fn a_scale_factor_of_one_and_a_half_rounds_outward() {
+        // 1.5 to 6.0 physical pixels: the left edge rounds down and the right edge is exact.
+        let result = planned([1.0, 1.0, 3.0, 3.0], 0.0, 1.5);
+        assert_eq!(result.pixels, [1, 1, 5, 5]);
+        // 1.5 to 5.25 and 1.5 to 5.25: the right and bottom edges round up to 6.
+        let result = planned([1.0, 1.0, 2.5, 2.5], 0.0, 1.5);
+        assert_eq!(result.pixels, [1, 1, 5, 5]);
+    }
+
+    #[test]
+    fn each_window_edge_clips_and_reports_it() {
+        let cases = [
+            ([-10.0, 10.0, 30.0, 20.0], [0.0, 10.0, 20.0, 20.0]),
+            ([10.0, -10.0, 30.0, 30.0], [10.0, 0.0, 30.0, 20.0]),
+            ([180.0, 10.0, 40.0, 20.0], [180.0, 10.0, 20.0, 20.0]),
+            ([10.0, 90.0, 30.0, 30.0], [10.0, 90.0, 30.0, 10.0]),
+        ];
+        for (rectangle, expected) in cases {
+            let result = planned(rectangle, 0.0, 1.0);
+            assert_eq!(result.region, expected, "{rectangle:?}");
+            assert!(result.clipped, "{rectangle:?}");
+        }
+    }
+
+    #[test]
+    fn padding_past_the_window_edge_counts_as_clipped() {
+        let result = planned([0.0, 0.0, 50.0, 50.0], 5.0, 1.0);
+        assert_eq!(result.region, [0.0, 0.0, 55.0, 55.0]);
+        assert!(result.clipped);
+    }
+
+    #[test]
+    fn float_noise_after_a_round_trip_does_not_add_a_pixel() {
+        for (scale_factor, width) in [(1.0, 600.000_06), (1.25, 480.000_05)] {
+            let crop = ScreenshotCrop {
+                rectangle: [0.0, 0.0, width, 100.0],
+                padding: 0.0,
+            };
+            let window = [1000.0, 400.0];
+            let image = [
+                (1000.0 * scale_factor) as u32,
+                (400.0 * scale_factor) as u32,
+            ];
+            let result = plan_crop(&crop, window, scale_factor, image).expect("inside the window");
+            assert_eq!(result.pixels[2], 600, "scale {scale_factor}");
+        }
+    }
+
+    #[test]
+    fn a_capture_that_does_not_fit_the_window_snapshot_is_refused() {
+        let snapshot = WindowSnapshot {
+            logical_size: [200.0, 100.0],
+            scale_factor: 1.5,
+        };
+        assert_eq!(snapshot.mismatch([300, 150]), None);
+        assert_eq!(snapshot.mismatch([301, 149]), None);
+        let resized = snapshot.mismatch([400, 150]).expect("the width differs");
+        assert!(resized.contains("window changed size"), "{resized}");
+        let minimized = snapshot.mismatch([1, 1]).expect("a 1 by 1 capture");
+        assert!(minimized.contains("minimized"), "{minimized}");
+        assert!(snapshot.mismatch([0, 0]).is_some());
+    }
+
+    #[test]
+    fn a_region_with_nothing_inside_the_window_is_an_error() {
+        for rectangle in [
+            [300.0, 10.0, 20.0, 20.0],
+            [-20.0, 0.0, 20.0, 20.0],
+            [10.0, 100.0, 20.0, 20.0],
+        ] {
+            let problem = plan(rectangle, 0.0, 1.0).expect_err("nothing is inside the window");
+            assert!(
+                problem.contains("outside the 200 by 100 window"),
+                "{problem}"
+            );
+        }
+        let problem = plan([-30.0, 10.0, 20.0, 20.0], 5.0, 2.0).expect_err("padding is too small");
+        assert!(problem.contains("after padding"), "{problem}");
     }
 }
