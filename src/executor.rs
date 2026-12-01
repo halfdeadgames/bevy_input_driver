@@ -11,7 +11,7 @@ use bevy::{
 use bevy_winit::WINIT_WINDOWS;
 
 use crate::{
-    checks::{queue_check, queue_quit},
+    checks::{CheckResult, queue_check, queue_check_wait_evaluation, queue_quit},
     clipboard_injection::queue_clipboard_action,
     gamepad_injection::GamepadInjector,
     injection::{InjectionError, InputInjector},
@@ -23,7 +23,7 @@ use crate::{
     seed::queue_set_seed,
     state_handlers::queue_state_operation,
     status::DriverStatus,
-    steps::{DrawnWaitProgress, DriverQueue, DriverStep},
+    steps::{CheckWaitProgress, DrawnWaitProgress, DriverQueue, DriverStep},
     targets::queue_target_resolution,
     time_control::{TimeControlAction, queue_time_action},
     window_control::queue_window_action,
@@ -118,7 +118,21 @@ pub fn execute_driver_steps(
         }
         DrawnWaitProgress::NotWaiting => false,
     };
-    if !waiting_until_drawn && !queue.is_still_waiting(now) {
+    let waiting_for_check = match queue.poll_check_wait(now) {
+        CheckWaitProgress::Evaluate(evaluation) => {
+            queue_check_wait_evaluation(&mut commands, evaluation);
+            true
+        }
+        CheckWaitProgress::StillWaiting => true,
+        CheckWaitProgress::Passed(result)
+        | CheckWaitProgress::TimedOut(result)
+        | CheckWaitProgress::UnknownCheck(result) => {
+            status.note_wait_until_result(result);
+            false
+        }
+        CheckWaitProgress::NotWaiting => false,
+    };
+    if !waiting_until_drawn && !waiting_for_check && !queue.is_still_waiting(now) {
         while let Some(step) = queue.pop_next_step() {
             match step {
                 DriverStep::EndFrame => break,
@@ -154,6 +168,30 @@ pub fn execute_driver_steps(
                     ),
                     Some(_) => {
                         queue.begin_drawn_wait(now, timeout_seconds, settle_frames, render_frame);
+                        break;
+                    }
+                },
+                DriverStep::WaitUntil {
+                    check,
+                    arguments,
+                    comparison,
+                    timeout_seconds,
+                } => match comparison {
+                    Err(message) => {
+                        let message = format!("wait_until {check}: {message}");
+                        status.note_wait_until_result(CheckResult::failed(
+                            &check, None, &message,
+                        ));
+                    }
+                    Ok(comparison) => {
+                        let evaluation = queue.begin_check_wait(
+                            now,
+                            check,
+                            arguments,
+                            comparison,
+                            timeout_seconds,
+                        );
+                        queue_check_wait_evaluation(&mut commands, evaluation);
                         break;
                     }
                 },
@@ -285,6 +323,7 @@ fn apply_step(
         | DriverStep::WaitFrames(_)
         | DriverStep::WaitSeconds(_)
         | DriverStep::WaitUntilDrawn { .. }
+        | DriverStep::WaitUntil { .. }
         | DriverStep::BeginSteppedFrames
         | DriverStep::EndSteppedFrames => {}
     }
@@ -327,7 +366,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        commands::parse_command_text, gamepad_injection::DriverGamepadPlugin,
+        checks::register_driver_check_in_world, commands::parse_command_text,
+        gamepad_injection::DriverGamepadPlugin,
         injection::DriverWindowEventPlugin, real_input::DriverRealInputPlugin,
     };
 
@@ -456,6 +496,186 @@ mod tests {
                     .to_owned()
             ]
         );
+    }
+
+    #[derive(Resource, Default)]
+    struct Counter(u32);
+
+    fn counting_check(mut counter: ResMut<Counter>) -> u32 {
+        counter.0 += 1;
+        counter.0
+    }
+
+    fn not_ready_check() -> Result<u32> {
+        Err("not ready".into())
+    }
+
+    fn name_entry_check() -> &'static str {
+        "NameEntry"
+    }
+
+    fn wait_until_app() -> App {
+        let (mut app, _window) = window_app(Window::default());
+        app.init_resource::<Counter>();
+        register_driver_check_in_world(app.world_mut(), "count".to_owned(), counting_check);
+        register_driver_check_in_world(app.world_mut(), "state".to_owned(), name_entry_check);
+        app
+    }
+
+    // Wall-clock waits need real time to pass, so each update sleeps a little.
+    fn update_until_idle(app: &mut App) {
+        for _ in 0..200 {
+            app.update();
+            if app.world().resource::<DriverQueue>().is_idle() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the queue never became idle");
+    }
+
+    fn enqueue(app: &mut App, text: &str) {
+        let command = parse_command_text(text).expect("command should parse");
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .enqueue_commands(&[command]);
+    }
+
+    #[test]
+    fn wait_until_passes_after_a_few_polls_and_records_one_result() {
+        let mut app = wait_until_app();
+        enqueue(
+            &mut app,
+            r#"{"command":"wait_until","check":"count","at_least":3}"#,
+        );
+        update_until_idle(&mut app);
+
+        assert_eq!(app.world().resource::<Counter>().0, 3);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 0);
+        assert_eq!(status.checks.len(), 1);
+        assert!(status.checks[0].passed);
+        assert_eq!(status.checks[0].value, Some(serde_json::json!(3)));
+        assert!(status.errors.is_empty());
+    }
+
+    #[test]
+    fn wait_until_without_a_comparison_ends_on_the_first_value() {
+        let mut app = wait_until_app();
+        enqueue(&mut app, r#"{"command":"wait_until","check":"state"}"#);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.checks.len(), 1);
+        assert!(status.checks[0].passed);
+        assert_eq!(status.checks_failed, 0);
+    }
+
+    #[test]
+    fn wait_until_timeout_names_the_comparison_and_the_last_value() {
+        let mut app = wait_until_app();
+        enqueue(
+            &mut app,
+            r#"{"command":"wait_until","check":"state","equals":"Playing","timeout_seconds":0.05}"#,
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 1);
+        assert_eq!(status.checks.len(), 1);
+        assert_eq!(
+            status.checks[0].message.as_deref(),
+            Some(r#"wait_until state == "Playing": timed out after 0.05s; last value "NameEntry""#)
+        );
+        assert_eq!(status.checks[0].value, Some(serde_json::json!("NameEntry")));
+        assert_eq!(
+            status.errors,
+            vec![
+                r#"wait_until state == "Playing": timed out after 0.05s; last value "NameEntry""#
+                    .to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_until_timeout_reports_the_last_error_when_the_check_only_errored() {
+        let mut app = wait_until_app();
+        register_driver_check_in_world(app.world_mut(), "not_ready".to_owned(), not_ready_check);
+        enqueue(
+            &mut app,
+            r#"{"command":"wait_until","check":"not_ready","timeout_seconds":0.05}"#,
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 1);
+        assert_eq!(status.checks.len(), 1);
+        assert_eq!(
+            status.checks[0].message.as_deref(),
+            Some("wait_until not_ready: timed out after 0.05s; last error: not ready")
+        );
+        assert_eq!(status.checks[0].value, None);
+    }
+
+    #[test]
+    fn wait_until_fails_at_once_for_an_unknown_check_name() {
+        let mut app = wait_until_app();
+        enqueue(
+            &mut app,
+            r#"{"command":"wait_until","check":"stat","equals":"Playing","timeout_seconds":60}"#,
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 1);
+        assert_eq!(status.checks.len(), 1);
+        let message = status.checks[0].message.clone().unwrap_or_default();
+        assert!(
+            message.starts_with(
+                r#"wait_until stat == "Playing": no check named "stat"; registered checks: "#
+            ),
+            "{message}"
+        );
+        assert_eq!(status.errors, vec![message]);
+    }
+
+    #[test]
+    fn a_running_wait_until_keeps_the_queue_busy_until_it_is_cleared() {
+        let mut app = wait_until_app();
+        enqueue(
+            &mut app,
+            r#"{"command":"wait_until","check":"count","equals":999,"timeout_seconds":60}"#,
+        );
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(!app.world().resource::<DriverQueue>().is_idle());
+        assert!(!app.world().resource::<DriverStatus>().idle);
+
+        let stale = {
+            let mut queue = app.world_mut().resource_mut::<DriverQueue>();
+            let stale = queue.begin_check_wait(
+                Instant::now(),
+                "count".to_owned(),
+                serde_json::Value::Null,
+                None,
+                1.0,
+            );
+            queue.clear_and_release_all();
+            stale
+        };
+        update_until_idle(&mut app);
+        let runs_before = app.world().resource::<Counter>().0;
+        crate::checks::queue_check_wait_evaluation(&mut app.world_mut().commands(), stale);
+        app.world_mut().flush();
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<Counter>().0, runs_before);
+        let status = app.world().resource::<DriverStatus>();
+        assert!(status.idle);
+        assert!(status.checks.is_empty());
+        assert_eq!(status.checks_failed, 0);
     }
 
     #[test]

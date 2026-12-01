@@ -141,10 +141,30 @@ impl DriverStatus {
     /// Records an `expect` result, dropping the oldest past 50. A failure also counts in
     /// [`DriverStatus::checks_failed`] and is added to [`DriverStatus::errors`].
     pub fn note_check_result(&mut self, result: CheckResult) {
-        if !result.passed {
-            self.checks_failed += 1;
+        let error = (!result.passed).then(|| {
             let reason = result.message.as_deref().unwrap_or("failed");
-            self.record_error(format!("expect {}: {reason}", result.check));
+            format!("expect {}: {reason}", result.check)
+        });
+        self.store_check_result(result, error);
+    }
+
+    /// Records a `wait_until` result like [`DriverStatus::note_check_result`], except that a
+    /// failure adds its message to [`DriverStatus::errors`] as it is, because the message already
+    /// starts with `wait_until` and names the check.
+    pub fn note_wait_until_result(&mut self, result: CheckResult) {
+        let error = (!result.passed).then(|| {
+            result
+                .message
+                .clone()
+                .unwrap_or_else(|| format!("wait_until {}: failed", result.check))
+        });
+        self.store_check_result(result, error);
+    }
+
+    fn store_check_result(&mut self, result: CheckResult, error: Option<String>) {
+        if let Some(error) = error {
+            self.checks_failed += 1;
+            self.record_error(error);
         }
         self.checks.push(result);
         let excess = self.checks.len().saturating_sub(MAXIMUM_RECORDED_CHECKS);

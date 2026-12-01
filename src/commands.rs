@@ -126,6 +126,10 @@ pub const MAXIMUM_COMMAND_FRAMES: u32 = 100_000;
 pub const DEFAULT_DRAWN_TIMEOUT_SECONDS: f32 = 60.0;
 /// Largest `timeout_seconds` a `wait_until_drawn` command may use.
 pub const MAXIMUM_DRAWN_TIMEOUT_SECONDS: f32 = 3600.0;
+/// Seconds `wait_until` waits when the command gives no `timeout_seconds`.
+pub const DEFAULT_WAIT_UNTIL_TIMEOUT_SECONDS: f32 = 10.0;
+/// Largest `timeout_seconds` a `wait_until` command may use.
+pub const MAXIMUM_WAIT_UNTIL_TIMEOUT_SECONDS: f32 = 3600.0;
 /// Largest `settle_frames` a `wait_until_drawn` command may use.
 pub const MAXIMUM_DRAWN_SETTLE_FRAMES: u32 = 600;
 /// Largest `width` or `height`, in logical pixels, a `resize` command may use.
@@ -141,6 +145,10 @@ fn default_drag_frames() -> u32 {
 
 fn default_drawn_timeout_seconds() -> f32 {
     DEFAULT_DRAWN_TIMEOUT_SECONDS
+}
+
+fn default_wait_until_timeout_seconds() -> f32 {
+    DEFAULT_WAIT_UNTIL_TIMEOUT_SECONDS
 }
 
 fn default_drawn_settle_frames() -> u32 {
@@ -526,6 +534,48 @@ pub enum DriverCommand {
         #[serde(default, deserialize_with = "deserialize_present_number")]
         within: Option<f64>,
     },
+    /// Wait until a check passes, running it once per frame, or until `timeout_seconds` of
+    /// wall-clock time have passed. The check can be any registered check: one added with
+    /// `add_driver_check`, the `GameState` check `add_driver_state` registers, or a built-in
+    /// resource or component check. Takes the same `arguments` and comparison keys as `expect`;
+    /// with no comparison key, the wait ends once the check returns any Ok value, including null.
+    /// An unknown check name fails at once; any other error keeps retrying until the timeout. A
+    /// timeout records one failed check result and the script goes on.
+    ///
+    /// Examples: `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}`
+    /// and `{"command":"wait_until","check":"resource","arguments":{"type":"Volume","path":".0"},"at_least":0.5}`.
+    WaitUntil {
+        /// Name the check was registered under.
+        check: String,
+        /// Input handed to the check; `null` when absent.
+        #[serde(default)]
+        arguments: Option<Value>,
+        /// Value the check must return, as for `expect`.
+        #[serde(default, deserialize_with = "deserialize_present_value")]
+        equals: Option<Value>,
+        /// Value the check must not return, as for `expect`.
+        #[serde(default, deserialize_with = "deserialize_present_value")]
+        not_equals: Option<Value>,
+        /// The check must return a number below this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        less_than: Option<f64>,
+        /// The check must return a number at or below this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        at_most: Option<f64>,
+        /// The check must return a number above this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        greater_than: Option<f64>,
+        /// The check must return a number at or above this one.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        at_least: Option<f64>,
+        /// With `equals`: the largest distance from it that still passes, as for `expect`.
+        #[serde(default, deserialize_with = "deserialize_present_number")]
+        within: Option<f64>,
+        /// Wall-clock seconds before giving up and recording a failed check. Above 0 and at most
+        /// 3600; default 10.
+        #[serde(default = "default_wait_until_timeout_seconds")]
+        timeout_seconds: f32,
+    },
     /// Call a Bevy Remote Protocol method in the running game, as the HTTP transport would, in
     /// the frame after everything before it. Failures land in `errors` and count in
     /// `remote_calls_failed` of `drive/status`.
@@ -816,6 +866,13 @@ impl DriverCommand {
             {
                 Some("wait_until_drawn settle_frames must be from 1 to 600")
             }
+            Self::WaitUntil {
+                timeout_seconds, ..
+            } if !(*timeout_seconds > 0.0
+                && *timeout_seconds <= MAXIMUM_WAIT_UNTIL_TIMEOUT_SECONDS) =>
+            {
+                Some("wait_until timeout_seconds must be above 0 and at most 3600")
+            }
             Self::TimeSpeed { factor } if !factor.is_finite() || *factor <= 0.0 => {
                 Some("time_speed factor must be a finite number above 0")
             }
@@ -839,8 +896,8 @@ impl DriverCommand {
         }
     }
 
-    /// The comparison an `expect` command asks for: none when it gives no comparison key, and
-    /// none for every other command.
+    /// The comparison an `expect` or `wait_until` command asks for: none when it gives no
+    /// comparison key, and none for every other command.
     ///
     /// # Errors
     ///
@@ -849,6 +906,16 @@ impl DriverCommand {
     pub fn expect_comparison(&self) -> Result<Option<Comparison>, String> {
         match self {
             Self::Expect {
+                equals,
+                not_equals,
+                less_than,
+                at_most,
+                greater_than,
+                at_least,
+                within,
+                ..
+            }
+            | Self::WaitUntil {
                 equals,
                 not_equals,
                 less_than,
@@ -882,7 +949,7 @@ impl DriverCommand {
                 cursor: Some(cursor),
             } => preedit_cursor_problem(text, *cursor),
             Self::Remote { method, .. } => remote_method_problem(method),
-            Self::Expect { .. } => self.expect_comparison().err(),
+            Self::Expect { .. } | Self::WaitUntil { .. } => self.expect_comparison().err(),
             _ => None,
         }
     }
@@ -1478,6 +1545,73 @@ mod tests {
             parse_command_text(r#"{"command":"expect","check":"a","equals":1,"within":"x"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parses_wait_until_with_defaults_and_a_comparison() {
+        assert_eq!(
+            parse(r#"{"command":"wait_until","check":"GameState"}"#),
+            DriverCommand::WaitUntil {
+                check: "GameState".to_owned(),
+                arguments: None,
+                equals: None,
+                not_equals: None,
+                less_than: None,
+                at_most: None,
+                greater_than: None,
+                at_least: None,
+                within: None,
+                timeout_seconds: DEFAULT_WAIT_UNTIL_TIMEOUT_SECONDS,
+            }
+        );
+        let command = parse(
+            r#"{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}"#,
+        );
+        assert!(matches!(
+            command,
+            DriverCommand::WaitUntil {
+                timeout_seconds: 5.0,
+                ..
+            }
+        ));
+        assert_eq!(
+            command.expect_comparison(),
+            Ok(Some(Comparison::Equals(serde_json::json!("Playing"))))
+        );
+    }
+
+    #[test]
+    fn wait_until_shares_the_comparison_rules_of_expect() {
+        assert_eq!(
+            parsed_comparison(
+                r#"{"command":"wait_until","check":"a","equals":[1,2],"within":0.5}"#
+            ),
+            Some(Comparison::Within {
+                expected: serde_json::json!([1, 2]),
+                tolerance: 0.5
+            })
+        );
+        for text in [
+            r#"{"command":"wait_until","check":"a","equals":1,"less_than":2}"#,
+            r#"{"command":"wait_until","check":"a","within":1}"#,
+            r#"{"command":"wait_until","check":"a","equals":1,"within":-1}"#,
+            r#"{"command":"wait_until","check":"a","at_least":"3"}"#,
+            r#"{"command":"wait_until"}"#,
+            r#"{"command":"wait_until","check":"a","extra":1}"#,
+        ] {
+            assert!(parse_command_text(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_wait_until_timeouts_outside_the_range() {
+        for timeout in ["0", "-1", "3601"] {
+            let text =
+                format!(r#"{{"command":"wait_until","check":"a","timeout_seconds":{timeout}}}"#);
+            assert!(parse_command_text(&text).is_err(), "{text}");
+        }
+        let text = r#"{"command":"wait_until","check":"a","timeout_seconds":3600}"#;
+        assert!(parse_command_text(text).is_ok());
     }
 
     #[test]

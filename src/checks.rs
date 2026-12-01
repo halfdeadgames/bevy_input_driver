@@ -22,6 +22,7 @@ use crate::{
     entity_names::{EntityNameError, resolve_entity_names},
     reflect_read::register_reflect_checks,
     status::DriverStatus,
+    steps::{CheckEvaluation, DriverQueue},
 };
 
 /// One-shot system id of a check that receives the script's `arguments` and returns what it read.
@@ -78,7 +79,7 @@ impl CheckResult {
         }
     }
 
-    fn failed(check: &str, value: Option<Value>, message: &str) -> Self {
+    pub(crate) fn failed(check: &str, value: Option<Value>, message: &str) -> Self {
         Self {
             check: check.to_owned(),
             passed: false,
@@ -227,7 +228,16 @@ pub fn evaluate_check(
     arguments: Value,
     comparison: Option<&Comparison>,
 ) -> CheckResult {
-    match run_check(world, name, arguments) {
+    let outcome = run_check(world, name, arguments);
+    check_result_from(name, outcome, comparison)
+}
+
+fn check_result_from(
+    name: &str,
+    outcome: Result<Value, CheckError>,
+    comparison: Option<&Comparison>,
+) -> CheckResult {
+    match outcome {
         Err(problem) => CheckResult::failed(name, None, &problem.to_string()),
         Ok(value) => match comparison.map(|comparison| comparison.judge(&value)) {
             Some(Err(message)) => CheckResult::failed(name, Some(value), &message),
@@ -254,6 +264,26 @@ pub fn queue_check(
         world
             .resource_mut::<DriverStatus>()
             .note_check_result(result);
+    });
+}
+
+/// Queues a world command that runs one evaluation of a `wait_until` check and hands the outcome
+/// to [`DriverQueue::record_check_evaluation`], which drops it when the queue was cleared since.
+pub fn queue_check_wait_evaluation(commands: &mut Commands, evaluation: CheckEvaluation) {
+    commands.queue(move |world: &mut World| {
+        // A cleared wait must not run its check again, since a check may have side effects.
+        if world.resource::<DriverQueue>().generation() != evaluation.generation {
+            return;
+        }
+        let outcome = run_check(world, &evaluation.check, evaluation.arguments);
+        let mut queue = world.resource_mut::<DriverQueue>();
+        // Only a missing name ends the wait: every other error can still come true.
+        if let Err(problem @ CheckError::Unknown { .. }) = &outcome {
+            queue.record_unknown_check_evaluation(evaluation.generation, &problem.to_string());
+            return;
+        }
+        let result = check_result_from(&evaluation.check, outcome, evaluation.comparison.as_ref());
+        queue.record_check_evaluation(evaluation.generation, result);
     });
 }
 

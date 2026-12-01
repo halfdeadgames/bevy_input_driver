@@ -58,6 +58,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `wait_frames` | `{"command":"wait_frames","frames":30}` |
 | `wait_seconds` | `{"command":"wait_seconds","seconds":0.5}` (wall-clock time from `std::time::Instant`, so pausing or `time_fixed_step` does not change it) |
 | `wait_until_drawn` | `{"command":"wait_until_drawn","timeout_seconds":60,"settle_frames":3}` (waits until the shaders in use have compiled; see below; timeout default 60, above 0 and at most 3600; `settle_frames` default 3, from 1 to 600) |
+| `wait_until` | `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}` (runs a registered check once per frame until it passes; same `arguments` and comparison keys as `expect`; `timeout_seconds` default 10, above 0 and at most 3600; see [wait_until](#wait_until)) |
 | `screenshot` | `{"command":"screenshot","path":"shots/start.png"}` |
 | `window_minimize` / `window_restore` | `{"command":"window_minimize"}` (see [Minimized windows](#minimized-windows)) |
 | `resize` | `{"command":"resize","width":800,"height":600}` (really resizes the primary window, in logical pixels; each side above 0 and at most 8192, and at most 8192 physical pixels after the window's scale factor) |
@@ -73,6 +74,17 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `step_frames` | `{"command":"step_frames","frames":5}` (resume, run exactly 5 frames, pause; at least 1) |
 | `save_state` / `load_state` | `{"command":"save_state","path":"saves/slot1.txt"}` (runs your registered hook) |
 | `remote` | `{"command":"remote","method":"world.mutate_resources","params":{"resource":"my_game::Score","path":".points","value":7}}` (calls a BRP method inside the game; `params` is optional; see [Remote calls](#remote-calls)) |
+
+### wait_until
+
+`wait_until` stops guessing times: it runs a check each frame and continues the script once the check passes.
+
+- The check can be any registered check: one from `add_driver_check`, the `GameState` check that `add_driver_state` registers, or a built-in resource or component check. For example `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}` (text form: `wait_until GameState == Playing timeout_seconds=5s`), or `{"command":"wait_until","check":"resource","arguments":{"type":"Volume","path":".0"},"at_least":0.5}`.
+- A bare `wait_until <check>` with no comparison ends on any Ok value, including null. A check that returns null for "not ready" should return an error instead, or the script should use a comparison.
+- `timeout_seconds` is wall-clock time, so pausing game time does not stretch it.
+- An unknown check name fails at once. Any other error (the check returned an error, an `entity_named` marker did not resolve, Bevy could not run it) keeps retrying until the timeout, because it can still come true.
+- A timeout records one failed check naming the last value or error, the script continues, and `quit` exits with code 1.
+- The default is 10 seconds, while `wait_until_drawn` defaults to 60: shader compiles can take long, but game logic should not.
 
 Frame counts (`hold_frames`, `frames`, and `wait_frames`) are capped at 100000 per command; larger values are rejected. `click`, `drag`, `touch`, `touch_drag`, and `scroll` end with an extra frame so `bevy_picking`, which reads window events a frame late, has finished before the next command (such as a screenshot) runs. `drive/clear` also cancels touches the driver started, and pauses time again if a `step_frames` was running.
 

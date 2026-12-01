@@ -74,6 +74,7 @@ A duration token (`5s`, `250ms`) is accepted only where the field is a time in s
 | --- | --- | --- | --- |
 | `wait_seconds` `seconds` | seconds, `f32` | `5s`, `250ms` | `250ms` becomes `0.25` |
 | `wait_until_drawn` `timeout_seconds` | seconds, `f32` | `30s`, `500ms` | `500ms` becomes `0.5` |
+| `wait_until` `timeout_seconds` | seconds, `f32` | `5s`, `500ms` | `500ms` becomes `0.5` |
 | `time_fixed_step` `milliseconds` | milliseconds, `f64` | `16ms`, `0.016s` | `0.016s` becomes `16.0` |
 
 A plain number in these fields is allowed and means the field's own unit, exactly as in JSON: `wait_seconds 5` equals `wait_seconds 5s`. Frame counts are never durations. Conversion is plain division or multiplication by 1000 in `f64`, then narrowed to the field type; a result that falls outside the field's rules (for example `timeout_seconds` of `0s`) is rejected by the same check JSON uses.
@@ -177,6 +178,9 @@ Rules for every table:
 | `wait_frames` | `frames` | | `wait_frames 120` | `{"command":"wait_frames","frames":120}` |
 | `wait_seconds` | `seconds` (number or duration) | | `wait_seconds 250ms` | `{"command":"wait_seconds","seconds":0.25}` |
 | `wait_until_drawn` | | `timeout_seconds` (default 60, number or duration), `settle_frames` (default 3) | `wait_until_drawn timeout_seconds=30s` | `{"command":"wait_until_drawn","timeout_seconds":30.0}` |
+| `wait_until` | check (bare word or call), then at most one comparison | `timeout_seconds` (default 10, above 0 and at most 3600, number or duration) | `wait_until GameState == Playing timeout_seconds=5s` | `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5.0}` |
+
+`wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_driver_state` registers and the built-in resource and component checks. With no comparison it ends when the check returns any Ok value, including null. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors), so `quit` exits with code 1, and the script continues.
 
 ### Window
 
@@ -285,6 +289,7 @@ Rules:
 - `within N of X` means `equals=X, within=N`. It is the straight-line distance: on one number it is the absolute difference; on number lists of equal length it is the Euclidean distance. Lists of different lengths, or non-numbers, fail. `N` must be a number zero or greater.
 - `==` and `!=` compare numbers by numeric value and everything else exactly, as `equals` does today. `== null` expects null.
 - A bare `expect name` passes on any returned value, as JSON does without `equals`.
+- `wait_until CHECK [COMPARISON]` takes exactly the same check and comparison forms, with the same rules and the same JSON keys. A bare `wait_until name` waits until the check returns any value.
 - The right-hand side of `==`, `!=`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
 
 Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. The text format adds the script line and its original text in front. Examples of what the status `errors` list would show:

@@ -17,6 +17,7 @@ use bevy::{
 use serde_json::Value;
 
 use crate::{
+    checks::{CheckResult, truncate_message},
     clipboard_injection::ClipboardAction,
     commands::{DriverCommand, PointerPosition, ScrollUnit, TouchCommandPhase},
     comparison::Comparison,
@@ -238,6 +239,18 @@ pub enum DriverStep {
         timeout_seconds: f32,
         /// Render frames in a row with nothing compiling that count as drawn.
         settle_frames: u32,
+    },
+    /// Run a registered check once per frame until it passes or `timeout_seconds` of wall-clock
+    /// time have passed, then record one result.
+    WaitUntil {
+        /// Name the check was registered under.
+        check: String,
+        /// Input handed to the check.
+        arguments: Value,
+        /// What the returned value must satisfy, as for [`DriverStep::Check`].
+        comparison: Result<Option<Comparison>, String>,
+        /// Wall-clock seconds before giving up.
+        timeout_seconds: f32,
     },
     /// Unpause game time for a `step_frames` command and remember that it is in flight.
     BeginSteppedFrames,
@@ -539,6 +552,23 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
                 comparison: command.expect_comparison(),
             },
         ],
+        // The first barrier lets the game react to earlier input before the first evaluation; the
+        // last lets game systems see the frame in which the wait ended.
+        DriverCommand::WaitUntil {
+            check,
+            arguments,
+            timeout_seconds,
+            ..
+        } => vec![
+            DriverStep::EndFrame,
+            DriverStep::WaitUntil {
+                check: check.clone(),
+                arguments: arguments.clone().unwrap_or_default(),
+                comparison: command.expect_comparison(),
+                timeout_seconds: *timeout_seconds,
+            },
+            DriverStep::EndFrame,
+        ],
         // The first barrier lets the game react to earlier input before the call; the last lets
         // game systems see the change next frame.
         DriverCommand::Remote { method, parameters } => vec![
@@ -570,6 +600,105 @@ struct PendingWait {
     drawn_deadline: Option<Instant>,
     drawn_start_render_frame: u32,
     drawn_settle_frames: u32,
+    check: Option<CheckWait>,
+}
+
+/// One evaluation of a `wait_until` check, for the executor to queue as a world command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckEvaluation {
+    /// Name of the check.
+    pub check: String,
+    /// Input handed to the check.
+    pub arguments: Value,
+    /// What the returned value must satisfy; none accepts any value.
+    pub comparison: Option<Comparison>,
+    /// [`DriverQueue::generation`] when the wait began; a later clear makes the outcome stale.
+    pub generation: u64,
+}
+
+/// The state of a `wait_until` wait: its request, deadline, and what the last evaluation said.
+#[derive(Debug)]
+struct CheckWait {
+    check: String,
+    arguments: Value,
+    comparison: Option<Comparison>,
+    timeout_seconds: f32,
+    deadline: Instant,
+    in_flight: bool,
+    // The result of the last evaluation, and whether it failed because the check name is unknown.
+    outcome: Option<(CheckResult, bool)>,
+    // The latest value that did not satisfy the comparison, or the latest error.
+    last: Option<Result<Value, String>>,
+}
+
+impl CheckWait {
+    fn evaluation(&self, generation: u64) -> CheckEvaluation {
+        CheckEvaluation {
+            check: self.check.clone(),
+            arguments: self.arguments.clone(),
+            comparison: self.comparison.clone(),
+            generation,
+        }
+    }
+
+    fn wanted(&self) -> String {
+        match &self.comparison {
+            None => self.check.clone(),
+            Some(comparison @ Comparison::Equals(_)) => format!("{} == {comparison}", self.check),
+            Some(comparison) => format!("{} {comparison}", self.check),
+        }
+    }
+
+    fn unknown_check_result(&self, error: &str) -> CheckResult {
+        let message = format!("wait_until {}: {error}", self.wanted());
+        CheckResult {
+            check: self.check.clone(),
+            passed: false,
+            value: None,
+            message: Some(truncate_message(&message)),
+        }
+    }
+
+    fn timed_out_result(self) -> CheckResult {
+        let wanted = self.wanted();
+        let (value, last) = match self.last {
+            Some(Ok(value)) => {
+                let last = format!("last value {value}");
+                (Some(value), last)
+            }
+            Some(Err(error)) => (None, format!("last error: {error}")),
+            None => (None, "the check never ran".to_owned()),
+        };
+        let message = format!(
+            "wait_until {wanted}: timed out after {}s; {last}",
+            self.timeout_seconds
+        );
+        CheckResult {
+            check: self.check,
+            passed: false,
+            value,
+            message: Some(truncate_message(&message)),
+        }
+    }
+}
+
+/// How a `wait_until` wait stands after one more frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckWaitProgress {
+    /// No `wait_until` wait is active.
+    NotWaiting,
+    /// An evaluation is still running, so the wait goes on.
+    StillWaiting,
+    /// The previous evaluation did not pass and time is left: queue this evaluation, and the wait
+    /// goes on.
+    Evaluate(CheckEvaluation),
+    /// The check passed, so the wait ended.
+    Passed(CheckResult),
+    /// No check has this name, so the wait ended at once with this failed result instead of
+    /// retrying until the deadline.
+    UnknownCheck(CheckResult),
+    /// The deadline passed before the check did, so the wait ended with this failed result.
+    TimedOut(CheckResult),
 }
 
 /// How a `wait_until_drawn` wait stands after one more frame.
@@ -665,6 +794,7 @@ impl DriverQueue {
             && self.wait.frames_remaining == 0
             && self.wait.until.is_none()
             && self.wait.drawn_deadline.is_none()
+            && self.wait.check.is_none()
     }
 
     /// Removes and returns the next step.
@@ -742,6 +872,97 @@ impl DriverQueue {
             };
         self.wait.drawn_deadline = None;
         progress
+    }
+
+    /// Starts a `wait_until` wait that gives up `timeout_seconds` of wall-clock time after `now`,
+    /// and returns its first evaluation, which the caller must queue. Parsing caps the timeout at
+    /// 3600 seconds, so the deadline always fits.
+    pub fn begin_check_wait(
+        &mut self,
+        now: Instant,
+        check: String,
+        arguments: Value,
+        comparison: Option<Comparison>,
+        timeout_seconds: f32,
+    ) -> CheckEvaluation {
+        let length = Duration::try_from_secs_f32(timeout_seconds).unwrap_or(Duration::ZERO);
+        let wait = CheckWait {
+            check,
+            arguments,
+            comparison,
+            timeout_seconds,
+            deadline: now.checked_add(length).unwrap_or(now),
+            in_flight: true,
+            outcome: None,
+            last: None,
+        };
+        let evaluation = wait.evaluation(self.generation);
+        self.wait.check = Some(wait);
+        evaluation
+    }
+
+    /// Stores the outcome of a queued `wait_until` evaluation for the next
+    /// [`poll_check_wait`](Self::poll_check_wait). An outcome from before a clear (a different
+    /// `generation`), or one that arrives when no evaluation is in flight, is dropped.
+    pub fn record_check_evaluation(&mut self, generation: u64, result: CheckResult) {
+        self.store_check_outcome(generation, result, false);
+    }
+
+    /// Like [`record_check_evaluation`](Self::record_check_evaluation), for an evaluation that
+    /// failed because no check has the wait's name. The next poll ends the wait with a failure
+    /// instead of retrying, because the name cannot start to exist by waiting.
+    pub fn record_unknown_check_evaluation(&mut self, generation: u64, error: &str) {
+        let result = CheckResult {
+            check: String::new(),
+            passed: false,
+            value: None,
+            message: Some(error.to_owned()),
+        };
+        self.store_check_outcome(generation, result, true);
+    }
+
+    fn store_check_outcome(&mut self, generation: u64, result: CheckResult, unknown_check: bool) {
+        if generation != self.generation {
+            return;
+        }
+        let Some(wait) = self.wait.check.as_mut().filter(|wait| wait.in_flight) else {
+            return;
+        };
+        wait.in_flight = false;
+        wait.outcome = Some((result, unknown_check));
+    }
+
+    /// Reads the outcome of the last evaluation of an active `wait_until` wait, and decides
+    /// whether the wait passed, timed out, or needs another evaluation. Never asks for a second
+    /// evaluation while one is in flight.
+    pub fn poll_check_wait(&mut self, now: Instant) -> CheckWaitProgress {
+        let Some(mut wait) = self.wait.check.take() else {
+            return CheckWaitProgress::NotWaiting;
+        };
+        if let Some((result, unknown_check)) = wait.outcome.take() {
+            if unknown_check {
+                let error = result.message.unwrap_or_default();
+                return CheckWaitProgress::UnknownCheck(wait.unknown_check_result(&error));
+            }
+            if result.passed {
+                return CheckWaitProgress::Passed(result);
+            }
+            wait.last = Some(match result.value {
+                Some(value) => Ok(value),
+                None => Err(result.message.unwrap_or_default()),
+            });
+        }
+        if wait.in_flight {
+            self.wait.check = Some(wait);
+            return CheckWaitProgress::StillWaiting;
+        }
+        if now >= wait.deadline {
+            return CheckWaitProgress::TimedOut(wait.timed_out_result());
+        }
+        wait.in_flight = true;
+        let evaluation = wait.evaluation(self.generation);
+        self.wait.check = Some(wait);
+        CheckWaitProgress::Evaluate(evaluation)
     }
 
     /// Advances an active wait by one frame and reports whether the executor must stay idle.
@@ -1154,6 +1375,153 @@ mod tests {
             queue.poll_drawn_wait(start, 20, 5),
             DrawnWaitProgress::Drawn
         );
+    }
+
+    #[test]
+    fn wait_until_ends_the_frame_before_and_after_the_wait() {
+        assert_eq!(
+            expand(r#"{"command":"wait_until","check":"hp","at_least":3,"timeout_seconds":5}"#),
+            vec![
+                DriverStep::EndFrame,
+                DriverStep::WaitUntil {
+                    check: "hp".to_owned(),
+                    arguments: Value::Null,
+                    comparison: Ok(Some(Comparison::AtLeast(3.0))),
+                    timeout_seconds: 5.0,
+                },
+                DriverStep::EndFrame
+            ]
+        );
+    }
+
+    fn failed_result(value: Option<Value>, message: &str) -> CheckResult {
+        CheckResult {
+            check: "state".to_owned(),
+            passed: false,
+            value,
+            message: Some(message.to_owned()),
+        }
+    }
+
+    fn begin_state_wait(queue: &mut DriverQueue, start: Instant) -> CheckEvaluation {
+        queue.begin_check_wait(
+            start,
+            "state".to_owned(),
+            Value::Null,
+            Some(Comparison::Equals(Value::from("Playing"))),
+            5.0,
+        )
+    }
+
+    #[test]
+    fn a_check_wait_evaluates_once_at_a_time_and_passes_on_a_passing_result() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::NotWaiting);
+        let first = begin_state_wait(&mut queue, start);
+        assert!(!queue.is_idle());
+        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::StillWaiting);
+
+        queue.record_check_evaluation(first.generation, failed_result(None, "bad"));
+        let CheckWaitProgress::Evaluate(second) = queue.poll_check_wait(start) else {
+            unreachable!("a failed result with time left asks for another evaluation");
+        };
+        assert_eq!(second, first);
+        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::StillWaiting);
+
+        let passed = CheckResult {
+            passed: true,
+            message: None,
+            ..failed_result(Some(Value::from("Playing")), "")
+        };
+        queue.record_check_evaluation(second.generation, passed.clone());
+        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::Passed(passed));
+        assert!(queue.is_idle());
+    }
+
+    #[test]
+    fn a_check_wait_times_out_with_the_last_value_or_the_last_error() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        let late = start + Duration::from_secs(6);
+        let evaluation = begin_state_wait(&mut queue, start);
+        queue.record_check_evaluation(
+            evaluation.generation,
+            failed_result(Some(Value::from("NameEntry")), "expected \"Playing\""),
+        );
+        let CheckWaitProgress::TimedOut(result) = queue.poll_check_wait(late) else {
+            unreachable!("the deadline passed");
+        };
+        assert!(!result.passed);
+        assert_eq!(result.value, Some(Value::from("NameEntry")));
+        assert_eq!(
+            result.message.as_deref(),
+            Some(r#"wait_until state == "Playing": timed out after 5s; last value "NameEntry""#)
+        );
+        assert!(queue.is_idle());
+
+        let evaluation = queue.begin_check_wait(start, "state".to_owned(), Value::Null, None, 5.0);
+        queue.record_check_evaluation(evaluation.generation, failed_result(None, "no such check"));
+        let CheckWaitProgress::TimedOut(result) = queue.poll_check_wait(late) else {
+            unreachable!("the deadline passed");
+        };
+        assert_eq!(result.value, None);
+        assert_eq!(
+            result.message.as_deref(),
+            Some("wait_until state: timed out after 5s; last error: no such check")
+        );
+    }
+
+    #[test]
+    fn an_unknown_check_ends_the_wait_at_once_but_other_errors_retry() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        let evaluation = begin_state_wait(&mut queue, start);
+        queue.record_check_evaluation(evaluation.generation, failed_result(None, "boom"));
+        assert!(matches!(
+            queue.poll_check_wait(start),
+            CheckWaitProgress::Evaluate(_)
+        ));
+
+        queue.record_unknown_check_evaluation(
+            evaluation.generation,
+            r#"no check named "state"; registered checks: none"#,
+        );
+        let CheckWaitProgress::UnknownCheck(result) = queue.poll_check_wait(start) else {
+            unreachable!("an unknown check name ends the wait");
+        };
+        assert!(!result.passed);
+        assert_eq!(result.check, "state");
+        assert_eq!(
+            result.message.as_deref(),
+            Some(
+                r#"wait_until state == "Playing": no check named "state"; registered checks: none"#
+            )
+        );
+        assert!(queue.is_idle());
+    }
+
+    #[test]
+    fn clearing_cancels_a_check_wait_and_drops_its_late_outcome() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        let evaluation = begin_state_wait(&mut queue, start);
+        queue.clear_and_release_all();
+        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::NotWaiting);
+        queue.record_check_evaluation(
+            evaluation.generation,
+            CheckResult {
+                passed: true,
+                message: None,
+                ..failed_result(Some(Value::from("Playing")), "")
+            },
+        );
+        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::NotWaiting);
+
+        let newer = begin_state_wait(&mut queue, start);
+        queue.record_check_evaluation(evaluation.generation, failed_result(None, "stale"));
+        assert_eq!(queue.poll_check_wait(start), CheckWaitProgress::StillWaiting);
+        assert_ne!(newer.generation, evaluation.generation);
     }
 
     #[test]

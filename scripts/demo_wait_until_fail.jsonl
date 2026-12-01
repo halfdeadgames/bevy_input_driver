@@ -1,0 +1,12 @@
+// Deliberately failing test of wait_until for examples/driver_demo.rs. Run from the crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_wait_until_fail.jsonl --seed 42
+// Expected: one wait times out and one fails at once on an unknown name, each recording one
+// failed check, and the process exits with code 1. The script keeps running after each failure.
+{"command":"wait_until_drawn"}
+// Proves a timeout fails: the score stays 0, so the wait gives up after 0.5 seconds with
+// "last value 0".
+{"command":"wait_until","check":"demo_score","at_least":3,"timeout_seconds":0.5}
+// Proves an unknown check name fails at once, without waiting for the timeout, and lists the
+// registered checks.
+{"command":"wait_until","check":"no_such_check","timeout_seconds":0.5}
+{"command":"quit"}
