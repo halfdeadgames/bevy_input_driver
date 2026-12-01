@@ -20,6 +20,7 @@ use serde_json::{Number, Value};
 use crate::{
     comparison::Comparison,
     entity_names::{EntityNameError, resolve_entity_names},
+    reflect_read::register_reflect_checks,
     status::DriverStatus,
 };
 
@@ -536,12 +537,17 @@ pub fn register_driver_check<Marker>(
     register_driver_check_in_world(app.world_mut(), name, check);
 }
 
-/// Creates [`DriverChecks`] when no check was registered before the plugin was added.
+/// Creates [`DriverChecks`] when no check was registered before the plugin was added, and
+/// registers the built-in `resource` and `component` checks.
+///
+/// A game check registered under either name replaces the built-in (with the usual replacement
+/// warning when it is added after this plugin) or is kept (when it was added before).
 pub struct DriverChecksPlugin;
 
 impl Plugin for DriverChecksPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DriverChecks>();
+        register_reflect_checks(app.world_mut());
     }
 }
 

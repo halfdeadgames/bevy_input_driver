@@ -19,6 +19,8 @@
 //! straight-line distance. Each result lands in
 //! the `checks` list of `drive/status`, every failure also adds an entry to `errors` and counts
 //! in `checks_failed`, and a `quit` exits with code 1 when `checks_failed` is above 0.
+//! [`InputDriverAppExt::add_driver_state`] makes a `States` type readable by its short name, and
+//! the built-in checks `resource` and `component` read any reflected resource or component.
 //! [`InputDriverAppExt::add_driver_remote_method`] adds the game's own BRP methods.
 //!
 //! A script can also point by meaning instead of by pixel. Register a target with
@@ -56,6 +58,7 @@ mod hover_check;
 pub mod injection;
 pub mod plugin;
 pub mod real_input;
+mod reflect_read;
 pub mod remote;
 pub mod remote_call;
 pub mod render_readiness;

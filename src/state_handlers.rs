@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::{
     checks::{IntoDriverCheck, register_driver_check},
+    reflect_read::{current_state, short_type_name},
     remote::register_remote_method,
     status::{DriverStatus, record_error_in_world},
     targets::{IntoDriverTarget, register_driver_target},
@@ -182,6 +183,24 @@ pub trait InputDriverAppExt {
         check: impl IntoDriverCheck<Marker>,
     ) -> &mut Self;
 
+    /// Registers a check named after the short name of the `States` type `S` (`GameState` for
+    /// `my_game::GameState`) that returns the current state as its `Debug` text, so no check
+    /// system is needed:
+    ///
+    /// ```ignore
+    /// app.add_driver_state::<GameState>();
+    /// // script: {"command":"expect","check":"GameState","equals":"Playing"}
+    /// ```
+    ///
+    /// A unit variant gives `"Playing"`; a variant with data gives its `Debug` text, such as
+    /// `"Level(3)"`. This is `Debug` text; the built-in `resource` and `component` checks give
+    /// reflect-serialized JSON instead (`{"Level":3}`). Unit variants read `"Playing"` in both.
+    /// While `State<S>` does not exist (not entered yet, or a sub-state that is
+    /// off) the check fails with "GameState does not exist right now". Two state types with the
+    /// same short name share one check name: the later registration replaces the earlier one and
+    /// logs the usual warning naming the check.
+    fn add_driver_state<S: States>(&mut self) -> &mut Self;
+
     /// Registers a target that `click`, `mouse_move`, `touch`, `drag`, and `touch_drag` can aim
     /// at by `name`, such as `{"command":"click","at":{"target":"cell","column":3,"row":5}}`.
     ///
@@ -242,6 +261,15 @@ impl InputDriverAppExt for App {
         self
     }
 
+    fn add_driver_state<S: States>(&mut self) -> &mut Self {
+        register_driver_check(
+            self,
+            short_type_name::<S>().to_owned(),
+            current_state::<S>,
+        );
+        self
+    }
+
     fn add_driver_target<Marker>(
         &mut self,
         name: impl Into<String>,
@@ -277,6 +305,7 @@ impl InputDriverAppExt for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checks::{CheckError, run_check};
 
     #[derive(Resource, Default)]
     struct LastPath(Option<PathBuf>);
@@ -288,6 +317,40 @@ mod tests {
 
     fn always_fail(In(_path): In<PathBuf>) -> Result<(), String> {
         Err("disk full".to_owned())
+    }
+
+    #[derive(States, Debug, Clone, PartialEq, Eq, Hash)]
+    enum Phase {
+        Menu,
+        Level(u8),
+    }
+
+    #[test]
+    fn a_state_check_returns_the_debug_text_of_the_current_state() {
+        let mut app = App::new();
+        app.add_driver_state::<Phase>();
+        app.insert_resource(State::new(Phase::Menu));
+        assert_eq!(
+            run_check(app.world_mut(), "Phase", Value::Null),
+            Ok(Value::String("Menu".to_owned()))
+        );
+        app.insert_resource(State::new(Phase::Level(3)));
+        assert_eq!(
+            run_check(app.world_mut(), "Phase", Value::Null),
+            Ok(Value::String("Level(3)".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_state_check_fails_while_the_state_does_not_exist() {
+        let mut app = App::new();
+        app.add_driver_state::<Phase>();
+        assert_eq!(
+            run_check(app.world_mut(), "Phase", Value::Null),
+            Err(CheckError::Failed(
+                "Phase does not exist right now".to_owned()
+            ))
+        );
     }
 
     #[test]

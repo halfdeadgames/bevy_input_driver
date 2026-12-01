@@ -1,0 +1,16 @@
+// Self-checking test for add_driver_state and the built-in resource and component checks. Run
+// from the crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_state.jsonl --seed 42
+// Expected: every check passes and the process exits with code 0. The demo state starts Idle and
+// the P key steps it to Running. DemoScore and ToggleButton are read without any check system.
+{"command":"wait_until_drawn"}
+{"command":"expect","check":"DemoState","equals":"Idle"}
+{"command":"key_tap","key":"KeyP"}
+{"command":"wait_frames","frames":3}
+{"command":"expect","check":"DemoState","equals":"Running"}
+{"command":"expect","check":"resource","arguments":{"type":"DemoScore"},"equals":{"points":0}}
+{"command":"expect","check":"resource","arguments":{"type":"DemoScore","path":".points"},"equals":0}
+{"command":"expect","check":"component","arguments":{"entity":"button","type":"ToggleButton","path":".is_green"},"equals":false}
+{"command":"click","x":140,"y":80}
+{"command":"expect","check":"component","arguments":{"entity":"button","type":"ToggleButton","path":".is_green"},"equals":true}
+{"command":"quit"}

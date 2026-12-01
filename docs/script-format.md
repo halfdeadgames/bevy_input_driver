@@ -300,6 +300,22 @@ A non-number on the right of `<`, `<=`, `>`, or `>=` is a parse error (section 7
 
 The failing line is shown in its original text form. When the command came from a client over JSON, the message uses the JSON form.
 
+### Built-in checks: state, resource, and component
+
+The driver offers three ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
+
+- A `States` type registered with `app.add_driver_state::<GameState>()` is a check named after the type's short name. It returns the `Debug` text of the current state.
+- `resource(type=NAME, path=PATH)` reads a reflected resource. `path` is optional.
+- `component(entity=NAME, type=NAME, path=PATH)` reads a reflected component on the entity with that `Name`. `path` is optional.
+
+| Text | JSON |
+| --- | --- |
+| `expect GameState == Playing` | `{"command":"expect","check":"GameState","equals":"Playing"}` |
+| `expect resource(type=Volume, path=".0") within 0.02 of 0.83` | `{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}` |
+| `expect component(entity=Player, type=Health, path=".current") >= 1` | `{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}` |
+
+`component` takes the entity as a plain `Name` string, so no `entity_named` object is needed. The type must derive `Reflect` and have `#[reflect(Resource)]` or `#[reflect(Component)]`.
+
 ## 7. Errors
 
 A script is parsed completely before anything runs, as JSON Lines is today. The first bad line stops loading. Nothing runs, and the process exits with code 2 (`SCRIPT_NOT_RUN_EXIT_CODE`, the same code as an unreadable or invalid JSONL script). Code 1 stays for a failed check or target.

@@ -1,0 +1,14 @@
+// Deliberately failing test for add_driver_state and the built-in resource and component checks.
+// Run from the crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_state_fail.jsonl --seed 42
+// Expected: four errors appear and the process exits with code 1.
+{"command":"wait_until_drawn"}
+// Wrong state value: the demo starts Idle, so this reports `expected "Paused", got "Idle"`.
+{"command":"expect","check":"DemoState","equals":"Paused"}
+// Unknown type: reports that the type must derive Reflect and have #[reflect(Resource)].
+{"command":"expect","check":"resource","arguments":{"type":"Nothing"}}
+// Bad path: DemoScore has no field `missing`, so the message shows the path and Bevy's reason.
+{"command":"expect","check":"resource","arguments":{"type":"DemoScore","path":".missing"}}
+// Entity without the component: "square" exists but has no ToggleButton.
+{"command":"expect","check":"component","arguments":{"entity":"square","type":"ToggleButton"}}
+{"command":"quit"}

@@ -58,6 +58,15 @@ struct DemoScore {
     points: u32,
 }
 
+/// Read by scripts through `add_driver_state`; the P key steps through the variants.
+#[derive(States, Debug, Default, Clone, PartialEq, Eq, Hash)]
+enum DemoState {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+}
+
 #[derive(Resource, Default)]
 struct InputTotals {
     scroll_y: f32,
@@ -80,6 +89,8 @@ fn main() -> AppExit {
         }))
         .add_plugins(InputDriverPlugin::default())
         .set_driver_state_handlers(save_demo_state, load_demo_state)
+        .init_state::<DemoState>()
+        .add_driver_state::<DemoState>()
         .add_driver_check("button_is_green", button_is_green)
         .add_driver_check("square_top_left", square_top_left)
         .add_driver_check("demo_score", demo_score)
@@ -106,6 +117,7 @@ fn main() -> AppExit {
             Update,
             (
                 collect_typed_text,
+                step_demo_state,
                 accumulate_scroll,
                 accumulate_pinch,
                 accumulate_rotation,
@@ -210,6 +222,19 @@ fn collect_typed_text(mut keyboard: MessageReader<KeyboardInput>, mut typed: Res
         {
             typed.0.push_str(text.as_str());
         }
+    }
+}
+
+fn step_demo_state(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<DemoState>>,
+    mut next_state: ResMut<NextState<DemoState>>,
+) {
+    if keys.just_pressed(KeyCode::KeyP) {
+        next_state.set(match state.get() {
+            DemoState::Idle | DemoState::Paused => DemoState::Running,
+            DemoState::Running => DemoState::Paused,
+        });
     }
 }
 

@@ -262,6 +262,30 @@ Return an error from a check instead of panicking. A panic, such as an `unwrap()
 
 `quit` exits with code 1 if `checks_failed` is above 0. The exit code reaches the operating system only if `main` returns the `AppExit` from `App::run()`: write `fn main() -> AppExit { App::new() ... .run() }`.
 
+### Reading states, resources, and components without a check system
+
+`app.add_driver_state::<GameState>()` registers a check named after the type's short name (`GameState` for `my_game::GameState`; module path and generic arguments are cut off). It returns the current state as its `Debug` text: a unit variant gives `"Playing"`, a variant with data gives text such as `"Level(3)"`. While `State<GameState>` does not exist (not entered yet, or a sub-state that is off) the check fails with `GameState does not exist right now`. The type must be a Bevy `States`; the game's Bevy needs the `bevy_state` feature (on in Bevy's default features) to use `add_driver_state`. Two state types with the same short name share one check name, so the later one replaces the earlier one and logs the usual replacement warning.
+
+```jsonl
+{"command":"expect","check":"GameState","equals":"Playing"}
+```
+
+The state check gives `Debug` text (`"Level(3)"`), while the `resource` and `component` checks below give reflect-serialized JSON (`{"Level":3}`). A unit enum variant reads the same (`"Playing"`) in the state check and in `resource` or `component`; only variants with data differ.
+
+Two built-in checks read reflected data. The type must derive `Reflect` and carry `#[reflect(Resource)]` or `#[reflect(Component)]`. Bevy auto-registers non-generic `Reflect` types (the `reflect_auto_register` feature, on in Bevy's default features); generic types, or builds without that feature, also need `app.register_type::<T>()`. `type` is the short or the full type path. When one short name is shared by a resource and a component, each check picks the one it can read; two resources (or two components) with the same short name are ambiguous and need the full path.
+
+- `resource` with `{"type":"Volume","path":".0"}` reads that resource. `path` is optional and uses Bevy's reflection path syntax (`.field`, `.0`, `[2]`).
+- `component` with `{"entity":"Player","type":"Health","path":".current"}` reads that component. `entity` is a `Name` string, an `{"entity_named":"Player"}` marker, or an entity ID number. The `Name` lookup finds an entity even when it is `Disabled`, while the built-in `Name` target skips `Disabled` entities when an enabled one has the name.
+
+The value comes back as plain JSON through Bevy's reflection serializer: a unit enum variant is a string, a struct is an object, and an `f32` keeps its shortest digits (`0.83` reads as `0.83`). Failures say what was wrong: an unknown type (with the reflect requirement), an ambiguous short name (with every full path), a missing resource, an entity without the component, a bad path (with Bevy's message), or a value that cannot be serialized.
+
+```jsonl
+{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}
+{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}
+```
+
+A check you register yourself under the name `resource` or `component` replaces the built-in one: registered after the driver plugin, it logs the replacement warning; registered before, it is kept silently.
+
 ### Built-in check: hovered_entities
 
 The driver registers one check itself, `hovered_entities`. It reads bevy_picking's `HoverMap` and returns the names of the entities a pointer hovers over as an array of strings, for example `{"command":"expect","check":"hovered_entities","arguments":{"pointer":"touch","id":2},"equals":["Grid layer"]}`.
