@@ -34,7 +34,7 @@ The order matters: if `RemotePlugin` is added after `InputDriverPlugin` while th
 
 `InputDriverPlugin` has `port` (default none, which means idle unless another activator is set), `script_path` (default none), `seed` (default none), and `update_window_cursor_position` (default false). By default the driver keeps its cursor only in `drive/status` and does not write `Window::cursor_position`, so `window.cursor_position()` stays empty; `bevy_picking` and `bevy_ui` are unaffected. Set the field to true if your game reads `window.cursor_position()`. Warning: `bevy_winit` compares each changed window with a private cache, so with the field on, any later change to the `Window` (a title or cursor icon, for example) warps your real OS cursor to the injected position. Turn it on only for unattended runs. Without your own `RemotePlugin` added first, the active driver adds one, with the built-in `world.*` methods still available.
 
-Try it with the demo scene: `cargo run --example driver_demo`.
+Try it with the demo scene: `cargo run --example driver_demo -- --drive-port 15702`, then `python tools/drive.py status` in another terminal. Without a flag the demo runs idle.
 
 ## Commands
 
