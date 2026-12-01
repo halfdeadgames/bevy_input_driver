@@ -305,7 +305,11 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "screenshot",
-        fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
+        fields: &[
+            required("path", Kind::Text).hinted(PATH_HINT),
+            optional("region", Kind::Any),
+            optional("padding", Kind::Number),
+        ],
         positional: 1,
     },
     CommandSpec {
@@ -1684,6 +1688,24 @@ mod tests {
         assert!(
             error.message.starts_with("invalid quoted string"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn screenshot_regions_match_their_json() {
+        assert_eq!(
+            parse("screenshot shots/top.png region=[0, 0, 320, 120]"),
+            parse_command_text(
+                r#"{"command":"screenshot","path":"shots/top.png","region":[0,0,320,120]}"#
+            )
+            .expect("json")
+        );
+        assert_eq!(
+            parse(r#"screenshot shots/inv.png region="Inventory Panel" padding=8"#),
+            parse_command_text(
+                r#"{"command":"screenshot","path":"shots/inv.png","region":"Inventory Panel","padding":8}"#
+            )
+            .expect("json")
         );
     }
 

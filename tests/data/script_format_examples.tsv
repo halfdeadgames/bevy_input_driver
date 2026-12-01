@@ -23,6 +23,7 @@ wait_seconds 250ms	{"command":"wait_seconds","seconds":0.25}
 wait_until_drawn timeout_seconds=30s	{"command":"wait_until_drawn","timeout_seconds":30.0}
 wait_until GameState == Playing timeout_seconds=5s	{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5.0}
 screenshot shots/menu.png	{"command":"screenshot","path":"shots/menu.png"}
+screenshot shots/inv.png region="Inventory Panel" padding=8	{"command":"screenshot","path":"shots/inv.png","region":"Inventory Panel","padding":8}
 window_minimize	{"command":"window_minimize"}
 window_restore	{"command":"window_restore"}
 focus false	{"command":"focus","focused":false}
