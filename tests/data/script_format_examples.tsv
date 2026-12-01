@@ -54,3 +54,4 @@ remote world.mutate_resources params={"resource": "game::Score", "path": ".point
 expect GameState == Playing	{"command":"expect","check":"GameState","equals":"Playing"}
 expect resource(type=Volume, path=".0") within 0.02 of 0.83	{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}
 expect component(entity=Player, type=Health, path=".current") >= 1	{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}
+expect exists(name="Menu Root") == false	{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}

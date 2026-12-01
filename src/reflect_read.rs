@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     checks::{CheckSystemId, DriverChecks},
-    entity_names::resolve_entity_names,
+    entity_names::{EXISTS_CHECK, check_exists, resolve_entity_names},
 };
 
 /// Name of the built-in check that reads a reflected resource.
@@ -46,6 +46,7 @@ pub(crate) fn current_state<S: States>(state: Option<Res<State<S>>>) -> Result<S
 pub(crate) fn register_reflect_checks(world: &mut World) {
     register_unless_present(world, RESOURCE_CHECK, read_resource);
     register_unless_present(world, COMPONENT_CHECK, read_component);
+    register_unless_present(world, EXISTS_CHECK, check_exists);
 }
 
 fn register_unless_present<Marker>(

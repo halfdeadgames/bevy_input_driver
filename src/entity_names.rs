@@ -5,6 +5,7 @@
 use std::{collections::HashMap, fmt};
 
 use bevy::{ecs::entity_disabling::Disabled, ecs::query::Allow, prelude::*};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// The only key of a marker object.
@@ -128,6 +129,28 @@ fn replace_markers(index: &EntitiesByName, value: &mut Value) -> Result<(), Enti
     }
 }
 
+/// Name of the built-in check that tells whether an entity with a given `Name` exists.
+pub(crate) const EXISTS_CHECK: &str = "exists";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistsArguments {
+    name: String,
+}
+
+/// The built-in `exists` check: true when at least one entity has exactly this `Name`. The default
+/// query filter leaves out `Disabled` entities, unlike `entities_by_name`, which allows them.
+pub(crate) fn check_exists(
+    In(arguments): In<Value>,
+    names: Query<&Name>,
+) -> Result<Value, String> {
+    let ExistsArguments { name } = serde_json::from_value(arguments)
+        .map_err(|problem| format!("check {EXISTS_CHECK} has bad arguments: {problem}"))?;
+    Ok(Value::Bool(
+        names.iter().any(|entity_name| entity_name.as_str() == name),
+    ))
+}
+
 pub(crate) fn find_entity_named(
     index: &EntitiesByName,
     name: &str,
@@ -148,6 +171,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::checks::{CheckError, run_check};
 
     fn world_with_names(names: &[&'static str]) -> (World, Vec<Entity>) {
         let mut world = World::new();
@@ -276,6 +300,67 @@ mod tests {
                 count: 2
             }
         );
+    }
+
+    fn exists_world(names: &[&'static str]) -> World {
+        let (mut world, _) = world_with_names(names);
+        crate::reflect_read::register_reflect_checks(&mut world);
+        world
+    }
+
+    fn exists(world: &mut World, arguments: Value) -> Result<Value, CheckError> {
+        run_check(world, EXISTS_CHECK, arguments)
+    }
+
+    #[test]
+    fn exists_is_true_for_a_present_name() {
+        let mut world = exists_world(&["Menu Root"]);
+        assert_eq!(
+            exists(&mut world, json!({"name": "Menu Root"})),
+            Ok(json!(true))
+        );
+    }
+
+    #[test]
+    fn exists_is_false_for_an_absent_name() {
+        let mut world = exists_world(&["Menu Root"]);
+        assert_eq!(
+            exists(&mut world, json!({"name": "menu root"})),
+            Ok(json!(false))
+        );
+    }
+
+    #[test]
+    fn exists_is_true_for_several_matches() {
+        let mut world = exists_world(&["Twin", "Twin"]);
+        assert_eq!(exists(&mut world, json!({"name": "Twin"})), Ok(json!(true)));
+    }
+
+    #[test]
+    fn exists_is_false_for_a_disabled_entity() {
+        let mut world = exists_world(&[]);
+        world.spawn((Name::new("Hidden"), Disabled));
+        assert_eq!(
+            exists(&mut world, json!({"name": "Hidden"})),
+            Ok(json!(false))
+        );
+    }
+
+    #[test]
+    fn exists_rejects_bad_arguments() {
+        let mut world = exists_world(&["Menu Root"]);
+        for arguments in [
+            json!({}),
+            json!({"name": 5}),
+            json!({"name": "Menu Root", "extra": 1}),
+        ] {
+            let result = exists(&mut world, arguments);
+            assert!(
+                matches!(&result, Err(CheckError::Failed(message))
+                    if message.contains("check exists has bad arguments")),
+                "unexpected result {result:?}"
+            );
+        }
     }
 
     #[test]

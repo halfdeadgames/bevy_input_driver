@@ -1,0 +1,6 @@
+// Failing test of the built-in exists check for examples/driver_demo.rs. Run from the crate folder:
+//   cargo run --example driver_demo -- --input-script scripts/demo_exists_fail.jsonl --seed 42
+// Expected: the check fails because no entity is named "Menu Root", and the process exits with code 1.
+{"command":"wait_until_drawn"}
+{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":true}
+{"command":"quit"}

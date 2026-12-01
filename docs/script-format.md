@@ -323,19 +323,21 @@ A non-number on the right of `<`, `<=`, `>`, or `>=` is a parse error (section 7
 
 The failing line is shown in its original text form. When the command came from a client over JSON, the message uses the JSON form.
 
-### Built-in checks: state, resource, and component
+### Built-in checks: state, resource, component, and exists
 
-The driver offers three ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
+The driver offers four ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
 
 - A `States` type registered with `app.add_driver_state::<GameState>()` is a check named after the type's short name. It returns the `Debug` text of the current state.
 - `resource(type=NAME, path=PATH)` reads a reflected resource. `path` is optional.
 - `component(entity=NAME, type=NAME, path=PATH)` reads a reflected component on the entity with that `Name`. `path` is optional.
+- `exists(name=NAME)` is `true` when one or more entities have exactly that `Name` (case-sensitive), and `false` otherwise. Entities with the `Disabled` component do not count, unlike the `Name` lookup used by `component(entity=...)`, which finds them. A missing or non-string `name`, or any other argument, is a check error.
 
 | Text | JSON |
 | --- | --- |
 | `expect GameState == Playing` | `{"command":"expect","check":"GameState","equals":"Playing"}` |
 | `expect resource(type=Volume, path=".0") within 0.02 of 0.83` | `{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}` |
 | `expect component(entity=Player, type=Health, path=".current") >= 1` | `{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}` |
+| `expect exists(name="Menu Root") == false` | `{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}` |
 
 `component` takes the entity as a plain `Name` string, so no `entity_named` object is needed. The type must derive `Reflect` and have `#[reflect(Resource)]` or `#[reflect(Component)]`.
 

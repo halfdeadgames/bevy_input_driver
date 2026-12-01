@@ -326,7 +326,11 @@ The value comes back as plain JSON through Bevy's reflection serializer: a unit 
 {"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}
 ```
 
-A check you register yourself under the name `resource` or `component` replaces the built-in one: registered after the driver plugin, it logs the replacement warning; registered before, it is kept silently.
+A third built-in check, `exists`, tells whether an entity with a `Name` exists:
+
+- `exists` with `{"name":"Menu Root"}` is `true` when one or more entities have exactly that `Name`, and `false` otherwise. Matching is exact and case-sensitive. Entities with the `Disabled` component do not count. A missing or non-string `name`, or any other argument, is a check error. Text form: `expect exists(name="Menu Root") == false`, or `wait_until exists(name="Menu Root") == true timeout_seconds=5s`.
+
+A check you register yourself under the name `resource`, `component`, or `exists` replaces the built-in one: registered after the driver plugin, it logs the replacement warning; registered before, it is kept silently.
 
 ### Built-in check: hovered_entities
 
