@@ -19,7 +19,7 @@ use crate::{
     checks::{IntoDriverCheck, register_driver_check},
     reflect_read::{current_state, short_type_name},
     remote::register_remote_method,
-    status::{DriverStatus, record_error_in_world},
+    status::DriverStatus,
     targets::{IntoDriverTarget, register_driver_target},
 };
 
@@ -214,17 +214,20 @@ pub fn run_state_operation(
         .map_err(StateOperationError::HandlerFailed)
 }
 
-/// Queues a world command that runs the hook and records the outcome in [`DriverStatus`].
+/// Queues a world command that runs the hook and records the outcome in [`DriverStatus`]. A
+/// failure counts in [`DriverStatus::state_operations_failed`] and fails the running command.
 pub fn queue_state_operation(commands: &mut Commands, operation: StateOperation, path: String) {
     commands.queue(
         move |world: &mut World| match run_state_operation(world, operation, &path) {
             Ok(()) => world
                 .resource_mut::<DriverStatus>()
                 .note_state_operation(format!("{} {path}", operation.past_tense())),
-            Err(problem) => record_error_in_world(
-                world,
-                format!("{} {path}: {problem}", operation.command_name()),
-            ),
+            Err(problem) => world
+                .resource_mut::<DriverStatus>()
+                .note_state_operation_failure(
+                    &format!("{} {path}", operation.command_name()),
+                    &problem.to_string(),
+                ),
         },
     );
 }

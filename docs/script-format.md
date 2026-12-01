@@ -245,7 +245,7 @@ A non-UI entity or a game-registered target only gives a point, so it fails with
 
 #### Stopping on the first failure, and `always`
 
-A failure is a failed `expect`, a `wait_until` that timed out, a target that could not be resolved, a `remote` call that failed, or a `wait_until_drawn` that timed out. By default the first failure stops the run:
+A failure is a failed `expect`, a `wait_until` that timed out, a target that could not be resolved, a `remote` call that failed, a `wait_until_drawn` that timed out, or a `save_state` or `load_state` that failed. By default the first failure stops the run:
 
 - Every queued command that is not marked `always` is dropped. Each one gets a result with the outcome `skipped` and the message `skipped after the failure at <path>:<line>` (`command <id>` over `drive/send`), and adds 1 to `commands_skipped` in `drive/status`.
 - Everything the driver holds (keys, buttons, touches, gamepad inputs) is released, as `drive/clear` does.
@@ -280,6 +280,8 @@ A failure is a failed `expect`, a `wait_until` that timed out, a target that cou
 | --- | --- | --- | --- | --- |
 | `save_state` | `path` | | `save_state saves/before_bug.ron` | `{"command":"save_state","path":"saves/before_bug.ron"}` |
 | `load_state` | `path` | | `load_state saves/before_bug.ron` | `{"command":"load_state","path":"saves/before_bug.ron"}` |
+
+Both run the hook your game registered with `add_save_hooks`. The driver does not check the file before the run, because the hook decides where a path points. A command fails when no hooks are registered, the hook cannot run, or the hook returns an error, such as a missing file. A failure is counted in `state_operations_failed` of `drive/status`, stops the script like a failed `expect`, and makes `quit` exit with code 1.
 
 ### Checks
 
@@ -345,7 +347,7 @@ Rules:
 - `wait_until CHECK [COMPARISON]` takes exactly the same check and comparison forms, with the same rules and the same JSON keys. A bare `wait_until name` waits until the check returns any value.
 - The right-hand side of `==`, `!=`, `contains`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
 
-Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. A failure in `errors` starts with the script path as given on the command line, the line number, and the line's original text. The same prefix is used for a failed `wait_until`, a failed target, a failed `remote` call, and a `wait_until_drawn` that timed out. Examples of what the status `errors` list shows:
+Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. A failure in `errors` starts with the script path as given on the command line, the line number, and the line's original text. The same prefix is used for a failed `wait_until`, a failed target, a failed `remote` call, a `wait_until_drawn` that timed out, and a failed `save_state` or `load_state`. Examples of what the status `errors` list shows:
 
 ```
 scripts/menu.drive:14: expect player_hp >= 3: expected at least 3, got 2

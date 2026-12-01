@@ -167,6 +167,10 @@ pub struct DriverStatus {
     /// capped, and `drive/clear` does not reset it, because a `quit` turns any failure into exit
     /// code 1.
     pub logs_failed: u64,
+    /// `save_state` and `load_state` commands that failed: no hooks registered, the hook could
+    /// not run, or the hook returned an error such as a missing file. Never capped, and
+    /// `drive/clear` does not reset it, because a `quit` turns any failure into exit code 1.
+    pub state_operations_failed: u64,
     /// The latest 200 command results, oldest first.
     pub results: Vec<CommandResult>,
     /// Commands dropped unrun because an earlier command failed while the failure mode was
@@ -257,6 +261,20 @@ impl DriverStatus {
             .len()
             .saturating_sub(MAXIMUM_RECORDED_STATE_OPERATIONS);
         self.state_operations.drain(..excess);
+    }
+
+    /// Counts a failed `save_state` or `load_state` in [`DriverStatus::state_operations_failed`]
+    /// and adds `subject: reason` to [`DriverStatus::errors`], where `subject` is the command
+    /// and its path. It fails the running command like a failed `expect`, but adds nothing to
+    /// [`DriverStatus::checks`].
+    ///
+    /// With no command running, the failure is still counted and recorded in `errors` as
+    /// `subject: reason`, but there is no command to fail and nothing to stop. This is the same
+    /// as [`DriverStatus::note_target_failure`] and [`DriverStatus::note_remote_call_failure`].
+    pub fn note_state_operation_failure(&mut self, subject: &str, reason: &str) {
+        self.state_operations_failed += 1;
+        let error = self.note_command_failure(format!("{subject}: {reason}"), reason);
+        self.record_error(error);
     }
 }
 

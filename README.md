@@ -292,7 +292,7 @@ fn save_game_state(In(path): In<PathBuf>, player: Single<&Transform, With<Player
 }
 ```
 
-`save_state` and `load_state` run the matching hook, then end the frame so the game sees the loaded state on the next frame. Success adds an entry such as `loaded saves/slot1.txt` to `state_operations`. A failure, or calling either command with no hooks registered ("no save system registered: call add_save_hooks"), is recorded in `errors` with the command and path in front, and the queue continues.
+`save_state` and `load_state` run the matching hook, then end the frame so the game sees the loaded state on the next frame. Success adds an entry such as `loaded saves/slot1.txt` to `state_operations`. A failure, or calling either command with no hooks registered ("no save system registered: call add_save_hooks"), fails the command. The driver records it in `errors` with the command and path in front and counts it in `state_operations_failed`. The script then stops like a failed `expect`, so `quit` exits with code 1. The driver does not check the file before the run, because your hook decides where a path points.
 
 ## Checks
 

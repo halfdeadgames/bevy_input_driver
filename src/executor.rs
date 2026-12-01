@@ -1233,6 +1233,184 @@ mod tests {
         assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
     }
 
+    // A game with save and load hooks that both return `outcome`, or with no hooks at all.
+    fn state_app(outcome: Option<Result<(), String>>) -> App {
+        let mut app = log_app();
+        if let Some(outcome) = outcome {
+            let save_outcome = outcome.clone();
+            let save = app
+                .world_mut()
+                .register_system(move |In(_path): In<PathBuf>| save_outcome.clone());
+            let load = app
+                .world_mut()
+                .register_system(move |In(_path): In<PathBuf>| outcome.clone());
+            app.insert_resource(crate::state_handlers::DriverStateHandlers {
+                save: Some(save),
+                load: Some(load),
+            });
+        }
+        app
+    }
+
+    #[test]
+    fn a_failed_load_or_save_counts_stops_the_script_and_exits_with_an_error() {
+        for command in ["load_state", "save_state"] {
+            let line = format!("{command} slot.json");
+            let expected_error = format!("{line}: handler failed: no such file");
+            let mut app = state_app(Some(Err("no such file".to_owned())));
+            enqueue_lines(
+                &mut app,
+                "scripts/test.drive",
+                &[line.as_str(), "expect state == NameEntry"],
+            );
+            update_until_idle(&mut app);
+
+            let status = app.world().resource::<DriverStatus>();
+            assert_eq!(status.state_operations_failed, 1);
+            assert_eq!(status.checks_failed, 0);
+            assert!(status.state_operations.is_empty());
+            assert_eq!(
+                outcomes(status),
+                vec![(1, CommandOutcome::Failed), (2, CommandOutcome::Skipped)]
+            );
+            assert_eq!(
+                status.results[0].message.as_deref(),
+                Some("handler failed: no such file")
+            );
+            assert_eq!(
+                status.errors,
+                vec![format!("scripts/test.drive:1: {expected_error}")]
+            );
+            assert_eq!(status.first_failed_script_line, Some(1));
+            assert_eq!(crate::checks::exit_for_failures(status), AppExit::error());
+            assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+        }
+    }
+
+    #[test]
+    fn a_load_without_hooks_counts_and_stops_the_script() {
+        let mut app = state_app(None);
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &["load_state slot.json", "expect state == NameEntry"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.state_operations_failed, 1);
+        assert_eq!(
+            outcomes(status),
+            vec![(1, CommandOutcome::Failed), (2, CommandOutcome::Skipped)]
+        );
+        assert_eq!(
+            status.results[0].message.as_deref(),
+            Some("no load system registered: call add_save_hooks")
+        );
+    }
+
+    #[test]
+    fn a_hook_that_cannot_run_counts_and_stops_the_script() {
+        for command in ["load_state", "save_state"] {
+            let mut app = state_app(Some(Ok(())));
+            let handlers = *app
+                .world()
+                .resource::<crate::state_handlers::DriverStateHandlers>();
+            for handler in [handlers.save, handlers.load].into_iter().flatten() {
+                app.world_mut()
+                    .unregister_system(handler)
+                    .expect("the hook was registered");
+            }
+            let line = format!("{command} slot.json");
+            enqueue_lines(
+                &mut app,
+                "scripts/test.drive",
+                &[line.as_str(), "expect state == NameEntry"],
+            );
+            update_until_idle(&mut app);
+
+            let status = app.world().resource::<DriverStatus>();
+            assert_eq!(status.state_operations_failed, 1);
+            assert_eq!(
+                outcomes(status),
+                vec![(1, CommandOutcome::Failed), (2, CommandOutcome::Skipped)]
+            );
+            assert!(
+                status.results[0]
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with("cannot run handler: ")),
+                "{:?}",
+                status.results[0].message
+            );
+            assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+        }
+    }
+
+    #[test]
+    fn clearing_the_queue_keeps_a_state_failure_and_the_error_exit() {
+        let mut app = state_app(Some(Err("no such file".to_owned())));
+        enqueue_lines(&mut app, "drive/send", &["load_state slot.json"]);
+        update_until_idle(&mut app);
+        let mut queue = DriverQueue::default();
+        queue.clear_and_release_all();
+        let mut status = app.world_mut().resource_mut::<DriverStatus>();
+        status.synchronize_with_queue(&queue);
+        assert_eq!(status.state_operations_failed, 1);
+        assert_eq!(crate::checks::exit_for_failures(&status), AppExit::error());
+    }
+
+    #[test]
+    fn a_failed_load_over_send_counts_and_skips_the_next_command() {
+        let mut app = state_app(Some(Err("no such file".to_owned())));
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &["load_state slot.json", "expect state == NameEntry"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.state_operations_failed, 1);
+        assert_eq!(
+            status.errors,
+            vec!["command 1: load_state slot.json: handler failed: no such file".to_owned()]
+        );
+        assert_eq!(status.commands_skipped, 1);
+    }
+
+    #[test]
+    fn a_successful_load_and_save_count_nothing_and_let_the_script_go_on() {
+        let mut app = state_app(Some(Ok(())));
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "load_state slot.json",
+                "save_state slot.json",
+                "expect state == NameEntry",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.state_operations_failed, 0);
+        assert_eq!(
+            status.state_operations,
+            vec!["loaded slot.json".to_owned(), "saved slot.json".to_owned()]
+        );
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Ok),
+                (2, CommandOutcome::Ok),
+                (3, CommandOutcome::Ok)
+            ]
+        );
+        assert!(status.errors.is_empty());
+        assert_eq!(crate::checks::exit_for_failures(status), AppExit::Success);
+    }
+
     #[test]
     fn a_log_after_a_failure_is_skipped_unless_marked_always() {
         let mut app = log_app();
