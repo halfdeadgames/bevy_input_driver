@@ -15,7 +15,7 @@ use bevy::{
     ui::UiGlobalTransform,
     window::{PrimaryWindow, WindowResolution},
 };
-use bevy_input_driver::{DriverSeed, InputDriverAppExt, InputDriverPlugin};
+use bevy_input_driver::{DriverSeed, DriverAppExt, InputDriverPlugin};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -58,7 +58,7 @@ struct DemoScore {
     points: u32,
 }
 
-/// Read by scripts through `add_driver_state`; the P key steps through the variants.
+/// Read by scripts through `add_state_check`; the P key steps through the variants.
 #[derive(States, Debug, Default, Clone, PartialEq, Eq, Hash)]
 enum DemoState {
     #[default]
@@ -89,15 +89,15 @@ fn main() -> AppExit {
         }))
         // Idle unless launched with `--input-script <path>` or `--drive-port <port>`.
         .add_plugins(InputDriverPlugin::default())
-        .set_driver_state_handlers(save_demo_state, load_demo_state)
+        .add_save_hooks(save_demo_state, load_demo_state)
         .init_state::<DemoState>()
-        .add_driver_state::<DemoState>()
-        .add_driver_check("button_is_green", button_is_green)
-        .add_driver_check("square_top_left", square_top_left)
-        .add_driver_check("demo_score", demo_score)
-        .add_driver_check("entity_name", entity_name)
-        .add_driver_target("entity_center", entity_center)
-        .add_driver_remote_method("demo/typed_text", typed_text_method)
+        .add_state_check::<DemoState>()
+        .add_check("button_is_green", button_is_green)
+        .add_check("square_top_left", square_top_left)
+        .add_check("demo_score", demo_score)
+        .add_check("entity_name", entity_name)
+        .add_target("entity_center", entity_center)
+        .add_remote_method("demo/typed_text", typed_text_method)
         .insert_resource(ClearColor(Color::srgb(0.15, 0.15, 0.15)))
         .init_resource::<TypedText>()
         .init_resource::<InputTotals>()

@@ -7,7 +7,7 @@ use bevy::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::checks::{DriverChecks, register_driver_check};
+use crate::checks::register_built_in_check_in_world;
 
 const CHECK_NAME: &str = "hovered_entities";
 
@@ -23,13 +23,7 @@ pub struct DriverHoverCheckPlugin;
 
 impl Plugin for DriverHoverCheckPlugin {
     fn build(&self, app: &mut App) {
-        let game_check_registered = app
-            .world()
-            .get_resource::<DriverChecks>()
-            .is_some_and(|checks| checks.get(CHECK_NAME).is_some());
-        if !game_check_registered {
-            register_driver_check(app, CHECK_NAME.to_owned(), hovered_entities);
-        }
+        register_built_in_check_in_world(app.world_mut(), CHECK_NAME, hovered_entities);
     }
 }
 
@@ -140,7 +134,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        InputDriverAppExt,
+        DriverAppExt,
         checks::{register_driver_check_in_world, run_check},
     };
 
@@ -298,7 +292,7 @@ mod tests {
     #[test]
     fn a_game_check_registered_before_the_plugin_wins() {
         let mut app = App::new();
-        app.add_driver_check(CHECK_NAME, game_hover_check);
+        app.add_check(CHECK_NAME, game_hover_check);
         app.add_plugins(DriverHoverCheckPlugin);
         assert_eq!(
             run(app.world_mut(), Value::Null),
@@ -310,7 +304,7 @@ mod tests {
     fn a_game_check_registered_after_the_plugin_wins() {
         let mut app = App::new();
         app.add_plugins(DriverHoverCheckPlugin);
-        app.add_driver_check(CHECK_NAME, game_hover_check);
+        app.add_check(CHECK_NAME, game_hover_check);
         assert_eq!(
             run(app.world_mut(), Value::Null),
             Ok(json!("from the game"))

@@ -21,9 +21,9 @@ In `main.rs`, add the plugin after `DefaultPlugins`:
 app.add_plugins(bevy_input_driver::InputDriverPlugin::default());
 ```
 
-The plugin is idle by default: it adds no BRP server, no input blocking, and no driver systems except one change check on `DriverSeed` per frame, so a plainly launched game runs as if it were absent. Activate it with `--input-script <path>` (run a script), `--drive-port <port>` (serve BRP for live driving; `--drive-port=<port>` also works), or the plugin fields `script_path` and `port`. The flags override the fields. An active driver serves BRP on the `--drive-port` port, else the `port` field, else 15702. The port must be from 1 to 65535 (0 asks the system for any free port, which no client could find), and the last `--drive-port` given wins. A bad `--drive-port` value is logged and recorded in `drive/status` under `errors`, and the driver falls back to the field or 15702. `--seed` alone does not activate the driver, and `DriverSeed`, `add_driver_check`, `add_driver_target`, `add_driver_state`, `set_driver_state_handlers`, and `add_driver_remote_method` work while idle. When idle, one info line says how to activate it.
+The plugin is idle by default: it adds no BRP server, no input blocking, and no driver systems except one change check on `DriverSeed` per frame, so a plainly launched game runs as if it were absent. Activate it with `--input-script <path>` (run a script), `--drive-port <port>` (serve BRP for live driving; `--drive-port=<port>` also works), or the plugin fields `script_path` and `port`. The flags override the fields. An active driver serves BRP on the `--drive-port` port, else the `port` field, else 15702. The port must be from 1 to 65535 (0 asks the system for any free port, which no client could find), and the last `--drive-port` given wins. A bad `--drive-port` value is logged and recorded in `drive/status` under `errors`, and the driver falls back to the field or 15702. `--seed` alone does not activate the driver, and `DriverSeed`, `add_check`, `add_target`, `add_state_check`, `add_save_hooks`, and `add_remote_method` work while idle. When idle, one info line says how to activate it.
 
-To keep your own BRP settings (port, headers, extra transports), add `RemotePlugin` before the driver. The active driver then adds only its `drive/*` methods (and your `add_driver_remote_method` methods) to it, keeps your HTTP port, and warns if `--drive-port` or the `port` field was also given:
+To keep your own BRP settings (port, headers, extra transports), add `RemotePlugin` before the driver. The active driver then adds only its `drive/*` methods (and your `add_remote_method` methods) to it, keeps your HTTP port, and warns if `--drive-port` or the `port` field was also given:
 
 ```rust
 app.add_plugins(RemotePlugin::default())          // the game's own BRP, first
@@ -90,7 +90,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 
 `wait_until` stops guessing times: it runs a check each frame and continues the script once the check passes.
 
-- The check can be any registered check: one from `add_driver_check`, the `GameState` check that `add_driver_state` registers, or a built-in resource or component check. For example `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}` (text form: `wait_until GameState == Playing timeout_seconds=5s`), or `{"command":"wait_until","check":"resource","arguments":{"type":"Volume","path":".0"},"at_least":0.5}`.
+- The check can be any registered check: one from `add_check`, the `GameState` check that `add_state_check` registers, or a built-in resource or component check. For example `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}` (text form: `wait_until GameState == Playing timeout_seconds=5s`), or `{"command":"wait_until","check":"resource","arguments":{"type":"Volume","path":".0"},"at_least":0.5}`.
 - A bare `wait_until <check>` with no comparison ends on any Ok value, including null. A check that returns null for "not ready" should return an error instead, or the script should use a comparison.
 - `timeout_seconds` is wall-clock time, so pausing game time does not stretch it.
 - An unknown check name fails at once. Any other error (the check returned an error, an `entity_named` marker did not resolve, Bevy could not run it) keeps retrying until the timeout, because it can still come true.
@@ -227,29 +227,33 @@ Set the seed with `--seed 42` (or `--seed=42`) on the command line, with `InputD
 
 ## Save and load hooks
 
-Register two one-shot systems that take the command's path as `In<PathBuf>` and return `Result<(), String>`:
+Register a save hook and a load hook. Each is either a plain function `fn(&mut World, &Path) -> Result<(), E>` where `E` implements `Display` (such as a save-state crate's `save_to_path` and `load_from_path`), or a one-shot system that takes the command's path as `In<PathBuf>` and returns `Result<(), String>`. Save and load may use different shapes. A returned error is recorded as its `Display` text. Functions and closures must be `Send + Sync + 'static`, and a closure needs typed parameters, such as `|world: &mut World, path: &Path| -> Result<(), std::io::Error> { ... }`. Calling `add_save_hooks` a second time panics at startup with `driver save hooks are registered twice`.
 
 ```rust
-use bevy_input_driver::InputDriverAppExt;
+use bevy_input_driver::DriverAppExt;
 
-app.set_driver_state_handlers(save_game_state, load_game_state);
+// Plain functions: `fn save_to_path(world: &mut World, path: &Path) -> Result<(), SaveError>`
+app.add_save_hooks(save_to_path, load_from_path);
+
+// One-shot systems
+app.add_save_hooks(save_game_state, load_game_state);
 
 fn save_game_state(In(path): In<PathBuf>, player: Single<&Transform, With<Player>>) -> Result<(), String> {
     std::fs::write(&path, format!("{}", player.translation.x)).map_err(|problem| problem.to_string())
 }
 ```
 
-`save_state` and `load_state` run the matching hook, then end the frame so the game sees the loaded state on the next frame. Success adds an entry such as `loaded saves/slot1.txt` to `state_operations`. A failure, or calling either command with no hooks registered ("no save system registered: call set_driver_state_handlers"), is recorded in `errors` with the command and path in front, and the queue continues.
+`save_state` and `load_state` run the matching hook, then end the frame so the game sees the loaded state on the next frame. Success adds an entry such as `loaded saves/slot1.txt` to `state_operations`. A failure, or calling either command with no hooks registered ("no save system registered: call add_save_hooks"), is recorded in `errors` with the command and path in front, and the queue continues.
 
 ## Checks
 
 A check reads a value from the game. Register an ordinary Bevy system by name. It takes either no `In` at all, or `In<T>` where `T` implements `serde::Deserialize` and is read from the command's `arguments` (`In<serde_json::Value>` takes them as they are). It returns any `serde::Serialize` value, or bevy's `Result<T>`, where an `Err` fails the check with the error's message:
 
 ```rust
-use bevy_input_driver::InputDriverAppExt;
+use bevy_input_driver::DriverAppExt;
 
-app.add_driver_check("player_hp", player_hp)
-    .add_driver_check("cell_color", cell_color);
+app.add_check("player_hp", player_hp)
+    .add_check("cell_color", cell_color);
 
 fn player_hp(player: Single<&Health, With<Player>>) -> u32 {
     player.0
@@ -271,7 +275,7 @@ Mistakes become failed checks with a clear message, never a panic:
 - `arguments` that do not deserialize into `T` fail with `check <name> has bad arguments: <serde message>`,
 - a system whose parameters cannot be fetched (for example a `Single` that matches no entity, or several) fails with `cannot run check: "<name>": <Bevy's reason>`.
 
-Register checks and targets through the `InputDriverAppExt` methods `add_driver_check` and `add_driver_target`. The free functions `register_driver_check` and `register_driver_target` are lower-level and take an `&mut App` and a `String` name. Registering a name twice replaces the first one and logs a warning naming it.
+Register checks and targets through the `DriverAppExt` methods `add_check` and `add_target`. Registering a name twice panics at startup with a message naming it, such as `driver check "player_hp" is registered twice` or `driver target "cell" is registered twice`. The one exception is a name that belongs to a built-in check or target (`resource`, `component`, `hovered_entities`, `exists`, and the target `name`): your registration replaces the built-in and logs an info line naming it, whichever order you add it and the driver plugin in.
 
 A check cannot return `Result<T, String>`. That type is itself serializable and would silently become `{"Ok": ...}`, so it is a compile error ("type annotations needed"). Return bevy's `Result<T>`, or convert the error with `.map_err(BevyError::from)`.
 
@@ -306,7 +310,7 @@ Return an error from a check instead of panicking. A panic, such as an `unwrap()
 
 ### Reading states, resources, and components without a check system
 
-`app.add_driver_state::<GameState>()` registers a check named after the type's short name (`GameState` for `my_game::GameState`; module path and generic arguments are cut off). It returns the current state as its `Debug` text: a unit variant gives `"Playing"`, a variant with data gives text such as `"Level(3)"`. While `State<GameState>` does not exist (not entered yet, or a sub-state that is off) the check fails with `GameState does not exist right now`. The type must be a Bevy `States`; the game's Bevy needs the `bevy_state` feature (on in Bevy's default features) to use `add_driver_state`. Two state types with the same short name share one check name, so the later one replaces the earlier one and logs the usual replacement warning.
+`app.add_state_check::<GameState>()` registers a check named after the type's short name (`GameState` for `my_game::GameState`; module path and generic arguments are cut off). It returns the current state as its `Debug` text: a unit variant gives `"Playing"`, a variant with data gives text such as `"Level(3)"`. While `State<GameState>` does not exist (not entered yet, or a sub-state that is off) the check fails with `GameState does not exist right now`. The type must be a Bevy `States`; the game's Bevy needs the `bevy_state` feature (on in Bevy's default features) to use `add_state_check`. Calling it again for the same state type does nothing. Two different state types with the same short name share one check name, so registering the second one panics like any other duplicate check name.
 
 ```jsonl
 {"command":"expect","check":"GameState","equals":"Playing"}
@@ -330,7 +334,7 @@ A third built-in check, `exists`, tells whether an entity with a `Name` exists:
 
 - `exists` with `{"name":"Menu Root"}` is `true` when one or more entities have exactly that `Name`, and `false` otherwise. Matching is exact and case-sensitive. Entities with the `Disabled` component do not count. A missing or non-string `name`, or any other argument, is a check error. Text form: `expect exists(name="Menu Root") == false`, or `wait_until exists(name="Menu Root") == true timeout_seconds=5s`.
 
-A check you register yourself under the name `resource`, `component`, or `exists` replaces the built-in one: registered after the driver plugin, it logs the replacement warning; registered before, it is kept silently.
+A check you register yourself under the name `resource`, `component`, or `exists` replaces the built-in one and logs an info line naming it, whether you register it before or after adding the driver plugin.
 
 ### Built-in check: hovered_entities
 
@@ -352,9 +356,9 @@ A target lets a script name a position by what is there, such as "grid cell 3, 5
 Register an ordinary Bevy system by name. It takes either no `In`, or `In<T>` where `T` implements `serde::Deserialize` and is read from the target object's other keys (`In<serde_json::Value>` takes them as they are). It returns a logical window position as `Vec2`, or bevy's `Result<Vec2>`:
 
 ```rust
-use bevy_input_driver::InputDriverAppExt;
+use bevy_input_driver::DriverAppExt;
 
-app.add_driver_target("cell", cell_center);
+app.add_target("cell", cell_center);
 
 #[derive(serde::Deserialize)]
 struct Cell { column: u32, row: u32 }
@@ -389,7 +393,7 @@ No game code is needed to point at an entity with a `Name`. A bare string in any
 
 The string is shorthand for the built-in target `{"target":"name","name":"New Game"}`. The object form also takes `fraction`, `[fx, fy]` with each from 0 to 1, default `[0.5, 0.5]`, measured from a UI node's top-left corner. The position is in logical window pixels. For a UI node it is the node's point; for any other entity with a `GlobalTransform` it is that position projected through the one active camera that renders to the primary window, and a `fraction` there is an error. The match is the exact `Name` only, not `Text` content. The Name target skips `Disabled` entities when an enabled entity has the name (it reports "disabled" only when every match is `Disabled`), while the `component` check may still find a `Disabled` one.
 
-It fails, with a message naming the `Name`, when no entity has it, several do (the message gives the count and entity IDs), the entity is hidden (`InheritedVisibility` false) or `Disabled`, it has neither a UI node nor a `GlobalTransform`, `fraction` is outside 0 to 1, or zero or several active cameras render to the primary window. A game that registers its own target called `name` replaces the built-in one, with the usual warning.
+It fails, with a message naming the `Name`, when no entity has it, several do (the message gives the count and entity IDs), the entity is hidden (`InheritedVisibility` false) or `Disabled`, it has neither a UI node nor a `GlobalTransform`, `fraction` is outside 0 to 1, or zero or several active cameras render to the primary window. A game that registers its own target called `name` replaces the built-in one and logs an info line naming it.
 
 The crate feature `ui` is on by default. It lets the Name target read UI nodes (`bevy_ui`) and use `fraction`. A game without UI can drop it with `bevy_input_driver = { git = "...", default-features = false }`: Name targets then work only for entities with a `GlobalTransform`, and `fraction` is an error saying it needs the `ui` feature.
 
@@ -397,7 +401,7 @@ The crate feature `ui` is on by default. It lets the Name target read UI nodes (
 
 ## Remote calls
 
-`remote` lets a script call any BRP method the game serves, such as Bevy's built-in `world.mutate_resources`, or a method you added with `add_driver_remote_method`. The driver calls the method inside the game, the same way a BRP request over HTTP would, so a script can set up game state that no input could reach. `params` is handed to the method unchanged, except that entity names are replaced by IDs (see [Entities by name](#entities-by-name)). Leaving it out or writing `null` both give the method no params.
+`remote` lets a script call any BRP method the game serves, such as Bevy's built-in `world.mutate_resources`, or a method you added with `add_remote_method`. The driver calls the method inside the game, the same way a BRP request over HTTP would, so a script can set up game state that no input could reach. `params` is handed to the method unchanged, except that entity names are replaced by IDs (see [Entities by name](#entities-by-name)). Leaving it out or writing `null` both give the method no params.
 
 The command ends the frame, calls the method, and ends the frame again. The game has reacted to every earlier command before the call, and game systems see the change from the next command on. The call's result is not recorded or compared. To read a value, use `expect` with a check.
 
@@ -433,21 +437,21 @@ Give each entity that your scripts look up by name a unique `Name`. Try `cargo r
 Because the driver owns `RemotePlugin`, add your own BRP methods through the driver:
 
 ```rust
-app.add_driver_remote_method("game/score", read_score_method);
+app.add_remote_method("game/score", read_score_method);
 
 fn read_score_method(In(_params): In<Option<Value>>, score: Res<Score>) -> BrpResult {
     Ok(json!(score.0))
 }
 ```
 
-You can call `add_driver_remote_method` before or after adding `InputDriverPlugin`. The methods are served while the driver is active, or when the game adds its own `RemotePlugin` (before or after the call) and the driver is idle. An idle driver without a game `RemotePlugin` serves nothing and does not warn. If the driver is active but no `RemotePlugin` exists at startup, a warning names the methods that are not served. Names starting with `drive/` are reserved for the driver: they are refused and an error is logged. Any other name that is already taken, such as `world.query`, is replaced, and a warning is logged.
+You can call `add_remote_method` before or after adding `InputDriverPlugin`. The methods are served while the driver is active, or when the game adds its own `RemotePlugin` (before or after the call) and the driver is idle. An idle driver without a game `RemotePlugin` serves nothing and does not warn. If the driver is active but no `RemotePlugin` exists at startup, a warning names the methods that are not served. Names starting with `drive/` are reserved for the driver: they are refused and an error is logged. Any other name that is already taken, such as `world.query`, is replaced, and a warning is logged.
 
 ## Gotchas
 
 - `wait_seconds` uses wall-clock time, so it keeps counting while virtual time is paused. `wait_frames` counts rendered frames and also keeps running.
 - `Time<Virtual>` clamps each frame's advance to its max delta (250 ms by default). A `time_fixed_step` above that raises the max delta to the step, and `time_real` restores 250 ms.
 - Real input is blocked once a script loads or a live command arrives (see [Blocking real input](#blocking-real-input)), so it does not mix with injected input. Send `real_input` with `blocked` set to false to play by hand.
-- Only one `RemotePlugin` may exist. An active driver adds it unless the game added its own first (see the top of this file); adding it after the driver panics. Add your own methods with `add_driver_remote_method`.
+- Only one `RemotePlugin` may exist. An active driver adds it unless the game added its own first (see the top of this file); adding it after the driver panics. Add your own methods with `add_remote_method`.
 - Screenshot paths are relative to the process working directory. Parent folders are created. Use a `.png` extension, since the format follows the extension.
 - The `drive/*` methods run in `Update`, so a paused or unfocused game that stops updating also stops the driver.
 - Commands with no primary window are skipped and an error is recorded.

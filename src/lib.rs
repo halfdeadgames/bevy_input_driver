@@ -7,13 +7,14 @@
 //! from real input.
 //!
 //! Add [`InputDriverPlugin`] to the app, typically behind a cargo feature. It stays idle (no BRP
-//! server, no input blocking, and no per-frame systems except one change check on `DriverSeed`) until `--input-script <path>` or
-//! `--drive-port <port>` is passed, or the plugin's `script_path` or `port` field is set. Then it
+//! server, no input blocking, and no per-frame systems except one change check on `DriverSeed`)
+//! until `--input-script <path>` or `--drive-port <port>` is passed, or the plugin's
+//! `script_path` or `port` field is set. Then it
 //! serves BRP on the flag's port, else the field's, else 15702. Seeds and the registration methods
-//! of [`InputDriverAppExt`] work either way.
+//! of [`DriverAppExt`] work either way.
 //!
 //! A game can make a launch script check itself. Register an ordinary Bevy system as a check with
-//! [`InputDriverAppExt::add_driver_check`], for example `app.add_driver_check("player_hp",
+//! [`DriverAppExt::add_check`], for example `app.add_check("player_hp",
 //! player_hp)` for `fn player_hp(player: Single<&Health, With<Player>>) -> u32`. The system takes
 //! no `In` or `In<T>` with a deserializable `T`, and returns a serializable value or bevy's
 //! `Result<T>`. Then write `{"command":"expect","check":"name",
@@ -23,12 +24,12 @@
 //! straight-line distance. Each result lands in
 //! the `checks` list of `drive/status`, every failure also adds an entry to `errors` and counts
 //! in `checks_failed`, and a `quit` exits with code 1 when `checks_failed` is above 0.
-//! [`InputDriverAppExt::add_driver_state`] makes a `States` type readable by its short name, and
+//! [`DriverAppExt::add_state_check`] makes a `States` type readable by its short name, and
 //! the built-in checks `resource` and `component` read any reflected resource or component.
-//! [`InputDriverAppExt::add_driver_remote_method`] adds the game's own BRP methods.
+//! [`DriverAppExt::add_remote_method`] adds the game's own BRP methods.
 //!
 //! A script can also point by meaning instead of by pixel. Register a target with
-//! [`InputDriverAppExt::add_driver_target`], a system that turns arguments into a logical
+//! [`DriverAppExt::add_target`], a system that turns arguments into a logical
 //! window position (a `Vec2` or bevy's `Result<Vec2>`), then write
 //! `{"command":"click","at":{"target":"cell","column":3}}`. The system takes no `In` or `In<T>`
 //! with a deserializable `T`, read from every key of `at` except `target`. `click`, `mouse_move`,
@@ -41,7 +42,7 @@
 //! `{"command":"click","at":"New Game"}`, is the center of that entity. It stands for the built-in
 //! target `{"target":"name","name":"New Game"}`, which also takes `"fraction":[0.9,0.5]` to pick a
 //! point inside a UI node. A game that registers its own target called `name` replaces the
-//! built-in one. The default `ui` feature enables UI nodes and `fraction`.
+//! built-in one; registering any other name twice panics at startup. The default `ui` feature enables UI nodes and `fraction`.
 //!
 //! A launch script whose path ends in `.drive` uses the text format instead of JSON Lines, for
 //! example `key_tap Space hold_frames=3` and `expect player_hp >= 3`. See
@@ -89,7 +90,7 @@ pub use plugin::InputDriverPlugin;
 pub use real_input::DriverGamepad;
 pub use render_readiness::{FailedPipeline, RenderReadiness};
 pub use seed::DriverSeed;
-pub use state_handlers::{DriverStateHandlers, InputDriverAppExt};
+pub use state_handlers::{DriverAppExt, DriverStateHandlers, IntoDriverSaveHook};
 pub use status::{DriverStatus, ScreenshotRegion};
 pub use steps::{DriverQueue, DriverStep};
 pub use targets::{DriverTargets, IntoDriverTarget, TargetError, TargetOutput};

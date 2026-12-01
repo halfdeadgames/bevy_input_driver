@@ -34,15 +34,16 @@ pub(crate) fn short_type_name<T: ?Sized>() -> &'static str {
         .map_or(without_generics, |(_, last)| last)
 }
 
-/// The check behind `add_driver_state`: the current state as its `Debug` text.
+/// The check behind `add_state_check`: the current state as its `Debug` text.
 pub(crate) fn current_state<S: States>(state: Option<Res<State<S>>>) -> Result<String> {
     let state =
         state.ok_or_else(|| format!("{} does not exist right now", short_type_name::<S>()))?;
     Ok(format!("{:?}", state.get()))
 }
 
-/// Registers the `resource` and `component` checks unless the game already registered checks
-/// with those names, so the game's own check wins whichever order the two are added in.
+/// Registers the `resource` and `component` checks as built-ins unless the game already
+/// registered checks with those names. A game check registered later replaces the built-in, so
+/// the game's own check wins whichever order the two are added in.
 pub(crate) fn register_reflect_checks(world: &mut World) {
     register_unless_present(world, RESOURCE_CHECK, read_resource);
     register_unless_present(world, COMPONENT_CHECK, read_component);
@@ -63,7 +64,7 @@ fn register_unless_present<Marker>(
     let system_id: CheckSystemId = world.register_system(system);
     world
         .get_resource_or_insert_with(DriverChecks::default)
-        .insert(name.to_owned(), system_id);
+        .insert_built_in(name.to_owned(), system_id);
 }
 
 #[derive(Deserialize)]

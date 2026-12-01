@@ -1,8 +1,18 @@
 //! Game-provided save and load hooks, run by the `save_state` and `load_state` commands.
 
-use std::{fmt, path::PathBuf};
+use std::{
+    any::TypeId,
+    collections::HashSet,
+    fmt::{self, Display},
+    marker::PhantomData,
+    path::{Path, PathBuf},
+};
 
-use bevy::{ecs::system::SystemId, prelude::*, remote::BrpResult};
+use bevy::{
+    ecs::system::{IsFunctionSystem, SystemId, SystemParamFunction},
+    prelude::*,
+    remote::BrpResult,
+};
 use serde_json::Value;
 
 use crate::{
@@ -16,8 +26,101 @@ use crate::{
 /// One-shot system id of a hook that receives the file path from the command.
 pub type StateHandlerId = SystemId<In<PathBuf>, Result<(), String>>;
 
+/// The state types `add_state_check` already registered, so a repeat call is a no-op.
+#[derive(Resource, Default)]
+struct RegisteredStateChecks(HashSet<TypeId>);
+
+/// Marker for save and load hooks written as one-shot systems that take `In<PathBuf>`.
+#[doc(hidden)]
+pub struct HookFromSystem;
+
+/// Marker for save and load hooks written as plain functions `fn(&mut World, &Path)`.
+#[doc(hidden)]
+pub struct HookFromFunction<Error>(PhantomData<fn() -> Error>);
+
+/// Something [`DriverAppExt::add_save_hooks`] accepts as a save or load hook.
+///
+/// Two shapes work, and save and load may use different ones:
+///
+/// - A one-shot system that takes `In<PathBuf>` first, may take any ordinary system parameters
+///   after it, and returns `Result<(), String>`.
+/// - A plain function or closure `fn(&mut World, &Path) -> Result<(), E>` where `E` implements
+///   `Display`, such as a function from a save-state crate that returns its own error type.
+///
+/// Functions and closures must be `Send + Sync + 'static`. In both shapes the error text ends
+/// up in `errors` of `drive/status`, behind the command and path.
+///
+/// ```ignore
+/// fn save_to_path(world: &mut World, path: &Path) -> Result<(), SaveError> { /* ... */ }
+/// app.add_save_hooks(save_to_path, load_from_path);
+/// // A closure needs typed parameters:
+/// app.add_save_hooks(
+///     |world: &mut World, path: &Path| -> Result<(), std::io::Error> { /* ... */ },
+///     load_from_path,
+/// );
+/// ```
+///
+/// This trait is sealed: use it as a bound, but only the two shapes above implement it.
+///
+/// [`DriverAppExt::add_save_hooks`]: crate::DriverAppExt::add_save_hooks
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a save or load hook",
+    label = "not a hook the driver can run",
+    note = "use a system `fn(In<PathBuf>, ..params) -> Result<(), String>`",
+    note = "or a function `fn(&mut World, &Path) -> Result<(), E>` where `E: Display`"
+)]
+pub trait IntoDriverSaveHook<Marker>: sealed::RegisterSaveHook<Marker> {}
+
+impl<Hook, Marker> IntoDriverSaveHook<Marker> for Hook where Hook: sealed::RegisterSaveHook<Marker> {}
+
+mod sealed {
+    use bevy::prelude::World;
+
+    use super::StateHandlerId;
+
+    /// Private supertrait: it keeps outside code from implementing the public trait or calling
+    /// its registration method.
+    pub trait RegisterSaveHook<Marker>: Sized + 'static {
+        /// Registers the hook as a one-shot system in `world` and returns its id.
+        fn register_save_hook(self, world: &mut World) -> StateHandlerId;
+    }
+}
+
+use sealed::RegisterSaveHook;
+
+// The output type is pinned to `Result<(), String>` so that inference does not see several
+// ways to turn the function into a system.
+impl<F, SystemMarker> RegisterSaveHook<(HookFromSystem, SystemMarker)> for F
+where
+    F: SystemParamFunction<SystemMarker, In = In<PathBuf>, Out = Result<(), String>>,
+    SystemMarker: 'static,
+{
+    fn register_save_hook(self, world: &mut World) -> StateHandlerId {
+        let system = <F as IntoSystem<
+            In<PathBuf>,
+            Result<(), String>,
+            (IsFunctionSystem, SystemMarker),
+        >>::into_system(self);
+        world.register_system(system)
+    }
+}
+
+impl<F, Error> RegisterSaveHook<HookFromFunction<Error>> for F
+where
+    F: Fn(&mut World, &Path) -> Result<(), Error> + Send + Sync + 'static,
+    Error: Display + 'static,
+{
+    fn register_save_hook(self, world: &mut World) -> StateHandlerId {
+        world.register_system(
+            move |In(path): In<PathBuf>, world: &mut World| -> Result<(), String> {
+                self(world, &path).map_err(|problem| problem.to_string())
+            },
+        )
+    }
+}
+
 /// The registered save and load hooks. Fill it with
-/// [`InputDriverAppExt::set_driver_state_handlers`].
+/// [`DriverAppExt::add_save_hooks`].
 #[derive(Resource, Debug, Default, Clone, Copy)]
 pub struct DriverStateHandlers {
     /// Hook run by `save_state`.
@@ -74,7 +177,7 @@ impl fmt::Display for StateOperationError {
         match self {
             Self::NoHandler(operation) => write!(
                 formatter,
-                "no {} system registered: call set_driver_state_handlers",
+                "no {} system registered: call add_save_hooks",
                 operation.hook_name()
             ),
             Self::CannotRun(problem) => write!(formatter, "cannot run handler: {problem}"),
@@ -136,16 +239,32 @@ impl Plugin for DriverStateHandlersPlugin {
 }
 
 /// App methods for connecting a game's save and load code to the driver.
-pub trait InputDriverAppExt {
-    /// Registers the systems that `save_state` and `load_state` run.
+pub trait DriverAppExt {
+    /// Registers the hooks that `save_state` and `load_state` run.
     ///
-    /// Each system receives the file path from the command as `In<PathBuf>` and returns
-    /// `Ok(())` or a message describing why it failed. Both run as one-shot systems, so they
-    /// may take any ordinary system parameters after the `In` input.
-    fn set_driver_state_handlers<SaveMarker, LoadMarker>(
+    /// Each hook is either a plain function `fn(&mut World, &Path) -> Result<(), E>` with
+    /// `E: Display`, or a one-shot system that receives the file path as `In<PathBuf>`, may take
+    /// any ordinary system parameters after it, and returns `Result<(), String>` (see
+    /// [`IntoDriverSaveHook`]). Save and load may use different shapes. A returned error is
+    /// recorded as its `Display` text.
+    ///
+    /// Functions and closures must be `Send + Sync + 'static`; a closure needs typed parameters:
+    ///
+    /// ```ignore
+    /// app.add_save_hooks(save_to_path, load_from_path);
+    /// app.add_save_hooks(
+    ///     |world: &mut World, path: &Path| -> Result<(), std::io::Error> { /* ... */ },
+    ///     load_from_path,
+    /// );
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics with `driver save hooks are registered twice` when hooks were already registered.
+    fn add_save_hooks<SaveMarker, LoadMarker>(
         &mut self,
-        save_system: impl IntoSystem<In<PathBuf>, Result<(), String>, SaveMarker> + 'static,
-        load_system: impl IntoSystem<In<PathBuf>, Result<(), String>, LoadMarker> + 'static,
+        save_hook: impl IntoDriverSaveHook<SaveMarker>,
+        load_hook: impl IntoDriverSaveHook<LoadMarker>,
     ) -> &mut Self;
 
     /// Registers a check the `expect` command can run by `name`.
@@ -158,26 +277,33 @@ pub trait InputDriverAppExt {
     /// ```ignore
     /// fn player_health(player: Single<&Health, With<Player>>) -> u32 { player.0 }
     /// fn cell_color(In(cell): In<Cell>, grid: Res<Grid>) -> Result<String> { /* ... */ }
-    /// app.add_driver_check("player_health", player_health)
-    ///     .add_driver_check("cell_color", cell_color);
+    /// app.add_check("player_health", player_health)
+    ///     .add_check("cell_color", cell_color);
     /// ```
     ///
     /// A check without `In` fails with "check NAME takes no arguments, got ARGUMENTS" when the
-    /// script gives it arguments other than `null`, nothing, or `{}`. Arguments that do not deserialize into `T`, and a system whose
-    /// parameters cannot be fetched (a `Single` with no match, or several), fail the check with
-    /// a message naming it; nothing panics.
+    /// script gives it arguments other than `null`, nothing, or `{}`. Arguments that do not
+    /// deserialize into `T`, and a system whose parameters cannot be fetched (a `Single` with no
+    /// match, or several), fail the check with a message naming it; nothing panics.
     ///
     /// Returning `Result<T, String>` does not compile ("type annotations needed"), because that
     /// type is itself serializable and would silently become `{"Ok": ...}`. Return bevy's
     /// `Result<T>`, or convert with `.map_err(BevyError::from)`.
     ///
-    /// Registering a name twice replaces the first check and logs a warning naming it. Works before or after adding
-    /// [`InputDriverPlugin`]. A check should return `Err` rather than panic: a panic crashes the
-    /// game with a non-zero exit code and is not recorded as a failed check.
+    /// Registering a name the game already registered panics at startup with
+    /// `driver check "NAME" is registered twice`. A name that belongs to a built-in check
+    /// (`resource`, `component`, `hovered_entities`) replaces the built-in and logs an info line
+    /// naming it. Works before or after adding [`InputDriverPlugin`]. A check should return `Err`
+    /// rather than panic: a panic crashes the game with a non-zero exit code and is not recorded
+    /// as a failed check.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the game already registered a check under `name`.
     ///
     /// [`InputDriverPlugin`]: crate::InputDriverPlugin
     /// [`IntoDriverCheck`]: crate::checks::IntoDriverCheck
-    fn add_driver_check<Marker>(
+    fn add_check<Marker>(
         &mut self,
         name: impl Into<String>,
         check: impl IntoDriverCheck<Marker>,
@@ -188,7 +314,7 @@ pub trait InputDriverAppExt {
     /// system is needed:
     ///
     /// ```ignore
-    /// app.add_driver_state::<GameState>();
+    /// app.add_state_check::<GameState>();
     /// // script: {"command":"expect","check":"GameState","equals":"Playing"}
     /// ```
     ///
@@ -196,10 +322,16 @@ pub trait InputDriverAppExt {
     /// `"Level(3)"`. This is `Debug` text; the built-in `resource` and `component` checks give
     /// reflect-serialized JSON instead (`{"Level":3}`). Unit variants read `"Playing"` in both.
     /// While `State<S>` does not exist (not entered yet, or a sub-state that is
-    /// off) the check fails with "GameState does not exist right now". Two state types with the
-    /// same short name share one check name: the later registration replaces the earlier one and
-    /// logs the usual warning naming the check.
-    fn add_driver_state<S: States>(&mut self) -> &mut Self;
+    /// off) the check fails with "GameState does not exist right now". Calling this again for
+    /// the same state type does nothing. Two different state types with the same short name
+    /// share one check name, so registering the second panics like any other duplicate check
+    /// name.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a check with the state's short name is already registered by the game, unless
+    /// that check came from this method for the same `S`.
+    fn add_state_check<S: States>(&mut self) -> &mut Self;
 
     /// Registers a target that `click`, `mouse_move`, `touch`, `drag`, and `touch_drag` can aim
     /// at by `name`, such as `{"command":"click","at":{"target":"cell","column":3,"row":5}}`.
@@ -211,20 +343,25 @@ pub trait InputDriverAppExt {
     ///
     /// ```ignore
     /// fn cell(In(cell): In<Cell>, grid: Res<Grid>) -> Result<Vec2> { /* ... */ }
-    /// app.add_driver_target("cell", cell);
+    /// app.add_target("cell", cell);
     /// ```
     ///
     /// A target without `In` fails with `target "NAME" takes no arguments, got ARGUMENTS` when
-    /// `at` has keys other than `target`. It runs right before its command's input is sent, so it sees the layout as
-    /// earlier commands left it. On an error, bad arguments, or an unknown name, the command
-    /// sends no input and the failure is recorded in `errors` and `targets_failed` of
-    /// `drive/status`. Registering a name twice replaces the first target and logs a warning naming
-    /// it. Works before or after
-    /// adding [`InputDriverPlugin`].
+    /// `at` has keys other than `target`. It runs right before its command's input is sent, so
+    /// it sees the layout as earlier commands left it. On an error, bad arguments, or an unknown
+    /// name, the command sends no input and the failure is recorded in `errors` and
+    /// `targets_failed` of `drive/status`. Registering a name the game already registered panics
+    /// at startup with `driver target "NAME" is registered twice`. The built-in target `name`
+    /// is replaced by a game target of that name, and an info line names it. Works before or
+    /// after adding [`InputDriverPlugin`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the game already registered a target under `name`.
     ///
     /// [`InputDriverPlugin`]: crate::InputDriverPlugin
     /// [`IntoDriverTarget`]: crate::targets::IntoDriverTarget
-    fn add_driver_target<Marker>(
+    fn add_target<Marker>(
         &mut self,
         name: impl Into<String>,
         target: impl IntoDriverTarget<Marker>,
@@ -245,15 +382,15 @@ pub trait InputDriverAppExt {
     /// call, logs a warning.
     ///
     /// [`InputDriverPlugin`]: crate::InputDriverPlugin
-    fn add_driver_remote_method<Marker>(
+    fn add_remote_method<Marker>(
         &mut self,
         name: impl Into<String>,
         handler: impl IntoSystem<In<Option<Value>>, BrpResult, Marker> + 'static,
     ) -> &mut Self;
 }
 
-impl InputDriverAppExt for App {
-    fn add_driver_check<Marker>(
+impl DriverAppExt for App {
+    fn add_check<Marker>(
         &mut self,
         name: impl Into<String>,
         check: impl IntoDriverCheck<Marker>,
@@ -262,12 +399,19 @@ impl InputDriverAppExt for App {
         self
     }
 
-    fn add_driver_state<S: States>(&mut self) -> &mut Self {
-        register_driver_check(self, short_type_name::<S>().to_owned(), current_state::<S>);
+    fn add_state_check<S: States>(&mut self) -> &mut Self {
+        let newly_registered = self
+            .world_mut()
+            .get_resource_or_insert_with(RegisteredStateChecks::default)
+            .0
+            .insert(TypeId::of::<S>());
+        if newly_registered {
+            register_driver_check(self, short_type_name::<S>().to_owned(), current_state::<S>);
+        }
         self
     }
 
-    fn add_driver_target<Marker>(
+    fn add_target<Marker>(
         &mut self,
         name: impl Into<String>,
         target: impl IntoDriverTarget<Marker>,
@@ -276,7 +420,7 @@ impl InputDriverAppExt for App {
         self
     }
 
-    fn add_driver_remote_method<Marker>(
+    fn add_remote_method<Marker>(
         &mut self,
         name: impl Into<String>,
         handler: impl IntoSystem<In<Option<Value>>, BrpResult, Marker> + 'static,
@@ -285,13 +429,18 @@ impl InputDriverAppExt for App {
         self
     }
 
-    fn set_driver_state_handlers<SaveMarker, LoadMarker>(
+    fn add_save_hooks<SaveMarker, LoadMarker>(
         &mut self,
-        save_system: impl IntoSystem<In<PathBuf>, Result<(), String>, SaveMarker> + 'static,
-        load_system: impl IntoSystem<In<PathBuf>, Result<(), String>, LoadMarker> + 'static,
+        save_hook: impl IntoDriverSaveHook<SaveMarker>,
+        load_hook: impl IntoDriverSaveHook<LoadMarker>,
     ) -> &mut Self {
-        let save = self.register_system(save_system);
-        let load = self.register_system(load_system);
+        let already_registered = self
+            .world()
+            .get_resource::<DriverStateHandlers>()
+            .is_some_and(|handlers| handlers.save.is_some() || handlers.load.is_some());
+        assert!(!already_registered, "driver save hooks are registered twice");
+        let save = save_hook.register_save_hook(self.world_mut());
+        let load = load_hook.register_save_hook(self.world_mut());
         self.insert_resource(DriverStateHandlers {
             save: Some(save),
             load: Some(load),
@@ -302,7 +451,7 @@ impl InputDriverAppExt for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checks::{CheckError, run_check};
+    use crate::checks::{CheckError, DriverChecks, run_check};
 
     #[derive(Resource, Default)]
     struct LastPath(Option<PathBuf>);
@@ -325,7 +474,7 @@ mod tests {
     #[test]
     fn a_state_check_returns_the_debug_text_of_the_current_state() {
         let mut app = App::new();
-        app.add_driver_state::<Phase>();
+        app.add_state_check::<Phase>();
         app.insert_resource(State::new(Phase::Menu));
         assert_eq!(
             run_check(app.world_mut(), "Phase", Value::Null),
@@ -338,10 +487,47 @@ mod tests {
         );
     }
 
+    mod other_module {
+        use bevy::prelude::States;
+
+        #[derive(States, Debug, Default, Clone, PartialEq, Eq, Hash)]
+        pub enum Phase {
+            #[default]
+            Intro,
+        }
+    }
+
+    #[test]
+    fn registering_a_state_check_twice_for_the_same_type_does_nothing() {
+        let mut app = App::new();
+        app.add_state_check::<Phase>().add_state_check::<Phase>();
+        assert_eq!(
+            app.world().resource::<DriverChecks>().names(),
+            vec!["Phase".to_owned()]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "driver check \"Phase\" is registered twice")]
+    fn two_state_types_with_the_same_short_name_panic() {
+        let mut app = App::new();
+        app.add_state_check::<Phase>()
+            .add_state_check::<other_module::Phase>();
+    }
+
+    #[test]
+    #[should_panic(expected = "driver save hooks are registered twice")]
+    fn registering_save_hooks_twice_panics() {
+        let mut app = App::new();
+        app.add_plugins(DriverStateHandlersPlugin);
+        app.add_save_hooks(remember_path, always_fail)
+            .add_save_hooks(remember_path, always_fail);
+    }
+
     #[test]
     fn a_state_check_fails_while_the_state_does_not_exist() {
         let mut app = App::new();
-        app.add_driver_state::<Phase>();
+        app.add_state_check::<Phase>();
         assert_eq!(
             run_check(app.world_mut(), "Phase", Value::Null),
             Err(CheckError::Failed(
@@ -361,7 +547,7 @@ mod tests {
         );
         assert_eq!(
             problem.to_string(),
-            "no save system registered: call set_driver_state_handlers"
+            "no save system registered: call add_save_hooks"
         );
     }
 

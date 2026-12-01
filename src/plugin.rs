@@ -128,7 +128,7 @@ struct Activation {
 /// [`InputDriverPlugin::port`]. An idle plugin adds no BRP server, no input blocking, and no
 /// driver systems except one change check on `DriverSeed` per frame, so a game can ship it behind a cargo feature and run plainly.
 /// [`DriverSeed`](crate::DriverSeed) and the registration methods of
-/// [`InputDriverAppExt`](crate::InputDriverAppExt) work either way.
+/// [`DriverAppExt`](crate::DriverAppExt) work either way.
 ///
 /// An active driver adds `RemotePlugin` and `RemoteHttpPlugin` itself. A game that wants its own
 /// BRP settings adds `RemotePlugin` first, and the driver then reuses it: it adds only its
@@ -306,7 +306,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        InputDriverAppExt, checks::DriverChecks, real_input::RealInputBlocking, seed::DriverSeed,
+        DriverAppExt, checks::DriverChecks, real_input::RealInputBlocking, seed::DriverSeed,
         targets::DriverTargets,
     };
 
@@ -443,7 +443,7 @@ mod tests {
     fn an_active_driver_reuses_a_remote_plugin_the_game_added_first() {
         let mut app = App::new();
         app.add_plugins(RemotePlugin::default())
-            .add_driver_remote_method("game/echo", echo_parameters);
+            .add_remote_method("game/echo", echo_parameters);
         InputDriverPlugin::default()
             .build_with_arguments(&mut app, &arguments(&["--drive-port", "9000"]));
         assert_eq!(remote_names(&app).len(), 4);
@@ -481,10 +481,10 @@ mod tests {
     #[test]
     fn registration_still_works_when_idle() {
         let mut app = idle_app();
-        app.add_driver_check("five", || 5_u32)
-            .add_driver_target("origin", origin)
-            .add_driver_remote_method("game/echo", echo_parameters)
-            .set_driver_state_handlers(
+        app.add_check("five", || 5_u32)
+            .add_target("origin", origin)
+            .add_remote_method("game/echo", echo_parameters)
+            .add_save_hooks(
                 |In(_path): In<PathBuf>| Ok(()),
                 |In(_path): In<PathBuf>| Ok(()),
             );

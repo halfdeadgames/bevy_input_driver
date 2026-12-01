@@ -1,7 +1,11 @@
 //! Game-provided targets: named systems that turn JSON arguments into a logical window position,
 //! so a script can say where to point by meaning (a board cell) instead of by pixel.
 
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+};
 
 #[cfg(feature = "ui")]
 use bevy::ui::{ComputedNode, UiGlobalTransform};
@@ -16,7 +20,7 @@ use bevy::{
             SystemId, SystemIn, SystemParamFunction,
         },
     },
-    log::warn,
+    log::info,
     prelude::*,
     window::{PrimaryWindow, WindowRef},
 };
@@ -35,19 +39,38 @@ use crate::{
 /// window position.
 pub type TargetSystemId = SystemId<In<Value>, Result<Vec2, String>>;
 
-/// The registered targets by name. Fill it with [`InputDriverAppExt::add_driver_target`].
+/// The registered targets by name. Fill it with [`DriverAppExt::add_target`].
 ///
-/// [`InputDriverAppExt::add_driver_target`]: crate::InputDriverAppExt::add_driver_target
+/// [`DriverAppExt::add_target`]: crate::DriverAppExt::add_target
 #[derive(Resource, Debug, Default)]
 pub struct DriverTargets {
     systems: BTreeMap<String, TargetSystemId>,
+    /// Names whose current target is one of the driver's own, which a game may replace.
+    built_in: BTreeSet<String>,
 }
 
 impl DriverTargets {
     /// Registers `system` under `name`, replacing any target with that name, and returns the
     /// replaced system so the caller can unregister it.
+    ///
+    /// This is the raw map operation: it does not apply the duplicate-name rule that
+    /// [`DriverAppExt::add_target`] enforces.
+    ///
+    /// [`DriverAppExt::add_target`]: crate::DriverAppExt::add_target
     pub fn insert(&mut self, name: String, system: TargetSystemId) -> Option<TargetSystemId> {
+        self.built_in.remove(&name);
         self.systems.insert(name, system)
+    }
+
+    /// Registers a target of the driver's own, so a game target may replace it later.
+    pub(crate) fn insert_built_in(&mut self, name: String, system: TargetSystemId) {
+        self.built_in.insert(name.clone());
+        self.systems.insert(name, system);
+    }
+
+    /// Whether the target under `name` is one of the driver's own.
+    pub(crate) fn is_built_in(&self, name: &str) -> bool {
+        self.built_in.contains(name)
     }
 
     /// The system registered under `name`.
@@ -123,7 +146,7 @@ impl fmt::Display for TargetError {
             Self::Unknown { name, registered } if registered.is_empty() => write!(
                 formatter,
                 "no target named \"{name}\"; registered targets: none (register one with \
-                 add_driver_target)"
+                 add_target)"
             ),
             Self::Unknown { name, registered } => write!(
                 formatter,
@@ -390,14 +413,14 @@ where
     }
 }
 
-/// An ordinary Bevy system that [`InputDriverAppExt::add_driver_target`] accepts.
+/// An ordinary Bevy system that [`DriverAppExt::add_target`] accepts.
 ///
 /// Its input is either no `In` at all (the target takes no arguments) or `In<T>` where `T`
 /// implements [`DeserializeOwned`]; its output is a [`Vec2`] or bevy's `Result<Vec2>`. The
 /// `Marker` type parameter only tells the two shapes apart; callers never name it. Only plain
 /// functions and closures qualify, not piped or chained systems.
 ///
-/// [`InputDriverAppExt::add_driver_target`]: crate::InputDriverAppExt::add_driver_target
+/// [`DriverAppExt::add_target`]: crate::DriverAppExt::add_target
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be registered as a driver target",
     label = "not a plain function or closure the driver can use as a target",
@@ -456,27 +479,63 @@ where
     }
 }
 
-/// Stores the target under `name` in `world`, creating [`DriverTargets`] if it does not exist yet.
+/// Stores a game's target under `name` in `world`, creating [`DriverTargets`] if it does not
+/// exist yet.
+///
+/// # Panics
+///
+/// Panics when the game already registered a target under `name`. A driver built-in under that
+/// name is replaced instead, and the replacement is logged.
 pub(crate) fn register_driver_target_in_world<Marker>(
     world: &mut World,
     name: String,
     target: impl IntoDriverTarget<Marker>,
 ) {
+    let existing = world
+        .get_resource::<DriverTargets>()
+        .and_then(|targets| targets.get(&name).map(|_| targets.is_built_in(&name)));
+    assert!(
+        existing.is_none_or(|built_in| built_in),
+        "driver target \"{name}\" is registered twice"
+    );
     let system = target.into_driver_target_system();
     let system_id: TargetSystemId = world.register_system(system);
-    let replaced_name = name.clone();
     let replaced_system = world
         .get_resource_or_insert_with(DriverTargets::default)
-        .insert(name, system_id);
+        .insert(name.clone(), system_id);
     if let Some(replaced_system) = replaced_system {
-        warn!("driver target \"{replaced_name}\" registered twice; the new one replaces the old");
+        info!("driver target \"{name}\" from the game replaces the built-in target");
         // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
         let _already_unregistered = world.unregister_system(replaced_system);
     }
 }
 
+/// Stores a driver built-in target under `name`, unless a target with that name exists already,
+/// so the game's own target wins whichever order the two are registered in.
+fn register_built_in_target_in_world<Marker>(
+    world: &mut World,
+    name: &str,
+    target: impl IntoDriverTarget<Marker>,
+) {
+    let present = world
+        .get_resource::<DriverTargets>()
+        .is_some_and(|targets| targets.get(name).is_some());
+    if present {
+        return;
+    }
+    let system_id: TargetSystemId = world.register_system(target.into_driver_target_system());
+    world
+        .get_resource_or_insert_with(DriverTargets::default)
+        .insert_built_in(name.to_owned(), system_id);
+}
+
 /// Stores the target under `name`, creating [`DriverTargets`] if it does not exist yet.
-pub fn register_driver_target<Marker>(
+///
+/// # Panics
+///
+/// Panics when a target is already registered under `name`, unless it is a driver built-in,
+/// which the new target replaces.
+pub(crate) fn register_driver_target<Marker>(
     app: &mut App,
     name: String,
     target: impl IntoDriverTarget<Marker>,
@@ -489,7 +548,7 @@ pub fn register_driver_target<Marker>(
 /// A bare string such as `"New Game"` in a position slot means
 /// `{"target":"name","name":"New Game"}`. The object form also takes `fraction`, `[fx, fy]` from 0
 /// to 1 measured from a UI node's top-left corner, default `[0.5, 0.5]`. A game that registers its
-/// own target under this name replaces the built-in one, with the usual warning.
+/// own target under this name replaces the built-in one, and the replacement is logged.
 pub const NAME_TARGET: &str = "name";
 
 #[derive(Deserialize)]
@@ -816,20 +875,14 @@ fn name_target(
 }
 
 /// Creates [`DriverTargets`] when no target was registered before the plugin was added, and adds
-/// the built-in [`NAME_TARGET`] unless the game already registered its own under that name.
+/// the built-in [`NAME_TARGET`]. A game target under that name replaces the built-in, and the
+/// replacement is logged, whether the game registers it before or after this plugin is added.
 pub struct DriverTargetsPlugin;
 
 impl Plugin for DriverTargetsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DriverTargets>();
-        if app
-            .world()
-            .resource::<DriverTargets>()
-            .get(NAME_TARGET)
-            .is_none()
-        {
-            register_driver_target(app, NAME_TARGET.to_owned(), name_target);
-        }
+        register_built_in_target_in_world(app.world_mut(), NAME_TARGET, name_target);
     }
 }
 
@@ -935,26 +988,50 @@ mod tests {
     }
 
     #[test]
-    fn registering_looking_up_and_replacing_targets() {
+    fn registering_and_looking_up_targets() {
         let mut app = App::new();
         register_driver_target(&mut app, "cell".to_owned(), cell_position);
-        let first = app.world().resource::<DriverTargets>().get("cell");
-        assert!(first.is_some());
+        assert!(app.world().resource::<DriverTargets>().get("cell").is_some());
         assert_eq!(app.world().resource::<DriverTargets>().get("other"), None);
-
-        register_driver_target(&mut app, "cell".to_owned(), always_fails);
-        let second = app.world().resource::<DriverTargets>().get("cell");
-        assert_ne!(first, second);
         assert_eq!(
             app.world().resource::<DriverTargets>().names(),
             vec!["cell".to_owned()]
         );
-        let replaced = first.expect("the first target was registered");
+    }
+
+    #[test]
+    #[should_panic(expected = "driver target \"cell\" is registered twice")]
+    fn registering_a_game_target_twice_panics() {
+        let mut app = App::new();
+        register_driver_target(&mut app, "cell".to_owned(), cell_position);
+        register_driver_target(&mut app, "cell".to_owned(), always_fails);
+    }
+
+    #[test]
+    fn a_game_target_replaces_a_built_in_registered_first() {
+        let mut world = World::new();
+        register_built_in_target_in_world(&mut world, "cell", cell_position);
+        let built_in = world.resource::<DriverTargets>().get("cell");
+        register_driver_target_in_world(&mut world, "cell".to_owned(), always_fails);
+        let game = world.resource::<DriverTargets>().get("cell");
+        assert_ne!(built_in, game);
         assert!(
-            app.world_mut()
-                .run_system_with::<In<Value>, Result<Vec2, String>>(replaced, Value::Null)
-                .is_err()
+            world
+                .run_system_with::<In<Value>, Result<Vec2, String>>(
+                    game.expect("the game target was registered"),
+                    Value::Null
+                )
+                .is_ok_and(|result| result.is_err())
         );
+    }
+
+    #[test]
+    fn a_built_in_registered_after_a_game_target_is_skipped() {
+        let mut world = World::new();
+        register_driver_target_in_world(&mut world, "cell".to_owned(), always_fails);
+        let game = world.resource::<DriverTargets>().get("cell");
+        register_built_in_target_in_world(&mut world, "cell", cell_position);
+        assert_eq!(world.resource::<DriverTargets>().get("cell"), game);
     }
 
     #[test]
@@ -1224,7 +1301,7 @@ mod tests {
         };
         let problem = resolve_target(&mut world, &target).expect_err("nothing is registered");
         assert!(matches!(problem, TargetError::Unknown { .. }));
-        assert!(problem.to_string().contains("add_driver_target"));
+        assert!(problem.to_string().contains("add_target"));
     }
 
     #[test]

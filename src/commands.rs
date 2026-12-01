@@ -28,7 +28,7 @@ pub type LogicalPoint = [f32; 2];
 /// `{"target":"cell","column":3,"row":5}`.
 ///
 /// The game turns it into a pixel position with a system registered through
-/// `add_driver_target`, right before the command runs.
+/// `add_target`, right before the command runs.
 ///
 /// A bare JSON string such as `"New Game"` is shorthand for the built-in `name` target,
 /// `{"target":"name","name":"New Game"}`: the entity with that `Name`.
@@ -543,7 +543,7 @@ pub enum DriverCommand {
         /// File path handed to the hook.
         path: String,
     },
-    /// Run a check the game registered with `add_driver_check` in the frame after everything
+    /// Run a check the game registered with `add_check` in the frame after everything
     /// before it, and record whether it passed in `drive/status`.
     ///
     /// At most one comparison key may be given; with none, any returned value passes. Examples:
@@ -583,7 +583,7 @@ pub enum DriverCommand {
     },
     /// Wait until a check passes, running it once per frame, or until `timeout_seconds` of
     /// wall-clock time have passed. The check can be any registered check: one added with
-    /// `add_driver_check`, the `GameState` check `add_driver_state` registers, or a built-in
+    /// `add_check`, the `GameState` check `add_state_check` registers, or a built-in
     /// resource or component check. Takes the same `arguments` and comparison keys as `expect`;
     /// with no comparison key, the wait ends once the check returns any Ok value, including null.
     /// An unknown check name fails at once; any other error keeps retrying until the timeout. A

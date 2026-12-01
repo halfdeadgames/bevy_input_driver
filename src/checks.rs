@@ -1,6 +1,11 @@
 //! Game-provided checks, run by the `expect` command, and the exit code they decide.
 
-use std::{cmp::Ordering, collections::BTreeMap, fmt, marker::PhantomData};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+};
 
 use bevy::{
     app::AppExit,
@@ -11,7 +16,7 @@ use bevy::{
             SystemId, SystemIn, SystemParamFunction,
         },
     },
-    log::warn,
+    log::info,
     prelude::*,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -28,19 +33,38 @@ use crate::{
 /// One-shot system id of a check that receives the script's `arguments` and returns what it read.
 pub type CheckSystemId = SystemId<In<Value>, Result<Value, String>>;
 
-/// The registered checks by name. Fill it with [`InputDriverAppExt::add_driver_check`].
+/// The registered checks by name. Fill it with [`DriverAppExt::add_check`].
 ///
-/// [`InputDriverAppExt::add_driver_check`]: crate::InputDriverAppExt::add_driver_check
+/// [`DriverAppExt::add_check`]: crate::DriverAppExt::add_check
 #[derive(Resource, Debug, Default)]
 pub struct DriverChecks {
     systems: BTreeMap<String, CheckSystemId>,
+    /// Names whose current check is one of the driver's own, which a game may replace.
+    built_in: BTreeSet<String>,
 }
 
 impl DriverChecks {
     /// Registers `system` under `name`, replacing any check with that name, and returns the
     /// replaced system so the caller can unregister it.
+    ///
+    /// This is the raw map operation: it does not apply the duplicate-name rule that
+    /// [`DriverAppExt::add_check`] enforces.
+    ///
+    /// [`DriverAppExt::add_check`]: crate::DriverAppExt::add_check
     pub fn insert(&mut self, name: String, system: CheckSystemId) -> Option<CheckSystemId> {
+        self.built_in.remove(&name);
         self.systems.insert(name, system)
+    }
+
+    /// Registers a check of the driver's own, so a game check may replace it later.
+    pub(crate) fn insert_built_in(&mut self, name: String, system: CheckSystemId) {
+        self.built_in.insert(name.clone());
+        self.systems.insert(name, system);
+    }
+
+    /// Whether the check under `name` is one of the driver's own.
+    pub(crate) fn is_built_in(&self, name: &str) -> bool {
+        self.built_in.contains(name)
     }
 
     /// The system registered under `name`.
@@ -124,7 +148,7 @@ impl fmt::Display for CheckError {
             Self::Unknown { name, registered } if registered.is_empty() => write!(
                 formatter,
                 "no check named \"{name}\"; registered checks: none (register one with \
-                 add_driver_check)"
+                 add_check)"
             ),
             Self::Unknown { name, registered } => write!(
                 formatter,
@@ -461,14 +485,14 @@ where
     }
 }
 
-/// An ordinary Bevy system that [`InputDriverAppExt::add_driver_check`] accepts.
+/// An ordinary Bevy system that [`DriverAppExt::add_check`] accepts.
 ///
 /// Its input is either no `In` at all (the check takes no arguments) or `In<T>` where `T`
 /// implements [`DeserializeOwned`]; its output is a [`Serialize`] value or bevy's `Result<T>`. The
 /// `Marker` type parameter only tells the two shapes apart; callers never name it. Only plain
 /// functions and closures qualify, not piped or chained systems.
 ///
-/// [`InputDriverAppExt::add_driver_check`]: crate::InputDriverAppExt::add_driver_check
+/// [`DriverAppExt::add_check`]: crate::DriverAppExt::add_check
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be registered as a driver check",
     label = "not a plain function or closure the driver can use as a check",
@@ -539,27 +563,63 @@ where
     }
 }
 
-/// Stores the check under `name` in `world`, creating [`DriverChecks`] if it does not exist yet.
+/// Stores a game's check under `name` in `world`, creating [`DriverChecks`] if it does not exist
+/// yet.
+///
+/// # Panics
+///
+/// Panics when the game already registered a check under `name`. A driver built-in under that
+/// name is replaced instead, and the replacement is logged.
 pub(crate) fn register_driver_check_in_world<Marker>(
     world: &mut World,
     name: String,
     check: impl IntoDriverCheck<Marker>,
 ) {
+    let existing = world
+        .get_resource::<DriverChecks>()
+        .and_then(|checks| Some((checks.get(&name)?, checks.is_built_in(&name))));
+    assert!(
+        existing.is_none_or(|(_, built_in)| built_in),
+        "driver check \"{name}\" is registered twice"
+    );
     let system = check.into_driver_check_system(&name);
     let system_id: CheckSystemId = world.register_system(system);
-    let replaced_name = name.clone();
     let replaced_system = world
         .get_resource_or_insert_with(DriverChecks::default)
-        .insert(name, system_id);
+        .insert(name.clone(), system_id);
     if let Some(replaced_system) = replaced_system {
-        warn!("driver check \"{replaced_name}\" registered twice; the new one replaces the old");
+        info!("driver check \"{name}\" from the game replaces the built-in check");
         // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
         let _already_unregistered = world.unregister_system(replaced_system);
     }
 }
 
+/// Stores a driver built-in check under `name`, unless a check with that name exists already,
+/// so the game's own check wins whichever order the two are registered in.
+pub(crate) fn register_built_in_check_in_world<Marker>(
+    world: &mut World,
+    name: &str,
+    check: impl IntoDriverCheck<Marker>,
+) {
+    let present = world
+        .get_resource::<DriverChecks>()
+        .is_some_and(|checks| checks.get(name).is_some());
+    if present {
+        return;
+    }
+    let system_id: CheckSystemId = world.register_system(check.into_driver_check_system(name));
+    world
+        .get_resource_or_insert_with(DriverChecks::default)
+        .insert_built_in(name.to_owned(), system_id);
+}
+
 /// Stores the check under `name`, creating [`DriverChecks`] if it does not exist yet.
-pub fn register_driver_check<Marker>(
+///
+/// # Panics
+///
+/// Panics when a check is already registered under `name`, unless it is a driver built-in, which
+/// the new check replaces.
+pub(crate) fn register_driver_check<Marker>(
     app: &mut App,
     name: String,
     check: impl IntoDriverCheck<Marker>,
@@ -570,8 +630,8 @@ pub fn register_driver_check<Marker>(
 /// Creates [`DriverChecks`] when no check was registered before the plugin was added, and
 /// registers the built-in `resource` and `component` checks.
 ///
-/// A game check registered under either name replaces the built-in (with the usual replacement
-/// warning when it is added after this plugin) or is kept (when it was added before).
+/// A game check registered under a built-in's name replaces the built-in, and the replacement
+/// is logged, whether the game registers it before or after this plugin is added.
 pub struct DriverChecksPlugin;
 
 impl Plugin for DriverChecksPlugin {
@@ -685,10 +745,35 @@ mod tests {
     }
 
     #[test]
-    fn registering_a_name_twice_replaces_the_first_check() {
+    #[should_panic(expected = "driver check \"five\" is registered twice")]
+    fn registering_a_game_name_twice_panics() {
         let mut world = world_with_checks();
         register_driver_check_in_world(&mut world, "five".to_owned(), returns_null);
+    }
+
+    #[test]
+    fn a_game_check_replaces_a_built_in_registered_first() {
+        let mut world = World::new();
+        register_built_in_check_in_world(&mut world, "five", returns_five);
+        register_driver_check_in_world(&mut world, "five".to_owned(), returns_null);
         assert_eq!(run(&mut world, "five", Value::Null), Ok(Value::Null));
+    }
+
+    #[test]
+    fn a_built_in_registered_after_a_game_check_is_skipped() {
+        let mut world = World::new();
+        register_driver_check_in_world(&mut world, "five".to_owned(), returns_null);
+        register_built_in_check_in_world(&mut world, "five", returns_five);
+        assert_eq!(run(&mut world, "five", Value::Null), Ok(Value::Null));
+    }
+
+    #[test]
+    #[should_panic(expected = "driver check \"five\" is registered twice")]
+    fn a_second_game_check_over_a_replaced_built_in_panics() {
+        let mut world = World::new();
+        register_built_in_check_in_world(&mut world, "five", returns_five);
+        register_driver_check_in_world(&mut world, "five".to_owned(), returns_null);
+        register_driver_check_in_world(&mut world, "five".to_owned(), returns_five);
     }
 
     #[test]
@@ -1015,7 +1100,7 @@ mod tests {
             .clone()
             .unwrap_or_default();
         assert!(message.contains("registered checks: none"), "{message}");
-        assert!(message.contains("add_driver_check"), "{message}");
+        assert!(message.contains("add_check"), "{message}");
     }
 
     #[test]
