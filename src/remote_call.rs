@@ -48,8 +48,8 @@ impl fmt::Display for RemoteCallError {
         match self {
             Self::RemoteDisabled => write!(
                 formatter,
-                "remote methods are disabled: the app has no RemotePlugin (set enable_remote to \
-                 true or add your own RemotePlugin)"
+                "remote methods are disabled: the app has no RemotePlugin (the driver adds it when \
+                 active, from --input-script or --drive-port)"
             ),
             Self::UnknownMethod { name, registered } => write!(
                 formatter,

@@ -21,7 +21,18 @@ In `main.rs`, add the plugin after `DefaultPlugins`:
 app.add_plugins(bevy_input_driver::InputDriverPlugin::default());
 ```
 
-`InputDriverPlugin` has `port` (default 15702), `script_path` (default none), `enable_remote` (default true), `seed` (default none), and `update_window_cursor_position` (default false). By default the driver keeps its cursor only in `drive/status` and does not write `Window::cursor_position`, so `window.cursor_position()` stays empty; `bevy_picking` and `bevy_ui` are unaffected. Set the field to true if your game reads `window.cursor_position()`. Warning: `bevy_winit` compares each changed window with a private cache, so with the field on, any later change to the `Window` (a title or cursor icon, for example) warps your real OS cursor to the injected position. Turn it on only for unattended runs. Do not add `RemotePlugin` yourself while `enable_remote` is true: the driver adds it, with the built-in `world.*` methods still available.
+The plugin is idle by default: it adds no BRP server, no input blocking, and no driver systems except one change check on `DriverSeed` per frame, so a plainly launched game runs as if it were absent. Activate it with `--input-script <path>` (run a script), `--drive-port <port>` (serve BRP for live driving; `--drive-port=<port>` also works), or the plugin fields `script_path` and `port`. The flags override the fields. An active driver serves BRP on the `--drive-port` port, else the `port` field, else 15702. The port must be from 1 to 65535 (0 asks the system for any free port, which no client could find), and the last `--drive-port` given wins. A bad `--drive-port` value is logged and recorded in `drive/status` under `errors`, and the driver falls back to the field or 15702. `--seed` alone does not activate the driver, and `DriverSeed`, `add_driver_check`, `add_driver_target`, `add_driver_state`, `set_driver_state_handlers`, and `add_driver_remote_method` work while idle. When idle, one info line says how to activate it.
+
+To keep your own BRP settings (port, headers, extra transports), add `RemotePlugin` before the driver. The active driver then adds only its `drive/*` methods (and your `add_driver_remote_method` methods) to it, keeps your HTTP port, and warns if `--drive-port` or the `port` field was also given:
+
+```rust
+app.add_plugins(RemotePlugin::default())          // the game's own BRP, first
+   .add_plugins(InputDriverPlugin::default());    // driver reuses it when active
+```
+
+The order matters: if `RemotePlugin` is added after `InputDriverPlugin` while the driver is active, Bevy panics with its own "plugin already added" message.
+
+`InputDriverPlugin` has `port` (default none, which means idle unless another activator is set), `script_path` (default none), `seed` (default none), and `update_window_cursor_position` (default false). By default the driver keeps its cursor only in `drive/status` and does not write `Window::cursor_position`, so `window.cursor_position()` stays empty; `bevy_picking` and `bevy_ui` are unaffected. Set the field to true if your game reads `window.cursor_position()`. Warning: `bevy_winit` compares each changed window with a private cache, so with the field on, any later change to the `Window` (a title or cursor icon, for example) warps your real OS cursor to the injected position. Turn it on only for unattended runs. Without your own `RemotePlugin` added first, the active driver adds one, with the built-in `world.*` methods still available.
 
 Try it with the demo scene: `cargo run --example driver_demo`.
 
@@ -105,7 +116,7 @@ python tools/drive.py wait --timeout 30
 python tools/drive.py clear
 ```
 
-Use `--port N` before the action for a non-default port. Exit codes: 0 on success, 1 on a timeout or bad input, 2 with a plain message when the game is not reachable at the start, and 3 when the game answers with a BRP error. If the game stops answering while `--wait` or `wait` is polling after it had answered before (for example after a `quit` command), the helper prints `{"game_exited": true}` and exits 0.
+Start the game with `--drive-port <port>` first, such as `cargo run --example driver_demo -- --drive-port 15702`; a plainly launched game is idle and answers nothing. Use `--port N` before the action for a non-default port. Exit codes: 0 on success, 1 on a timeout or bad input, 2 with a plain message when the game is not reachable at the start, and 3 when the game answers with a BRP error. If the game stops answering while `--wait` or `wait` is polling after it had answered before (for example after a `quit` command), the helper prints `{"game_exited": true}` and exits 0.
 
 ## Launch file
 
@@ -387,7 +398,7 @@ The crate feature `ui` is on by default. It lets the Name target read UI nodes (
 The command ends the frame, calls the method, and ends the frame again. The game has reacted to every earlier command before the call, and game systems see the change from the next command on. The call's result is not recorded or compared. To read a value, use `expect` with a check.
 
 - Refused when the script is read: an empty `method`, and any method starting with `drive/`, because a script that called `drive/clear` would erase itself. In a launch file, this stops the run with exit code 2. In `drive/send`, the whole batch is rejected.
-- Failures when the command runs: no method has that name (the error lists the registered names), the method is a watching method such as `world.get_components+watch` (these send updates continuously and never finish), the remote methods are not set up (`enable_remote` is false and the game added no `RemotePlugin`), or the method returns an error. A failure is recorded in `errors` as `remote <method>: <message>`, with the BRP error code where there is one. It adds 1 to `remote_calls_failed` in `drive/status`, and the queue continues. `quit` exits with code 1 if `remote_calls_failed` is above 0. `drive/clear` does not reset it.
+- Failures when the command runs: no method has that name (the error lists the registered names), the method is a watching method such as `world.get_components+watch` (these send updates continuously and never finish), the remote methods are not set up (the app has no `RemotePlugin`), or the method returns an error. A failure is recorded in `errors` as `remote <method>: <message>`, with the BRP error code where there is one. It adds 1 to `remote_calls_failed` in `drive/status`, and the queue continues. `quit` exits with code 1 if `remote_calls_failed` is above 0. `drive/clear` does not reset it.
 - A method that panics is not caught. The game crashes with a non-zero exit code, and nothing is recorded in `errors` or `remote_calls_failed`. In your own methods, return an error instead of panicking.
 - Entity IDs: methods such as `world.mutate_components` need an entity ID, which a script cannot know before the game runs. Write `{"entity_named":"..."}` in its place (see [Entities by name](#entities-by-name)). Don't write a fixed ID: IDs depend on spawn order, so a fixed ID can change the wrong entity after the game changes what it spawns.
 - Resource and component names are full type paths, such as `my_game::Score`. The type must derive `Reflect` with `#[reflect(Resource)]` or `#[reflect(Component)]`.
@@ -425,14 +436,14 @@ fn read_score_method(In(_params): In<Option<Value>>, score: Res<Score>) -> BrpRe
 }
 ```
 
-You can call `add_driver_remote_method` before or after adding `InputDriverPlugin`. With `enable_remote` set to false the methods are served only if the game adds its own `RemotePlugin`, before or after the call. If none exists at startup, a warning names the methods that are not served. Names starting with `drive/` are reserved for the driver: they are refused and an error is logged. Any other name that is already taken, such as `world.query`, is replaced, and a warning is logged.
+You can call `add_driver_remote_method` before or after adding `InputDriverPlugin`. The methods are served while the driver is active, or when the game adds its own `RemotePlugin` (before or after the call) and the driver is idle. An idle driver without a game `RemotePlugin` serves nothing and does not warn. If the driver is active but no `RemotePlugin` exists at startup, a warning names the methods that are not served. Names starting with `drive/` are reserved for the driver: they are refused and an error is logged. Any other name that is already taken, such as `world.query`, is replaced, and a warning is logged.
 
 ## Gotchas
 
 - `wait_seconds` uses wall-clock time, so it keeps counting while virtual time is paused. `wait_frames` counts rendered frames and also keeps running.
 - `Time<Virtual>` clamps each frame's advance to its max delta (250 ms by default). A `time_fixed_step` above that raises the max delta to the step, and `time_real` restores 250 ms.
 - Real input is blocked once a script loads or a live command arrives (see [Blocking real input](#blocking-real-input)), so it does not mix with injected input. Send `real_input` with `blocked` set to false to play by hand.
-- Only one `RemotePlugin` may exist. The driver adds it when `enable_remote` is true. Add your own methods with `add_driver_remote_method`.
+- Only one `RemotePlugin` may exist. An active driver adds it unless the game added its own first (see the top of this file); adding it after the driver panics. Add your own methods with `add_driver_remote_method`.
 - Screenshot paths are relative to the process working directory. Parent folders are created. Use a `.png` extension, since the format follows the extension.
 - The `drive/*` methods run in `Update`, so a paused or unfocused game that stops updating also stops the driver.
 - Commands with no primary window are skipped and an error is recorded.

@@ -252,11 +252,10 @@ fn fail_script_run(
 
 /// Startup system: logs the listening address and whether a script was loaded.
 pub fn log_driver_startup(settings: Res<DriverSettings>, status: Res<DriverStatus>) {
-    let listening = if settings.enable_remote {
-        format!("listening on 127.0.0.1:{}", settings.port)
-    } else {
-        "remote control disabled".to_owned()
-    };
+    let listening = settings.port.map_or_else(
+        || "using the game's own RemotePlugin".to_owned(),
+        |port| format!("listening on 127.0.0.1:{port}"),
+    );
     let script = status.script_loaded.as_deref().map_or_else(
         || "no script loaded".to_owned(),
         |path| format!("script loaded: {path}"),
@@ -275,8 +274,7 @@ mod tests {
     fn run_loader_with_plugin_script(script_path: PathBuf) -> World {
         let mut world = World::new();
         world.insert_resource(DriverSettings {
-            port: 0,
-            enable_remote: false,
+            port: None,
             script_path: Some(script_path),
             update_window_cursor_position: false,
             off_screen_for_scripts: false,

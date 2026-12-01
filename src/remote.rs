@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     commands::{DriverCommand, parse_command_value},
+    plugin::DriverIdle,
     real_input::RealInputBlocking,
     status::DriverStatus,
     steps::DriverQueue,
@@ -91,6 +92,10 @@ fn drain_pending_remote_methods(world: &mut World) {
 // Startup runs after every plugin is built, so a game-added `RemotePlugin` exists by now.
 fn drain_pending_methods_at_startup(world: &mut World) {
     drain_pending_remote_methods(world);
+    // An idle driver serves nothing by design, so unserved methods are not a problem to report.
+    if world.contains_resource::<DriverIdle>() {
+        return;
+    }
     let Some(pending) = world.get_resource::<PendingRemoteMethods>() else {
         return;
     };
@@ -100,15 +105,14 @@ fn drain_pending_methods_at_startup(world: &mut World) {
         .map(|(name, _)| name.as_str())
         .collect();
     warn!(
-        "input driver: remote methods not served because no RemotePlugin exists (set \
-         enable_remote to true or add your own RemotePlugin): {}",
+        "input driver: remote methods not served because no RemotePlugin exists: {}",
         names.join(", ")
     );
 }
 
 /// Adds `RemotePlugin` with the driver methods, and the HTTP transport on `port`.
 ///
-/// The game must not add `RemotePlugin` itself while this plugin is added.
+/// The driver adds this only when the game did not add its own `RemotePlugin` first.
 pub struct DriverRemotePlugin {
     /// TCP port on 127.0.0.1.
     pub port: u16,
@@ -125,6 +129,27 @@ impl Plugin for DriverRemotePlugin {
         ));
         drain_pending_remote_methods(app.world_mut());
     }
+}
+
+/// Adds the `drive/*` methods, and any game methods registered earlier, to the `RemoteMethods` of
+/// a `RemotePlugin` the game added itself, which keeps its own HTTP settings.
+///
+/// Call it only after that plugin was added, so `RemoteMethods` exists.
+pub(crate) fn add_driver_methods_to_game_remote(app: &mut App) {
+    let send = app.register_system(send_commands_method);
+    let status = app.register_system(status_method);
+    let clear = app.register_system(clear_method);
+    let mut methods = app.world_mut().resource_mut::<RemoteMethods>();
+    methods.insert(SEND_METHOD.to_owned(), RemoteMethodSystemId::Instant(send));
+    methods.insert(
+        STATUS_METHOD.to_owned(),
+        RemoteMethodSystemId::Instant(status),
+    );
+    methods.insert(
+        CLEAR_METHOD.to_owned(),
+        RemoteMethodSystemId::Instant(clear),
+    );
+    drain_pending_remote_methods(app.world_mut());
 }
 
 fn invalid_parameters_error(message: String) -> BrpError {

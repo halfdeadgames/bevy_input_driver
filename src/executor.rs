@@ -394,8 +394,7 @@ mod tests {
         ))
         .add_message::<WindowEvent>()
         .insert_resource(DriverSettings {
-            port: 0,
-            enable_remote: false,
+            port: None,
             script_path: None,
             update_window_cursor_position: false,
             off_screen_for_scripts: false,

@@ -49,7 +49,8 @@ def call(port, method, parameters=None, origin=None):
     except (urllib.error.URLError, ConnectionError, TimeoutError) as problem:
         raise DriverUnreachable(
             f"cannot reach the game on 127.0.0.1:{port} ({problem}). "
-            "Is it running with the input driver enabled?"
+            "Is it running with the input driver active (launch it with --drive-port "
+            f"{port})?"
         ) from problem
     if "error" in reply:
         print(json.dumps(reply["error"], indent=2), file=sys.stderr)
@@ -130,7 +131,10 @@ def finish_wait(arguments, game_was_reachable=False):
 def build_parser():
     """Builds the argument parser."""
     parser = argparse.ArgumentParser(
-        description="Drive a Bevy game running bevy_input_driver.",
+        description=(
+            "Drive a Bevy game running bevy_input_driver. The game must be launched with "
+            "--drive-port <port> (matching --port here), or the driver stays idle."
+        ),
         epilog=(
             "exit codes: 0 success (also when the game exited while waiting, after printing "
             '{"game_exited": true}), 1 timeout or bad input, 2 game unreachable at start, '

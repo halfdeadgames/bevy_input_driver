@@ -6,7 +6,11 @@
 //! write the same messages the windowing backend writes, so the game cannot tell injected input
 //! from real input.
 //!
-//! Add [`InputDriverPlugin`] to the app, typically behind a cargo feature.
+//! Add [`InputDriverPlugin`] to the app, typically behind a cargo feature. It stays idle (no BRP
+//! server, no input blocking, and no per-frame systems except one change check on `DriverSeed`) until `--input-script <path>` or
+//! `--drive-port <port>` is passed, or the plugin's `script_path` or `port` field is set. Then it
+//! serves BRP on the flag's port, else the field's, else 15702. Seeds and the registration methods
+//! of [`InputDriverAppExt`] work either way.
 //!
 //! A game can make a launch script check itself. Register an ordinary Bevy system as a check with
 //! [`InputDriverAppExt::add_driver_check`], for example `app.add_driver_check("player_hp",
