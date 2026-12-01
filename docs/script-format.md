@@ -131,7 +131,7 @@ A shorter sugar for this is possible; see Settled question 3. It is not part of 
 
 Optional fields use the same values: `frames=30`, `button=Right`, `hold_frames=3`, `text="a"`, `cursor=[0, 2]`, `params={"resource": "game::Score"}`.
 
-## 5. The 52 commands (E1)
+## 5. The 54 commands (E1)
 
 Rules for every table:
 
