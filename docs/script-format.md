@@ -289,6 +289,16 @@ A failure is a failed `expect`, a `wait_until` that timed out, a target that cou
 
 Section 6 covers `expect` in full.
 
+### Log
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `log` | `text` | | `log "player ended at {player_position}"` | `{"command":"log","text":"player ended at {player_position}"}` |
+
+`log` writes a note that a script reader, an AI agent, or a test runner can read later. It writes an `info!` line such as `input driver log: scripts/x.drive:17: player ended at [13.12,3.25]` and adds an entry to the `notes` list of `drive/status`: the command's `id`, `source`, and `line` (as in `results`) and the filled-in `text`. The list keeps the latest 50 entries, oldest first.
+
+A name in braces is replaced by the value of the check with that name, read when the command runs. Only checks that take no arguments can be named, and the braces hold the name and nothing else. A string value is written without quotes; any other value is compact JSON, such as `[13.12,3.25]`. Write `{{` and `}}` for a literal `{` and `}`; an unclosed `{` or a lone `}` is a parse error. Reading a check for a note is not an `expect`: it adds nothing to `checks` and never counts in `checks_failed`. A name that no check has fails the `log` command, like an unknown check in `expect`; it counts in `logs_failed` of `drive/status`, so a `quit` exits with code 1. A check that exists but returns an error right now is written inline as `{player_position: error: <message>}`, and the command passes. Like any command, `log` is skipped after an earlier failure unless it is marked `always`.
+
 ### Remote
 
 | Command | Positional | Optional | Example text | Equivalent JSON |

@@ -1,0 +1,9 @@
+# Self-checking test of the log command for examples/driver_demo.rs. Run from the crate folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_log.drive --seed 42
+# Expected: two `input driver log:` lines (the first reads "button green: false, square at [400.0,250.0]"
+# and the second "literal {braces}"), every check passes, and the process exits with code 0.
+wait_until_drawn
+log "button green: {button_is_green}, square at {square_top_left}"
+log "literal {{braces}}"
+expect button_is_green == false
+quit

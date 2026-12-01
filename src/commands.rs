@@ -655,6 +655,20 @@ pub enum DriverCommand {
         #[serde(default = "default_wait_until_timeout_seconds")]
         timeout_seconds: f32,
     },
+    /// Write a note to the log and to the `notes` list of `drive/status`, in the frame after
+    /// everything before it.
+    ///
+    /// A name in braces, such as `{player_position}`, is replaced by the value of the check with
+    /// that name, read when the command runs. Only checks that take no arguments can be named.
+    /// `{{` and `}}` write a literal brace. A name that no check has fails the command; a check
+    /// that returns an error is written inline as `{name: error: <message>}` and the command
+    /// still passes. Reading a check here never counts as an `expect`.
+    ///
+    /// Example: `{"command":"log","text":"player ended at {player_position}"}`.
+    Log {
+        /// The note, with check names in braces.
+        text: String,
+    },
     /// Call a Bevy Remote Protocol method in the running game, as the HTTP transport would, in
     /// the frame after everything before it. Failures land in `errors` and count in
     /// `remote_calls_failed` of `drive/status`.
@@ -761,6 +775,78 @@ fn screenshot_region_problem(
              {height}]"
         )
     })
+}
+
+/// One piece of a `log` text: plain text, or the name of a check to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LogPiece {
+    /// Text written as it is, with `{{` and `}}` already turned into single braces.
+    Literal(String),
+    /// The name of a check whose value replaces the braces.
+    Placeholder(String),
+}
+
+/// Splits a `log` text into literal text and check names.
+///
+/// # Errors
+///
+/// Returns a message when a `{` is never closed, a `}` stands alone, or the braces hold something
+/// other than one check name.
+pub(crate) fn parse_log_template(text: &str) -> Result<Vec<LogPiece>, String> {
+    let mut pieces = Vec::new();
+    let mut literal = String::new();
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '{' if characters.peek() == Some(&'{') => {
+                characters.next();
+                literal.push('{');
+            }
+            '}' if characters.peek() == Some(&'}') => {
+                characters.next();
+                literal.push('}');
+            }
+            '}' => {
+                return Err(
+                    "log: a lone \"}\" has no matching \"{\"; write \"}}\" for a literal brace"
+                        .to_owned(),
+                );
+            }
+            '{' => {
+                let mut name = String::new();
+                loop {
+                    match characters.next() {
+                        Some('}') => break,
+                        Some(inner) => name.push(inner),
+                        None => {
+                            return Err(format!(
+                                "log: \"{{{name}\" is never closed; write \"{{{{\" for a literal \
+                                 brace"
+                            ));
+                        }
+                    }
+                }
+                if name.is_empty()
+                    || name
+                        .chars()
+                        .any(|inner| inner.is_whitespace() || "{(),".contains(inner))
+                {
+                    return Err(format!(
+                        "log: braces hold one check name and nothing else, got \"{{{name}}}\""
+                    ));
+                }
+                if !literal.is_empty() {
+                    pieces.push(LogPiece::Literal(std::mem::take(&mut literal)));
+                }
+                pieces.push(LogPiece::Placeholder(name));
+            }
+            other => literal.push(other),
+        }
+    }
+    if !literal.is_empty() {
+        pieces.push(LogPiece::Literal(literal));
+    }
+    Ok(pieces)
 }
 
 fn remote_method_problem(method: &str) -> Option<String> {
@@ -1070,6 +1156,7 @@ impl DriverCommand {
             } => screenshot_region_problem(path, region.as_ref(), *padding),
             Self::Expect { .. } | Self::WaitUntil { .. } => self.expect_comparison().err(),
             Self::Drag { .. } | Self::TouchDrag { .. } => self.drag_end_problem(),
+            Self::Log { text } => parse_log_template(text).err(),
             _ => None,
         }
     }
@@ -1188,6 +1275,72 @@ mod tests {
 
     fn parse(text: &str) -> DriverCommand {
         parse_command_text(text).expect("command should parse")
+    }
+
+    fn literal(text: &str) -> LogPiece {
+        LogPiece::Literal(text.to_owned())
+    }
+
+    fn placeholder(name: &str) -> LogPiece {
+        LogPiece::Placeholder(name.to_owned())
+    }
+
+    #[test]
+    fn a_log_text_without_braces_is_one_literal() {
+        assert_eq!(parse_log_template("hello"), Ok(vec![literal("hello")]));
+        assert_eq!(parse_log_template(""), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_log_text_splits_around_each_placeholder() {
+        assert_eq!(
+            parse_log_template("at {position}"),
+            Ok(vec![literal("at "), placeholder("position")])
+        );
+        assert_eq!(
+            parse_log_template("{a} and {b}!"),
+            Ok(vec![
+                placeholder("a"),
+                literal(" and "),
+                placeholder("b"),
+                literal("!")
+            ])
+        );
+    }
+
+    #[test]
+    fn doubled_braces_write_single_literal_braces() {
+        assert_eq!(
+            parse_log_template("literal {{braces}} {name}"),
+            Ok(vec![literal("literal {braces} "), placeholder("name")])
+        );
+    }
+
+    #[test]
+    fn an_unclosed_or_stray_brace_is_a_parse_error() {
+        for text in ["oops {name", "oops name}", "{", "}"] {
+            let problem = parse_log_template(text).expect_err(text);
+            assert!(problem.starts_with("log: "), "{problem}");
+        }
+        assert!(parse_command_text(r#"{"command":"log","text":"{open"}"#).is_err());
+    }
+
+    #[test]
+    fn braces_hold_one_check_name_and_nothing_else() {
+        for text in ["{}", "{a b}", "{count(kind=Sword)}", "{a, b}"] {
+            assert!(parse_log_template(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn parses_a_log_command() {
+        assert_eq!(
+            parse(r#"{"command":"log","text":"hp {player_hp}"}"#),
+            DriverCommand::Log {
+                text: "hp {player_hp}".to_owned()
+            }
+        );
+        assert!(parse_command_text(r#"{"command":"log"}"#).is_err());
     }
 
     #[test]

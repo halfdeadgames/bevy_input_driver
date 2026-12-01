@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bevy::{
     input::{keyboard::KeyCode, mouse::MouseButton, touch::TouchPhase},
-    log::error,
+    log::{error, info},
     math::Vec2,
     prelude::{Resource, World},
 };
@@ -22,6 +22,7 @@ const MAXIMUM_RECORDED_RESULTS: usize = 200;
 const MAXIMUM_RECORDED_ERRORS: usize = 50;
 const MAXIMUM_RECORDED_STATE_OPERATIONS: usize = 50;
 const MAXIMUM_RECORDED_CHECKS: usize = 50;
+const MAXIMUM_RECORDED_LOG_ENTRIES: usize = 50;
 
 const MAXIMUM_RECORDED_SCREENSHOT_REGIONS: usize = 50;
 
@@ -37,6 +38,19 @@ pub struct ScreenshotRegion {
     pub image: [u32; 2],
     /// True when padding or the node reached outside the window and the region was cut to fit.
     pub clipped: bool,
+}
+
+/// One note written by a `log` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogEntry {
+    /// The id of the `log` command, as in [`CommandResult::id`].
+    pub id: u64,
+    /// The script path as given on the command line, or `drive/send`.
+    pub source: String,
+    /// One-based line in the script file, or none for `drive/send`.
+    pub line: Option<usize>,
+    /// The note with every `{check}` replaced by the value that check returned.
+    pub text: String,
 }
 
 /// A finger the driver put down and has not lifted.
@@ -127,6 +141,10 @@ pub struct DriverStatus {
     pub real_input_blocked: bool,
     /// The most recent 50 `expect` results, oldest first.
     pub checks: Vec<CheckResult>,
+    /// The latest 50 notes written by `log` commands, oldest first. Reading a check for a note
+    /// adds nothing to `checks` and never counts in `checks_failed`. Like `state_operations`,
+    /// `drive/clear` leaves it alone.
+    pub notes: Vec<LogEntry>,
     /// Failed `expect` commands over the whole process. Never capped, and `drive/clear` does not
     /// reset it, because a `quit` turns any failure into exit code 1.
     pub checks_failed: u64,
@@ -141,6 +159,10 @@ pub struct DriverStatus {
     /// `wait_until_drawn` commands that timed out. Never capped, and `drive/clear` does not reset
     /// it, because a `quit` turns any failure into exit code 1.
     pub drawn_waits_failed: u64,
+    /// `log` commands that failed because a placeholder named a check nobody registered. Never
+    /// capped, and `drive/clear` does not reset it, because a `quit` turns any failure into exit
+    /// code 1.
+    pub logs_failed: u64,
     /// The latest 200 command results, oldest first.
     pub results: Vec<CommandResult>,
     /// Commands dropped unrun because an earlier command failed while the failure mode was
@@ -257,6 +279,47 @@ impl DriverStatus {
         self.checks.push(result);
         let excess = self.checks.len().saturating_sub(MAXIMUM_RECORDED_CHECKS);
         self.checks.drain(..excess);
+    }
+}
+
+impl DriverStatus {
+    /// Writes a note from the running `log` command to the log and to [`DriverStatus::log`],
+    /// dropping the oldest past 50. The note is attributed to the current command; without one,
+    /// to command 0 from `drive/send`.
+    pub(crate) fn note_log(&mut self, text: String) {
+        let (id, source, line) = self.active_command.as_ref().map_or_else(
+            || (0, "drive/send".to_owned(), None),
+            |active| {
+                let origin = &active.origin;
+                (origin.id, origin.source.clone(), origin.line)
+            },
+        );
+        let location = line.map_or_else(
+            || format!("command {id}"),
+            |line_number| format!("{source}:{line_number}"),
+        );
+        info!("input driver log: {location}: {text}");
+        self.notes.push(LogEntry {
+            id,
+            source,
+            line,
+            text,
+        });
+        let excess = self
+            .notes
+            .len()
+            .saturating_sub(MAXIMUM_RECORDED_LOG_ENTRIES);
+        self.notes.drain(..excess);
+    }
+
+    /// Fails the running `log` command with `reason` and adds the message to
+    /// [`DriverStatus::errors`]. It counts in [`DriverStatus::logs_failed`]. It is not an
+    /// `expect`, so nothing is added to [`DriverStatus::checks`] or counted in
+    /// [`DriverStatus::checks_failed`].
+    pub(crate) fn note_log_failure(&mut self, reason: &str) {
+        self.logs_failed += 1;
+        let error = self.note_command_failure(format!("log: {reason}"), reason);
+        self.record_error(error);
     }
 }
 
@@ -693,6 +756,45 @@ mod tests {
         status.note_check_result(CheckResult::failed("hp", None, "expected 1, got 2"));
         status.abandon_current_command();
         assert!(status.take_stop_request().is_none());
+    }
+
+    #[test]
+    fn log_entries_name_their_command_and_keep_only_the_latest_50() {
+        let mut status = DriverStatus::default();
+        for (number, line) in (1..=60_u64).zip(1..=60_usize) {
+            status.begin_command(origin(number, Some(line), "log \"x\""));
+            status.note_log(format!("note {number}"));
+            status.finish_command();
+        }
+        assert_eq!(status.notes.len(), MAXIMUM_RECORDED_LOG_ENTRIES);
+        assert_eq!(
+            status.notes[0],
+            LogEntry {
+                id: 11,
+                source: "scripts/menu.drive".to_owned(),
+                line: Some(11),
+                text: "note 11".to_owned()
+            }
+        );
+        assert_eq!(status.notes[49].text, "note 60");
+        assert!(status.checks.is_empty());
+        assert_eq!(status.checks_failed, 0);
+    }
+
+    #[test]
+    fn a_failed_log_command_is_not_an_expect() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(3, Some(9), "log \"{nope}\""));
+        status.note_log_failure("no check named \"nope\"");
+        assert_eq!(status.checks_failed, 0);
+        assert_eq!(status.logs_failed, 1);
+        assert!(status.checks.is_empty());
+        assert!(status.notes.is_empty());
+        assert_eq!(
+            status.errors,
+            vec!["scripts/menu.drive:9: log \"{nope}\": no check named \"nope\"".to_owned()]
+        );
+        assert_eq!(status.results[0].outcome, CommandOutcome::Failed);
     }
 
     #[test]

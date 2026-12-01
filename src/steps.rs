@@ -223,6 +223,11 @@ pub enum DriverStep {
         /// skipped parsing can carry one).
         comparison: Result<Option<Comparison>, String>,
     },
+    /// Fill in the placeholders of a `log` text from the registered checks and record the note.
+    Log {
+        /// The text as written, with check names in braces.
+        text: String,
+    },
     /// Call a Bevy Remote Protocol method in this world and record a failure.
     RemoteCall {
         /// Method name.
@@ -675,6 +680,10 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
             },
             DriverStep::EndFrame,
         ],
+        // The barrier lets game systems react to every earlier input before the checks are read.
+        DriverCommand::Log { text } => {
+            vec![DriverStep::EndFrame, DriverStep::Log { text: text.clone() }]
+        }
         // The first barrier lets the game react to earlier input before the call; the last lets
         // game systems see the change next frame.
         DriverCommand::Remote { method, parameters } => vec![

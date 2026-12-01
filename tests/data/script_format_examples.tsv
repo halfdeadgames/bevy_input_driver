@@ -61,3 +61,4 @@ expect component(entity=Player, type=Health, path=".current") >= 1	{"command":"e
 expect exists(name="Menu Root") == false	{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}
 drag "Volume Handle" by=[100, 0] frames=12	{"command":"drag","from":"Volume Handle","by":[100,0],"frames":12}
 touch_drag [10, 20] by=[-30, 40.5] id=1	{"command":"touch_drag","from":[10,20],"by":[-30,40.5],"id":1}
+log "player ended at {player_position}"	{"command":"log","text":"player ended at {player_position}"}

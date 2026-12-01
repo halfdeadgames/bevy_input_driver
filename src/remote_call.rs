@@ -369,10 +369,8 @@ mod tests {
         let mut status = app.world_mut().resource_mut::<DriverStatus>();
         status.synchronize_with_queue(&queue);
         assert_eq!(status.remote_calls_failed, 1);
-        assert_eq!(
-            crate::checks::exit_for_failures(0, 0, status.remote_calls_failed, 0),
-            AppExit::error()
-        );
+        // Only `remote_calls_failed` is set in this app, so the whole status decides the same way.
+        assert_eq!(crate::checks::exit_for_failures(&status), AppExit::error());
     }
 
     #[test]

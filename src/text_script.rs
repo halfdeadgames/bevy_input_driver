@@ -459,6 +459,11 @@ static COMMANDS: &[CommandSpec] = &[
         positional: 0,
     },
     CommandSpec {
+        name: "log",
+        fields: &[required("text", Kind::Text).hinted(TEXT_HINT)],
+        positional: 1,
+    },
+    CommandSpec {
         name: "remote",
         fields: &[
             required("method", Kind::Text).hinted("a method name such as world.mutate_resources"),

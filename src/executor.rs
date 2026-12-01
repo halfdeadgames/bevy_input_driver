@@ -9,10 +9,14 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_winit::WINIT_WINDOWS;
+use serde_json::Value;
 
 use crate::{
-    checks::{CheckResult, queue_check, queue_check_wait_evaluation, queue_quit},
+    checks::{
+        CheckError, CheckResult, queue_check, queue_check_wait_evaluation, queue_quit, run_check,
+    },
     clipboard_injection::queue_clipboard_action,
+    commands::{LogPiece, parse_log_template},
     gamepad_injection::GamepadInjector,
     injection::{InjectionError, InputInjector},
     plugin::DriverSettings,
@@ -179,6 +183,12 @@ pub fn execute_driver_steps(
                     queue_check(&mut commands, check, arguments, comparison);
                     break;
                 }
+                // Like a check, the log fills its placeholders after this system, so the next
+                // frame must see its outcome before another command starts.
+                DriverStep::Log { text } => {
+                    queue_log(&mut commands, text);
+                    break;
+                }
                 DriverStep::ResolveTargets(command) => {
                     queue.begin_target_resolution();
                     queue_target_resolution(&mut commands, command, queue.generation());
@@ -262,6 +272,49 @@ pub fn execute_driver_steps(
         }
     }
     status.synchronize_with_queue(&queue);
+}
+
+/// Queues a world command that fills in the placeholders of a `log` text and records the note.
+///
+/// The checks run through [`run_check`] and never through `note_check_result`, so a log adds
+/// nothing to the `checks` list and never counts in `checks_failed`.
+fn queue_log(commands: &mut Commands, text: String) {
+    commands.queue(move |world: &mut World| {
+        match fill_log_text(world, &text) {
+            Ok(filled) => world.resource_mut::<DriverStatus>().note_log(filled),
+            Err(reason) => world
+                .resource_mut::<DriverStatus>()
+                .note_log_failure(&reason),
+        };
+    });
+}
+
+// An unknown check name is the only error that fails the command; a check that errors right now
+// is written inline, since it may well work at another time.
+fn fill_log_text(world: &mut World, text: &str) -> Result<String, String> {
+    let mut filled = String::new();
+    for piece in parse_log_template(text)? {
+        match piece {
+            LogPiece::Literal(literal) => filled.push_str(&literal),
+            LogPiece::Placeholder(name) => match run_check(world, &name, Value::Null) {
+                Ok(value) => filled.push_str(&log_value_text(&value)),
+                Err(problem @ CheckError::Unknown { .. }) => return Err(problem.to_string()),
+                Err(problem) => {
+                    let inline = format!("{{{name}: error: {problem}}}");
+                    filled.push_str(&inline);
+                }
+            },
+        }
+    }
+    Ok(filled)
+}
+
+// A string reads better without its quotes; everything else is compact JSON.
+fn log_value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 fn drawn_timeout_message(readiness: Option<&RenderReadiness>) -> String {
@@ -369,6 +422,7 @@ fn apply_step(
         | DriverStep::WaitUntil { .. }
         | DriverStep::Quit
         | DriverStep::Check { .. }
+        | DriverStep::Log { .. }
         | DriverStep::BeginCommand(_)
         | DriverStep::EndCommand
         | DriverStep::BeginSteppedFrames
@@ -413,9 +467,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        checks::register_driver_check_in_world, commands::parse_command_text,
-        gamepad_injection::DriverGamepadPlugin, injection::DriverWindowEventPlugin,
-        real_input::DriverRealInputPlugin, status::CommandOutcome, steps::SourcedCommand,
+        checks::register_driver_check_in_world,
+        commands::parse_command_text,
+        gamepad_injection::DriverGamepadPlugin,
+        injection::DriverWindowEventPlugin,
+        real_input::DriverRealInputPlugin,
+        status::{CommandOutcome, LogEntry},
+        steps::SourcedCommand,
         text_script::parse_marked_text_line,
     };
 
@@ -958,5 +1016,131 @@ mod tests {
         let status = app.world().resource::<DriverStatus>();
         assert_eq!(status.commands_skipped, 1);
         assert_eq!(status.checks_failed, 2);
+    }
+
+    fn position_check() -> [f64; 2] {
+        [13.12, 3.25]
+    }
+
+    fn log_app() -> App {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        register_driver_check_in_world(app.world_mut(), "position".to_owned(), position_check);
+        register_driver_check_in_world(app.world_mut(), "not_ready".to_owned(), not_ready_check);
+        app
+    }
+
+    #[test]
+    fn a_log_fills_values_without_touching_the_checks() {
+        let mut app = log_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                r#"log "{state} at {position}, count {count}, {{literal}}""#,
+                "quit",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            status.notes,
+            vec![LogEntry {
+                id: 1,
+                source: "scripts/test.drive".to_owned(),
+                line: Some(1),
+                text: "NameEntry at [13.12,3.25], count 1, {literal}".to_owned()
+            }]
+        );
+        assert!(status.checks.is_empty());
+        assert_eq!(status.checks_failed, 0);
+        assert!(status.errors.is_empty());
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn a_check_that_errors_is_written_inline_and_the_log_passes() {
+        let mut app = log_app();
+        enqueue_lines(&mut app, "drive/send", &[r#"log "value {not_ready}""#]);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.notes[0].text, "value {not_ready: error: not ready}");
+        assert_eq!(status.notes[0].line, None);
+        assert_eq!(outcomes(status), vec![(1, CommandOutcome::Ok)]);
+        assert!(status.errors.is_empty());
+        assert_eq!(status.checks_failed, 0);
+    }
+
+    #[test]
+    fn a_log_naming_an_unknown_check_fails_like_expect_without_counting_a_check() {
+        let mut app = log_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[r#"log "{nope}""#, "expect state == NameEntry"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert!(status.notes.is_empty());
+        assert_eq!(
+            outcomes(status),
+            vec![(1, CommandOutcome::Failed), (2, CommandOutcome::Skipped)]
+        );
+        assert_eq!(status.errors.len(), 1);
+        assert!(
+            status.errors[0].starts_with(
+                r#"scripts/test.drive:1: log "{nope}": no check named "nope"; registered checks: "#
+            ),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(status.checks_failed, 0);
+        assert!(status.checks.is_empty());
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+    }
+
+    #[test]
+    fn a_log_after_a_failure_is_skipped_unless_marked_always() {
+        let mut app = log_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "expect state == Playing",
+                r#"log "plain""#,
+                r#"always log "kept""#,
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Failed),
+                (2, CommandOutcome::Skipped),
+                (3, CommandOutcome::Ok)
+            ]
+        );
+        assert_eq!(status.notes.len(), 1);
+        assert_eq!(status.notes[0].text, "kept");
+        assert_eq!(status.checks_failed, 1);
+    }
+
+    #[test]
+    fn log_values_are_strings_unquoted_and_everything_else_compact_json() {
+        assert_eq!(log_value_text(&serde_json::json!("Playing")), "Playing");
+        assert_eq!(log_value_text(&serde_json::json!(5)), "5");
+        assert_eq!(
+            log_value_text(&serde_json::json!([13.12, 3.25])),
+            "[13.12,3.25]"
+        );
+        assert_eq!(
+            log_value_text(&serde_json::json!({"a": [true, null]})),
+            r#"{"a":[true,null]}"#
+        );
     }
 }

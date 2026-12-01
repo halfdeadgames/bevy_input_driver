@@ -93,7 +93,7 @@ pub use real_input::DriverGamepad;
 pub use render_readiness::{FailedPipeline, RenderReadiness};
 pub use seed::DriverSeed;
 pub use state_handlers::{DriverAppExt, DriverStateHandlers, IntoDriverSaveHook};
-pub use status::{CommandOutcome, CommandResult, DriverStatus, ScreenshotRegion};
+pub use status::{CommandOutcome, CommandResult, DriverStatus, LogEntry, ScreenshotRegion};
 pub use steps::{DriverQueue, DriverStep};
 pub use targets::{DriverTargets, IntoDriverTarget, TargetError, TargetOutput};
 pub use text_script::{TextParseError, parse_text_line};
