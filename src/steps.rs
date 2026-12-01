@@ -301,6 +301,8 @@ pub struct CommandOrigin {
     pub text: String,
     /// True when the command still runs after a failure that stops the queue.
     pub always: bool,
+    /// True for a `wait` command, whose console line shows how long it took.
+    pub is_wait: bool,
 }
 
 impl CommandOrigin {
@@ -897,6 +899,7 @@ impl DriverQueue {
             self.last_command_id += 1;
             ids.push(self.last_command_id);
             let origin = Arc::new(CommandOrigin {
+                is_wait: sourced.command.is_wait(),
                 id: self.last_command_id,
                 source: sourced.source,
                 line: sourced.line,

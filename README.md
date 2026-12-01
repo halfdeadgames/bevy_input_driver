@@ -147,6 +147,28 @@ A launch script run ends with one of these codes:
 - Code 3 means the game wrote its own exit, or its last window closed, before the script reached its `quit`. The driver records an error that names the script line still running, or else the next line that had not started, such as `the game exited before the script finished; next line: t.drive:7`. If the game exited with its own error code (1 or higher), that code is kept, so code 3 only appears when the game's own exit was a success.
 - Try `cargo run --example driver_demo -- --input-script scripts/demo_no_quit.drive` (exits 0), `scripts/demo_unknown_name_fail.drive` (exits 2), and `scripts/demo_game_exits_fail.drive` (exits 3). Pressing Escape quits the demo. `tools/run_demo_scripts.py` reads a line such as `# expected exit code: 2` in a script's header.
 
+### Console output
+
+The driver prints plain lines to stdout, each starting with `[drive]`, so a test runner can read the console as well as the exit code:
+
+```
+[drive] menu_flow.drive: 9 commands
+[drive]  1 ok    wait_until_drawn (0.8s)
+[drive]  2 ok    click "New Game"
+[drive]  6 FAIL  wait_until state == "Playing"
+[drive]          timed out after 5s; last value "NameEntry"
+[drive]  7 skip  expect hero_name == "Aria"
+[drive] FAIL menu_flow.drive (line 15)
+```
+
+- A header names the script file and counts its commands, not counting the `quit` the driver adds at the end. A `quit` prints no result line, because the game exits before that command finishes; the verdict line takes its place.
+- Every other command result gets one line: `ok`, `FAIL`, or `skip` (dropped after an earlier failure). Commands sent over `drive/send` print too.
+- Wait commands (`wait_seconds`, `wait_frames`, `wait_until`, `wait_until_drawn`) show how long they took, in real seconds.
+- A `FAIL` line is followed by one line with the failure message. A `skip` line has none.
+- Every run ends with a verdict that agrees with the exit code. `PASS <file>` means exit 0. `FAIL <file> (line N)` names the first failed line that came from the script, not from `drive/send`; the `(line N)` part is left out when no script line failed.
+- Code 2 prints each problem on its own line, then `FAIL <file>: script not run`. When the game exits early, the run prints `FAIL <file>: the game exited before the script finished (line N)`; the exit code is 3, or the game's own error code if it set one.
+- Without a script, a `quit` prints `PASS` or `FAIL` alone.
+
 ### Stopping on the first failure
 
 A failure is a failed `expect`, a `wait_until` that timed out, a target that could not be resolved, a failed `remote` call, or a `wait_until_drawn` that timed out. The first failure stops the run: the driver drops every queued command that is not marked `always`, releases everything it holds, and runs the `always` commands in order. A launch script then exits with code 1 by itself, even though its `quit` line was skipped. Over BRP, the rest of the queue is dropped the same way, but the game does not quit unless a launch script is still queued: if the stop drops or keeps any command from a launch script, the game quits by itself, even when the failing command came from `drive/send`. Every `quit` first waits until no screenshot is pending, for at most 5 seconds (then it records an error naming the pending paths and exits anyway), so a `quit` right after a `screenshot` needs no `wait_frames` before it.

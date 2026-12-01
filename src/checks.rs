@@ -24,6 +24,7 @@ use serde_json::{Number, Value};
 
 use crate::{
     comparison::Comparison,
+    console,
     entity_names::{EntityNameError, resolve_entity_names},
     reflect_read::register_reflect_checks,
     status::DriverStatus,
@@ -329,12 +330,19 @@ pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
 
 /// Queues a world command that exits the app. It reads the failure counts only when it runs, so
 /// an `expect` queued earlier in the same frame is already counted. It also marks the exit as the
-/// driver's own, so the driver does not report it as the game exiting early.
+/// driver's own, so the driver does not report it as the game exiting early. It prints the
+/// `PASS` or `FAIL` line of the run.
 pub fn queue_quit(commands: &mut Commands) {
     commands.queue(|world: &mut World| {
         let mut status = world.resource_mut::<DriverStatus>();
         status.driver_exit_written = true;
         let exit = exit_for_failures(&status);
+        let file_name = status.script_loaded.as_deref().map(console::file_name);
+        console::print_line(&console::quit_verdict(
+            exit.is_success(),
+            file_name.as_deref(),
+            status.first_failed_script_line,
+        ));
         world.resource_mut::<Messages<AppExit>>().write(exit);
     });
 }

@@ -994,6 +994,18 @@ impl DriverCommand {
         names
     }
 
+    /// True for the commands that wait (`wait_frames`, `wait_seconds`, `wait_until_drawn`, and
+    /// `wait_until`), whose console line shows how long they took.
+    pub(crate) fn is_wait(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitFrames { .. }
+                | Self::WaitSeconds { .. }
+                | Self::WaitUntilDrawn { .. }
+                | Self::WaitUntil { .. }
+        )
+    }
+
     /// The command's name as written in scripts, for messages.
     #[must_use]
     pub fn name(&self) -> &'static str {

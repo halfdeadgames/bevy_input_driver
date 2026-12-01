@@ -1,6 +1,9 @@
 //! Observable driver state, served by `drive/status`.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bevy::{
     input::{keyboard::KeyCode, mouse::MouseButton, touch::TouchPhase},
@@ -13,6 +16,7 @@ use serde::Serialize;
 use crate::{
     checks::CheckResult,
     commands::FailureMode,
+    console,
     remote_call::{RemoteCallError, failure_message},
     render_readiness::{FailedPipeline, RenderReadiness},
     steps::{CommandOrigin, DriverQueue},
@@ -181,6 +185,9 @@ pub struct DriverStatus {
     /// True once the run reached a `quit` step, which is the end of a script run.
     #[serde(skip)]
     pub(crate) quit_reached: bool,
+    /// The script line of the first command that failed, for the final console verdict.
+    #[serde(skip)]
+    pub(crate) first_failed_script_line: Option<usize>,
 }
 
 /// How one command ended.
@@ -216,6 +223,12 @@ pub struct CommandResult {
 pub(crate) struct ActiveCommand {
     origin: Arc<CommandOrigin>,
     failed: bool,
+    started: Instant,
+}
+
+// Only wait commands report how long they took, in wall-clock time.
+fn reported_duration(origin: &CommandOrigin, started: Instant) -> Option<Duration> {
+    origin.is_wait.then(|| started.elapsed())
 }
 
 /// A failure that asks the executor to stop the queue.
@@ -395,6 +408,7 @@ impl DriverStatus {
         self.active_command = Some(ActiveCommand {
             origin,
             failed: false,
+            started: Instant::now(),
         });
     }
 
@@ -403,7 +417,8 @@ impl DriverStatus {
         if let Some(active) = self.active_command.take()
             && !active.failed
         {
-            self.push_result(&active.origin, CommandOutcome::Ok, None);
+            let elapsed = reported_duration(&active.origin, active.started);
+            self.push_result(&active.origin, CommandOutcome::Ok, None, elapsed);
         }
     }
 
@@ -433,7 +448,14 @@ impl DriverStatus {
         let message = format!("{}: {reason}", origin.prefix());
         if !active.failed {
             active.failed = true;
-            self.push_result(&origin, CommandOutcome::Failed, Some(reason.to_owned()));
+            let elapsed = reported_duration(&origin, active.started);
+            self.first_failed_script_line = self.first_failed_script_line.or(origin.line);
+            self.push_result(
+                &origin,
+                CommandOutcome::Failed,
+                Some(reason.to_owned()),
+                elapsed,
+            );
             if self.failure_mode == FailureMode::Stop && self.stop_request.is_none() {
                 self.stop_request = Some(StopRequest {
                     location: origin.location(),
@@ -456,7 +478,7 @@ impl DriverStatus {
         let message = format!("skipped after the failure at {location}");
         for origin in skipped {
             self.commands_skipped += 1;
-            self.push_result(origin, CommandOutcome::Skipped, Some(message.clone()));
+            self.push_result(origin, CommandOutcome::Skipped, Some(message.clone()), None);
         }
     }
 
@@ -465,7 +487,19 @@ impl DriverStatus {
         origin: &CommandOrigin,
         outcome: CommandOutcome,
         message: Option<String>,
+        elapsed: Option<Duration>,
     ) {
+        console::print_line(&console::result_line(
+            origin.id,
+            outcome,
+            &origin.text,
+            elapsed,
+        ));
+        if outcome == CommandOutcome::Failed
+            && let Some(message) = &message
+        {
+            console::print_line(&console::detail_line(message));
+        }
         self.results.push(CommandResult {
             id: origin.id,
             source: origin.source.clone(),
@@ -709,7 +743,28 @@ mod tests {
             line,
             text: text.to_owned(),
             always: false,
+            is_wait: text.starts_with("wait"),
         })
+    }
+
+    #[test]
+    fn only_wait_commands_report_a_duration() {
+        let started = Instant::now();
+        assert!(reported_duration(&origin(1, Some(1), "wait_frames 2"), started).is_some());
+        assert!(reported_duration(&origin(2, Some(2), "click Start"), started).is_none());
+    }
+
+    #[test]
+    fn the_first_failed_script_line_is_kept() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(1, None, "expect hp == 1"));
+        status.note_check_result(CheckResult::failed("hp", None, "expected 1, got 2"));
+        assert_eq!(status.first_failed_script_line, None);
+        status.begin_command(origin(2, Some(8), "expect hp == 1"));
+        status.note_check_result(CheckResult::failed("hp", None, "expected 1, got 2"));
+        status.begin_command(origin(3, Some(9), "expect hp == 1"));
+        status.note_check_result(CheckResult::failed("hp", None, "expected 1, got 2"));
+        assert_eq!(status.first_failed_script_line, Some(8));
     }
 
     #[test]

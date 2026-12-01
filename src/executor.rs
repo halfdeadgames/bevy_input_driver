@@ -17,6 +17,7 @@ use crate::{
     },
     clipboard_injection::queue_clipboard_action,
     commands::{LogPiece, parse_log_template},
+    console,
     gamepad_injection::GamepadInjector,
     injection::{InjectionError, InputInjector},
     plugin::DriverSettings,
@@ -88,6 +89,11 @@ pub fn report_game_exit_before_script_end(
             None => "the game exited before the script finished".to_owned(),
         },
     };
+    let line = running
+        .and_then(|origin| origin.line)
+        .or_else(|| queue.next_script_command().and_then(|origin| origin.line));
+    let file_name = status.script_loaded.as_deref().map(console::file_name);
+    console::print_line(&console::game_exited_verdict(file_name.as_deref(), line));
     status.record_error(format!(
         "{message} (exiting with code {GAME_EXITED_EARLY_EXIT_CODE})"
     ));

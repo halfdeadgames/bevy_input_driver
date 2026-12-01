@@ -49,6 +49,9 @@
 //! (a missing file, a bad line, or a check or target name nothing is registered under; nothing
 //! runs), and 3 when the game exited before the script finished. A panic keeps Rust's code 101.
 //!
+//! The driver prints one `[drive]` line to stdout for each command result and a final `PASS` or
+//! `FAIL` line, so a test runner can read the console as well as the exit code.
+//!
 //! A launch script whose path ends in `.drive` uses the text format instead of JSON Lines, for
 //! example `key_tap Space hold_frames=3` and `expect player_hp >= 3`. See
 //! [`text_script`] and `docs/script-format.md`. `drive/send` also takes `.drive` lines as strings.
@@ -65,6 +68,7 @@ pub mod checks;
 pub mod clipboard_injection;
 pub mod commands;
 pub mod comparison;
+mod console;
 pub mod entity_names;
 pub mod executor;
 pub mod gamepad_injection;

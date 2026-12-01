@@ -11,6 +11,7 @@ use bevy::{app::AppExit, log::info, prelude::*};
 use crate::{
     checks::DriverChecks,
     commands::{CommandParseError, DriverCommand, parse_marked_command_text},
+    console,
     plugin::DriverSettings,
     real_input::RealInputBlocking,
     status::DriverStatus,
@@ -335,7 +336,7 @@ pub fn load_script_file(
     let from_arguments = match script_path_from_arguments(std::env::args().skip(1)) {
         Ok(path) => path,
         Err(problem) => {
-            fail_script_run(&[problem], &mut status, &mut exits);
+            fail_script_run(&[problem], None, &mut status, &mut exits);
             return;
         }
     };
@@ -345,16 +346,20 @@ pub fn load_script_file(
     let commands = match load_script_commands(&path) {
         Ok(commands) => commands,
         Err(problem) => {
-            fail_script_run(&[problem], &mut status, &mut exits);
+            fail_script_run(&[problem], Some(&path), &mut status, &mut exits);
             return;
         }
     };
     let problems = unknown_name_errors(&path, &commands, &checks, &targets);
     if !problems.is_empty() {
-        fail_script_run(&problems, &mut status, &mut exits);
+        fail_script_run(&problems, Some(&path), &mut status, &mut exits);
         return;
     }
     let source = path.display().to_string();
+    console::print_line(&console::header(
+        &console::file_name(&source),
+        commands.len(),
+    ));
     queue.enqueue_sourced_commands(sourced_script_commands(&source, commands));
     blocking.block_for_first_command();
     status.script_loaded = Some(source);
@@ -362,9 +367,15 @@ pub fn load_script_file(
 
 fn fail_script_run(
     problems: &[ScriptFileError],
+    path: Option<&Path>,
     status: &mut DriverStatus,
     exits: &mut MessageWriter<AppExit>,
 ) {
+    for problem in problems {
+        console::print_line(&console::problem_line(&problem.to_string()));
+    }
+    let file_name = path.map(|path| console::file_name(&path.display().to_string()));
+    console::print_line(&console::not_run_verdict(file_name.as_deref()));
     for problem in problems {
         status.record_error(format!(
             "{problem} (exiting with code {SCRIPT_NOT_RUN_EXIT_CODE})"
