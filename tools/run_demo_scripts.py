@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Runs every scripts/*.jsonl through the driver demo, one at a time.
+"""Runs every scripts/*.jsonl and scripts/*.drive through the driver demo, one at a time.
 
-A script whose name ends in `_fail.jsonl` must exit with code 1; every other script must exit
-with code 0. Prints a pass/fail table and exits non-zero if any script gives another code.
+A script whose name ends in `_fail.jsonl` or `_fail.drive` must exit with code 1; every other
+script must exit with code 0. Prints a pass/fail table and exits non-zero if any script gives
+another code.
 
-Usage: python tools/run_demo_scripts.py [script.jsonl ...]
+Usage: python tools/run_demo_scripts.py [script.jsonl|script.drive ...]
 """
 
 import subprocess
@@ -15,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def expected_exit_code(script: Path) -> int:
-    return 1 if script.name.endswith("_fail.jsonl") else 0
+    return 1 if script.stem.endswith("_fail") else 0
 
 
 def run_script(script: Path) -> int:
@@ -36,7 +37,8 @@ def main(arguments: list[str]) -> int:
     if arguments:
         scripts = [Path(argument).resolve() for argument in arguments]
     else:
-        scripts = sorted((PROJECT_ROOT / "scripts").glob("*.jsonl"))
+        scripts_folder = PROJECT_ROOT / "scripts"
+        scripts = sorted([*scripts_folder.glob("*.jsonl"), *scripts_folder.glob("*.drive")])
     if not scripts:
         print("no scripts found", file=sys.stderr)
         return 2

@@ -1,0 +1,55 @@
+key_down ShiftLeft	{"command":"key_down","key":"ShiftLeft"}
+key_up ShiftLeft	{"command":"key_up","key":"ShiftLeft"}
+key_tap Space hold_frames=3	{"command":"key_tap","key":"Space","hold_frames":3}
+type_text "Hero 1"	{"command":"type_text","text":"Hero 1"}
+mouse_move [10, 20]	{"command":"mouse_move","x":10,"y":20}
+mouse_down button=Right	{"command":"mouse_down","button":"Right"}
+mouse_up	{"command":"mouse_up"}
+click cell(column=3, row=5)	{"command":"click","at":{"target":"cell","column":3,"row":5}}
+drag [10, 20] [200, 20] frames=30 button=Right	{"command":"drag","from":[10,20],"to":[200,20],"button":"Right","frames":30}
+scroll 0 -3 unit=pixel	{"command":"scroll","x":0,"y":-3,"unit":"pixel"}
+touch started [5, 6] id=1	{"command":"touch","phase":"started","x":5,"y":6,"id":1}
+touch_drag [0, 0] [90, 90] frames=20	{"command":"touch_drag","from":[0,0],"to":[90,90],"frames":20}
+pinch 0.5	{"command":"pinch","delta":0.5}
+rotate -0.25	{"command":"rotate","delta":-0.25}
+pan 10 -4	{"command":"pan","x":10,"y":-4}
+double_tap	{"command":"double_tap"}
+gamepad_connect 0	{"command":"gamepad_connect","gamepad":0}
+gamepad_disconnect 0	{"command":"gamepad_disconnect","gamepad":0}
+gamepad_button 0 south 1.0	{"command":"gamepad_button","gamepad":0,"button":"south","value":1.0}
+gamepad_axis 0 left_stick_x -0.5	{"command":"gamepad_axis","gamepad":0,"axis":"left_stick_x","value":-0.5}
+wait_frames 120	{"command":"wait_frames","frames":120}
+wait_seconds 250ms	{"command":"wait_seconds","seconds":0.25}
+wait_until_drawn timeout_seconds=30s	{"command":"wait_until_drawn","timeout_seconds":30.0}
+wait_until GameState == Playing timeout_seconds=5s	{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5.0}
+screenshot shots/menu.png	{"command":"screenshot","path":"shots/menu.png"}
+window_minimize	{"command":"window_minimize"}
+window_restore	{"command":"window_restore"}
+focus false	{"command":"focus","focused":false}
+resize 800 600	{"command":"resize","width":800,"height":600}
+file_hover "my save.json"	{"command":"file_hover","path":"my save.json"}
+file_drop saves/a.json	{"command":"file_drop","path":"saves/a.json"}
+file_hover_cancel	{"command":"file_hover_cancel"}
+ime_enable	{"command":"ime_enable"}
+ime_preedit "ni" cursor=[0, 2]	{"command":"ime_preedit","text":"ni","cursor":[0,2]}
+ime_commit "你"	{"command":"ime_commit","text":"你"}
+ime_disable	{"command":"ime_disable"}
+clipboard_set "pasted text"	{"command":"clipboard_set","text":"pasted text"}
+clipboard_restore	{"command":"clipboard_restore"}
+real_input true	{"command":"real_input","blocked":true}
+release_all	{"command":"release_all"}
+quit	{"command":"quit"}
+set_seed 42	{"command":"set_seed","seed":42}
+time_pause	{"command":"time_pause"}
+time_resume	{"command":"time_resume"}
+time_speed 2.0	{"command":"time_speed","factor":2.0}
+time_fixed_step 16ms	{"command":"time_fixed_step","milliseconds":16.0}
+time_real	{"command":"time_real"}
+step_frames 120	{"command":"step_frames","frames":120}
+save_state saves/before_bug.ron	{"command":"save_state","path":"saves/before_bug.ron"}
+load_state saves/before_bug.ron	{"command":"load_state","path":"saves/before_bug.ron"}
+expect item_count(kind=Sword) == 2	{"command":"expect","check":"item_count","arguments":{"kind":"Sword"},"equals":2}
+remote world.mutate_resources params={"resource": "game::Score", "path": ".points", "value": 7}	{"command":"remote","method":"world.mutate_resources","params":{"resource":"game::Score","path":".points","value":7}}
+expect GameState == Playing	{"command":"expect","check":"GameState","equals":"Playing"}
+expect resource(type=Volume, path=".0") within 0.02 of 0.83	{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}
+expect component(entity=Player, type=Health, path=".current") >= 1	{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}

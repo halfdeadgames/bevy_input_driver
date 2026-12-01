@@ -15,6 +15,7 @@ use crate::{
     real_input::RealInputBlocking,
     status::DriverStatus,
     steps::DriverQueue,
+    text_script::parse_text_line,
 };
 
 /// BRP method that queues one command or an array of commands.
@@ -134,7 +135,23 @@ fn invalid_parameters_error(message: String) -> BrpError {
     }
 }
 
-/// Parses `drive/send` params: one command object, or an array of them. All or nothing.
+// One `drive/send` item: a JSON command object, or a string holding one `.drive` text line.
+fn parse_send_item(item: Value) -> Result<DriverCommand, String> {
+    match item {
+        // A client may send file lines with their line endings still attached.
+        Value::String(line) => match parse_text_line(line.trim_end_matches(['\r', '\n'])) {
+            Ok(Some(command)) => Ok(command),
+            Ok(None) => Err("the text line holds no command".to_owned()),
+            Err(problem) => Err(problem.to_string()),
+        },
+        other => parse_command_value(other).map_err(|problem| problem.to_string()),
+    }
+}
+
+/// Parses `drive/send` params: one command, or an array of them. All or nothing.
+///
+/// A command is a JSON command object or a string holding one `.drive` text line, such as
+/// `"key_tap Space"`. The two kinds can mix in one array.
 ///
 /// # Errors
 ///
@@ -142,22 +159,25 @@ fn invalid_parameters_error(message: String) -> BrpError {
 pub fn parse_send_parameters(parameters: Option<Value>) -> Result<Vec<DriverCommand>, BrpError> {
     match parameters {
         None | Some(Value::Null) => Err(invalid_parameters_error(
-            "drive/send needs params: a command object or an array of command objects".to_owned(),
+            "drive/send needs params: a command, or an array of commands, each a command object \
+             or a text line"
+                .to_owned(),
         )),
         Some(Value::Array(items)) => items
             .into_iter()
             .enumerate()
             .map(|(index, item)| {
-                parse_command_value(item).map_err(|problem| {
+                parse_send_item(item).map_err(|problem| {
                     invalid_parameters_error(format!("command {index}: {problem}"))
                 })
             })
             .collect(),
-        Some(single @ Value::Object(_)) => parse_command_value(single)
+        Some(single @ (Value::Object(_) | Value::String(_))) => parse_send_item(single)
             .map(|command| vec![command])
             .map_err(|problem| invalid_parameters_error(format!("command: {problem}"))),
         Some(other) => Err(invalid_parameters_error(format!(
-            "drive/send params must be an object or an array, got {other}"
+            "drive/send params must be a command object, a text line, or an array of them, got \
+             {other}"
         ))),
     }
 }
@@ -339,5 +359,72 @@ mod tests {
     fn rejects_missing_and_scalar_parameters() {
         assert!(parse_send_parameters(None).is_err());
         assert!(parse_send_parameters(Some(json!(5))).is_err());
+    }
+
+    #[test]
+    fn accepts_a_text_line_alone_or_mixed_with_objects() {
+        let one = parse_send_parameters(Some(json!("key_tap Space hold_frames=2")))
+            .expect("text line should parse");
+        assert_eq!(
+            one,
+            vec![
+                parse_command_value(
+                    json!({"command": "key_tap", "key": "Space", "hold_frames": 2})
+                )
+                .expect("json should parse")
+            ]
+        );
+        let mixed = parse_send_parameters(Some(json!([
+            "wait_seconds 250ms  # settle",
+            {"command": "quit"},
+            "expect hp >= 3"
+        ])))
+        .expect("mixed array should parse");
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0], DriverCommand::WaitSeconds { seconds: 0.25 });
+        assert_eq!(mixed[1], DriverCommand::Quit {});
+    }
+
+    #[test]
+    fn a_bad_text_line_names_its_index_and_column() {
+        let error = parse_send_parameters(Some(json!([{"command": "quit"}, "key_tapp Space"])))
+            .expect_err("bad text line should fail");
+        assert_eq!(error.code, error_codes::INVALID_PARAMS);
+        assert!(
+            error
+                .message
+                .starts_with("command 1: column 1: unknown command"),
+            "{}",
+            error.message
+        );
+        let single =
+            parse_send_parameters(Some(json!("quit now"))).expect_err("extra value should fail");
+        assert!(
+            single.message.starts_with("command: column"),
+            "{}",
+            single.message
+        );
+    }
+
+    #[test]
+    fn trailing_line_endings_on_a_text_item_are_ignored() {
+        let commands = parse_send_parameters(Some(json!(["quit\n", "release_all\r\n"])))
+            .expect("lines with endings should parse");
+        assert_eq!(
+            commands,
+            vec![DriverCommand::Quit {}, DriverCommand::ReleaseAll {}]
+        );
+    }
+
+    #[test]
+    fn a_blank_or_comment_text_line_is_not_a_command() {
+        for line in ["", "   ", "# note"] {
+            let error = parse_send_parameters(Some(json!([line]))).expect_err("no command");
+            assert!(
+                error.message.contains("holds no command"),
+                "{}",
+                error.message
+            );
+        }
     }
 }

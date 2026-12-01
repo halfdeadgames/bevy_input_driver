@@ -1,0 +1,21 @@
+# Self-checking test of the .drive text format for examples/driver_demo.rs. Run from the crate
+# folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_text.drive --seed 42
+# Expected: every check passes and the process exits with code 0. The button starts not green,
+# the click turns it green, and the drag moves the square from left 400, top 250 by (200, 80).
+wait_until_drawn
+expect button_is_green == false
+click [140, 80]
+expect button_is_green == true
+wait_seconds 100ms   # a duration; same as wait_seconds 0.1
+
+drag [450, 300] [650, 380] frames=12
+expect square_top_left == [600, 330]
+expect square_top_left within 2 of [601, 329.5]
+expect square_top_left != [400, 250]
+
+# The score starts at 0.
+expect demo_score >= 0
+expect demo_score < 1
+expect demo_score != 5
+quit

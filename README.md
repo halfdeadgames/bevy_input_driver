@@ -119,6 +119,25 @@ cargo run -- --input-script tests/smoke.jsonl
 
 A script with `expect` lines and a final `quit` is a self-checking test: the process exits with code 1 if any check failed, so a test runner only needs the exit code. Try `cargo run --example driver_demo -- --input-script scripts/demo_checks.jsonl` (exits 0) and `scripts/demo_checks_fail.jsonl` (exits 1).
 
+## Text scripts (`.drive`)
+
+A launch file whose name ends in `.drive` uses a plain text format instead of JSON. Each line is one command, written with less punctuation and with `#` comments. The command words are the JSON command names, the main values come next in a fixed order, and optional fields are `name=value` with the JSON field name.
+
+```text
+# tests/menu.drive
+wait_until_drawn timeout_seconds=30s
+click "New Game"                     # an entity by its Name
+click cell(column=3, row=5)          # a target your game registered
+key_tap Space hold_frames=3
+drag [10, 20] [200, 20] frames=30
+wait_seconds 250ms
+expect player_hp >= 3
+expect player_pos within 0.5 of [14, 3.25]
+quit
+```
+
+The file is parsed completely before anything runs. A bad line stops the run with exit code 2 and a message such as `script tests/menu.drive line 3 column 1: unknown command "key_tapp"; did you mean "key_tap"?`. `drive/send` also takes `.drive` lines as JSON strings, and `tools/drive.py send 'key_tap Space'` or `send-file tests/menu.drive` use that. Try `cargo run --example driver_demo -- --input-script scripts/demo_text.drive` (exits 0) and `scripts/demo_text_fail.drive` (exits 1). The full format is in `docs/script-format.md`.
+
 ## Blocking real input
 
 A real mouse resting over a newly shown window sends cursor positions that mix with injected ones, so the driver blocks real input while it is in control.

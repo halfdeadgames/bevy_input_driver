@@ -1,6 +1,6 @@
 # The `.drive` text script format (design spec)
 
-Status: design approved pending final review. There is no parser yet. This document adds a format and breaks nothing.
+Status: design approved. The parser exists (`src/text_script.rs`), `--input-script` picks it for `.drive` files, and `drive/send` accepts `.drive` text lines. This document adds a format and breaks nothing.
 
 ## 1. Goal and audience
 
@@ -15,6 +15,16 @@ It is for three readers:
 JSON Lines stays. It is the wire format for client tools (the `drive/*` BRP methods, the Rust and Python harnesses). The text format is only a nicer way to write the same commands. Every text line maps one to one onto the same `DriverCommand` enum, so there is one set of semantics and no behavior that exists in only one format.
 
 Files ending in `.drive` use the text format. Files ending in `.jsonl` stay JSON Lines. The launch flag `--input-script <path>` picks the parser from the extension.
+
+### Sending text over BRP
+
+`drive/send` takes `.drive` lines as strings, one command per string, mixed freely with JSON command objects in the same array:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"drive/send","params":["key_tap Space hold_frames=3",{"command":"quit"},"expect player_hp >= 3"]}
+```
+
+A string holds one line (a line break is an error, and a blank or comment-only string is an error since it holds no command). A parse error keeps the `command N: ...` form and adds the column, for example `command 1: column 1: unknown command "key_tapp"; did you mean "key_tap"?`. `tools/drive.py send 'key_tap Space'` passes an argument that does not start with `{` or `[` as such a string, and `tools/drive.py send-file script.drive` sends the file's non-blank, non-comment lines the same way and maps an error back to the file line.
 
 ## 2. Design decisions this spec follows
 
@@ -292,7 +302,7 @@ Rules:
 - `wait_until CHECK [COMPARISON]` takes exactly the same check and comparison forms, with the same rules and the same JSON keys. A bare `wait_until name` waits until the check returns any value.
 - The right-hand side of `==`, `!=`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
 
-Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. The text format adds the script line and its original text in front. Examples of what the status `errors` list would show:
+Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. The text format adds the script line and its original text in front. The parser already keeps each command's line number and original text (`ScriptCommand` in `src/script_file.rs`), but the `line N: ...` prefix below arrives with the later todo "Report per-line results with line numbers and stop-on-failure"; until then failure messages have no line prefix. Examples of what the status `errors` list will show:
 
 ```
 line 14: expect player_hp >= 3: expected at least 3, got 2
@@ -413,7 +423,7 @@ The JSON version loses the comments and the blank-line grouping, and needs about
 - Stop on first failed check. Scripts keep running and `quit` sets the exit code, as today.
 - Includes, imports, and macros. One file is one script.
 - Variables and arithmetic.
-- Sending `.drive` text over BRP. Clients keep using `drive/*` JSON. A later `drive/script` method that takes text is possible but not part of this spec.
+- A separate `drive/script` method that takes a whole script in one string. (`drive/send` with text lines is in scope; see "Sending text over BRP" in section 1.)
 - Changing the JSON format, except the comparison keys already being added.
 - Auto-converting between `.drive` and `.jsonl`. A converter tool is a possible later todo.
 

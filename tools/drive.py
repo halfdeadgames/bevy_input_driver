@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -18,8 +19,21 @@ class DriverUnreachable(Exception):
     """Raised when the game does not answer on the chosen port."""
 
 
-def call(port, method, parameters=None):
-    """Sends one JSON-RPC 2.0 request and returns the `result`, or exits 3 on a BRP error."""
+def report_script_line(error, origin):
+    """Maps a "command N: ..." error back to a line of the file the commands came from."""
+    path, source_lines = origin
+    found = re.match(r"command (\d+): (.*)", str(error.get("message", "")), re.DOTALL)
+    if found and int(found.group(1)) < len(source_lines):
+        line = source_lines[int(found.group(1))]
+        print(f"{path} line {line}: {found.group(2)}", file=sys.stderr)
+
+
+def call(port, method, parameters=None, origin=None):
+    """Sends one JSON-RPC 2.0 request and returns the `result`, or exits 3 on a BRP error.
+
+    `origin` is an optional (path, source_lines) pair that lets a "command N: ..." error name the
+    file line it came from.
+    """
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
     if parameters is not None:
         body["params"] = parameters
@@ -39,24 +53,37 @@ def call(port, method, parameters=None):
         ) from problem
     if "error" in reply:
         print(json.dumps(reply["error"], indent=2), file=sys.stderr)
+        if origin:
+            report_script_line(reply["error"], origin)
         sys.exit(EXIT_BRP_ERROR)
     return reply.get("result")
 
 
 def read_commands_from_file(path):
-    """Reads a JSON Lines file, skipping blank lines and lines starting with // or #."""
+    """Reads a script file and returns (commands, source_lines).
+
+    A `.drive` file gives its non-blank, non-comment lines as text strings, which the game
+    parses. Any other file is JSON Lines: blank lines and lines starting with // or # are skipped
+    and each remaining line is decoded. `source_lines[n]` is the file line of `commands[n]`.
+    """
+    is_text = path.lower().endswith(".drive")
     commands = []
-    with open(path, encoding="utf-8") as handle:
+    source_lines = []
+    with open(path, encoding="utf-8-sig") as handle:
         for number, raw_line in enumerate(handle, start=1):
             line = raw_line.strip()
-            if not line or line.startswith("//") or line.startswith("#"):
+            if not line or line.startswith("#") or (not is_text and line.startswith("//")):
                 continue
-            try:
-                commands.append(json.loads(line))
-            except json.JSONDecodeError as problem:
-                print(f"{path} line {number}: {problem}", file=sys.stderr)
-                sys.exit(EXIT_TIMEOUT)
-    return commands
+            if is_text:
+                commands.append(line)
+            else:
+                try:
+                    commands.append(json.loads(line))
+                except json.JSONDecodeError as problem:
+                    print(f"{path} line {number}: {problem}", file=sys.stderr)
+                    sys.exit(EXIT_TIMEOUT)
+            source_lines.append(number)
+    return commands, source_lines
 
 
 def wait_until_idle(port, timeout, game_was_reachable=False):
@@ -85,9 +112,9 @@ def wait_until_idle(port, timeout, game_was_reachable=False):
         time.sleep(POLL_SECONDS)
 
 
-def send_commands(arguments, commands):
+def send_commands(arguments, commands, origin=None):
     """Sends commands as one array, then optionally waits."""
-    print(json.dumps(call(arguments.port, "drive/send", commands), indent=2))
+    print(json.dumps(call(arguments.port, "drive/send", commands, origin), indent=2))
     if arguments.wait:
         finish_wait(arguments, game_was_reachable=True)
 
@@ -113,12 +140,17 @@ def build_parser():
     parser.add_argument("--port", type=int, default=15702)
     commands = parser.add_subparsers(dest="action", required=True)
 
-    send = commands.add_parser("send", help="send JSON commands")
-    send.add_argument("commands", nargs="+", help="a JSON command object or array")
+    send = commands.add_parser("send", help="send JSON commands or .drive text lines")
+    send.add_argument(
+        "commands",
+        nargs="+",
+        help="a JSON command object or array (starts with { or [), or one .drive text line "
+        "such as 'key_tap Space'",
+    )
     send.add_argument("--wait", action="store_true", help="wait until idle afterward")
     send.add_argument("--timeout", type=float, default=30.0)
 
-    send_file = commands.add_parser("send-file", help="send a JSON Lines file")
+    send_file = commands.add_parser("send-file", help="send a .jsonl or .drive file")
     send_file.add_argument("path")
     send_file.add_argument("--wait", action="store_true", help="wait until idle afterward")
     send_file.add_argument("--timeout", type=float, default=30.0)
@@ -132,9 +164,16 @@ def build_parser():
 
 
 def collect_send_commands(raw_arguments):
-    """Flattens each argument, an object or an array, into one command list."""
+    """Flattens each argument into one command list.
+
+    An argument starting with { or [ is JSON (an object or an array). Any other argument is one
+    .drive text line and goes through as a string for the game to parse.
+    """
     commands = []
     for raw in raw_arguments:
+        if not raw.lstrip().startswith(("{", "[")):
+            commands.append(raw)
+            continue
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as problem:
@@ -149,7 +188,8 @@ def run(arguments):
     if arguments.action == "send":
         send_commands(arguments, collect_send_commands(arguments.commands))
     elif arguments.action == "send-file":
-        send_commands(arguments, read_commands_from_file(arguments.path))
+        commands, source_lines = read_commands_from_file(arguments.path)
+        send_commands(arguments, commands, (arguments.path, source_lines))
     elif arguments.action == "status":
         print(json.dumps(call(arguments.port, "drive/status"), indent=2))
     elif arguments.action == "clear":

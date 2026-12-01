@@ -1,0 +1,14 @@
+# Deliberately failing test of the .drive text format for examples/driver_demo.rs. Run from the
+# crate folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_text_fail.drive --seed 42
+# Expected: four checks fail and the process exits with code 1. The script parses, so the exit
+# code comes from the failed checks, not from a parse error (which would be code 2).
+wait_until_drawn
+expect button_is_green == false
+expect button_is_green == true      # fails: a wrong == value, the button is not green yet
+click [140, 80]
+expect button_is_green == true
+expect no_such_check                # fails: an unknown check name
+expect demo_score >= 3              # fails: an ordering comparison, the score stays 0
+expect square_top_left within 1 of [410, 250]   # fails: too far from the square at (400, 250)
+quit

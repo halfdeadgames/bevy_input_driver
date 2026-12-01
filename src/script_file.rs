@@ -1,4 +1,5 @@
-//! Loading a JSON Lines command script named at launch.
+//! Loading a command script named at launch: JSON Lines, or the `.drive` text format for a path
+//! ending in `.drive`.
 
 use std::{
     fmt, fs, io,
@@ -13,6 +14,7 @@ use crate::{
     real_input::RealInputBlocking,
     status::DriverStatus,
     steps::DriverQueue,
+    text_script::{TextParseError, parse_text_line, strip_text_comment},
 };
 
 const SCRIPT_ARGUMENT: &str = "--input-script";
@@ -42,6 +44,15 @@ pub enum ScriptFileError {
         /// Parse failure.
         source: CommandParseError,
     },
+    /// A line of a `.drive` text script is not a valid command.
+    TextLine {
+        /// Script path.
+        path: PathBuf,
+        /// One-based line number.
+        line: usize,
+        /// Parse failure, with the column.
+        source: TextParseError,
+    },
 }
 
 impl fmt::Display for ScriptFileError {
@@ -60,6 +71,20 @@ impl fmt::Display for ScriptFileError {
             Self::Line { path, line, source } => {
                 write!(formatter, "script {} line {line}: {source}", path.display())
             }
+            Self::TextLine { path, line, source } => match source.column {
+                Some(column) => write!(
+                    formatter,
+                    "script {} line {line} column {column}: {}",
+                    path.display(),
+                    source.message
+                ),
+                None => write!(
+                    formatter,
+                    "script {} line {line}: {}",
+                    path.display(),
+                    source.message
+                ),
+            },
         }
     }
 }
@@ -90,13 +115,66 @@ pub fn script_path_from_arguments(
     Ok(None)
 }
 
-/// Parses script text: blank lines and lines starting with `//` or `#` are skipped, every other
-/// line is one command. Parses everything before returning anything.
+/// One command of a loaded script, with where it came from.
+///
+/// The line number and text let a later report point at the script line that failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptCommand {
+    /// One-based line number in the script file.
+    pub line: usize,
+    /// The command as written: the line without surrounding blanks and, in a `.drive` file,
+    /// without a trailing comment.
+    pub text: String,
+    /// The parsed command.
+    pub command: DriverCommand,
+}
+
+/// True when the path names a `.drive` text script, which uses the text format instead of JSON
+/// Lines.
+#[must_use]
+pub fn is_text_script(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("drive"))
+}
+
+/// Parses script text. A path ending in `.drive` holds the text format (one command per line,
+/// `#` comments); any other path holds JSON Lines (one JSON command per line, with `//` and `#`
+/// comment lines). Blank lines are skipped in both. Parses everything before returning anything.
 ///
 /// # Errors
 ///
-/// Returns [`ScriptFileError::Line`] naming the first bad line.
-pub fn parse_script_text(path: &Path, text: &str) -> Result<Vec<DriverCommand>, ScriptFileError> {
+/// Returns [`ScriptFileError::Line`] (JSON Lines) or [`ScriptFileError::TextLine`] (text) naming
+/// the first bad line.
+pub fn parse_script_text(path: &Path, text: &str) -> Result<Vec<ScriptCommand>, ScriptFileError> {
+    // Some editors save a UTF-8 byte order mark; it is not part of the first line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if is_text_script(path) {
+        parse_text_script(path, text)
+    } else {
+        parse_json_lines_script(path, text)
+    }
+}
+
+fn parse_text_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>, ScriptFileError> {
+    let mut commands = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let parsed = parse_text_line(line).map_err(|source| ScriptFileError::TextLine {
+            path: path.to_path_buf(),
+            line: index + 1,
+            source,
+        })?;
+        if let Some(command) = parsed {
+            commands.push(ScriptCommand {
+                line: index + 1,
+                text: strip_text_comment(line).trim().to_owned(),
+                command,
+            });
+        }
+    }
+    Ok(commands)
+}
+
+fn parse_json_lines_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>, ScriptFileError> {
     let mut commands = Vec::new();
     for (index, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
@@ -108,12 +186,16 @@ pub fn parse_script_text(path: &Path, text: &str) -> Result<Vec<DriverCommand>, 
             line: index + 1,
             source,
         })?;
-        commands.push(command);
+        commands.push(ScriptCommand {
+            line: index + 1,
+            text: line.to_owned(),
+            command,
+        });
     }
     Ok(commands)
 }
 
-fn load_script_commands(path: &Path) -> Result<Vec<DriverCommand>, ScriptFileError> {
+fn load_script_commands(path: &Path) -> Result<Vec<ScriptCommand>, ScriptFileError> {
     let text = fs::read_to_string(path).map_err(|source| ScriptFileError::Read {
         path: path.to_path_buf(),
         source,
@@ -145,7 +227,11 @@ pub fn load_script_file(
     };
     match load_script_commands(&path) {
         Ok(commands) => {
-            queue.enqueue_commands(&commands);
+            queue.enqueue_commands(
+                commands
+                    .iter()
+                    .map(|script_command| &script_command.command),
+            );
             blocking.block_for_first_command();
             status.script_loaded = Some(path.display().to_string());
         }
@@ -265,9 +351,87 @@ mod tests {
             "// header\n\n# note\n{\"command\":\"quit\"}\n   \n{\"command\":\"release_all\"}\n";
         let commands = parse_script_text(Path::new("t.jsonl"), text).expect("script should parse");
         assert_eq!(
-            commands,
-            vec![DriverCommand::Quit {}, DriverCommand::ReleaseAll {}]
+            commands
+                .iter()
+                .map(|script_command| (script_command.line, script_command.command.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (4, DriverCommand::Quit {}),
+                (6, DriverCommand::ReleaseAll {})
+            ]
         );
+        assert_eq!(commands[0].text, "{\"command\":\"quit\"}");
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_ignored_in_both_formats() {
+        let text = parse_script_text(Path::new("t.drive"), "\u{feff}quit\n").expect("drive");
+        assert_eq!(text[0].command, DriverCommand::Quit {});
+        let json = parse_script_text(Path::new("t.jsonl"), "\u{feff}{\"command\":\"quit\"}\n")
+            .expect("jsonl");
+        assert_eq!(json[0].command, DriverCommand::Quit {});
+    }
+
+    #[test]
+    fn drive_files_use_the_text_format_and_keep_lines_and_text() {
+        let text = "# header\n\nkey_tap Space hold_frames=2   # tap\r\n  quit\n";
+        let commands =
+            parse_script_text(Path::new("t.drive"), text).expect("text script should parse");
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].line, 3);
+        assert_eq!(commands[0].text, "key_tap Space hold_frames=2");
+        assert_eq!(commands[1].line, 4);
+        assert_eq!(commands[1].text, "quit");
+        assert_eq!(commands[1].command, DriverCommand::Quit {});
+    }
+
+    #[test]
+    fn drive_files_do_not_accept_slash_comments_and_jsonl_files_do_not_accept_text() {
+        assert!(parse_script_text(Path::new("t.drive"), "// note\n").is_err());
+        assert!(parse_script_text(Path::new("t.jsonl"), "quit\n").is_err());
+        assert!(parse_script_text(Path::new("t.DRIVE"), "quit\n").is_ok());
+    }
+
+    #[test]
+    fn text_errors_name_file_line_and_column() {
+        let text = "quit\nkey_tapp Space\n";
+        let message = parse_script_text(Path::new("tests/menu.drive"), text)
+            .expect_err("bad line should fail")
+            .to_string();
+        assert_eq!(
+            message,
+            "script tests/menu.drive line 2 column 1: unknown command \"key_tapp\"; did you mean \
+             \"key_tap\"?"
+        );
+    }
+
+    #[test]
+    fn a_whole_line_text_error_omits_the_column() {
+        let error = ScriptFileError::TextLine {
+            path: PathBuf::from("a.drive"),
+            line: 5,
+            source: TextParseError {
+                column: None,
+                message: "bad".to_owned(),
+            },
+        };
+        assert_eq!(error.to_string(), "script a.drive line 5: bad");
+    }
+
+    #[test]
+    fn a_drive_script_with_a_bad_line_exits_with_the_script_not_run_code() {
+        let script_path = std::env::temp_dir().join(format!(
+            "bevy_input_driver_bad_line_{}.drive",
+            std::process::id()
+        ));
+        fs::write(&script_path, "quit\nbogus\n").expect("temp script should write");
+        let world = run_loader_with_plugin_script(script_path.clone());
+        let _ = fs::remove_file(&script_path);
+        assert_eq!(
+            written_exits(&world),
+            vec![AppExit::from_code(SCRIPT_NOT_RUN_EXIT_CODE)]
+        );
+        assert_eq!(world.resource::<DriverQueue>().step_count(), 0);
     }
 
     #[test]

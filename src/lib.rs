@@ -39,6 +39,10 @@
 //! point inside a UI node. A game that registers its own target called `name` replaces the
 //! built-in one. The default `ui` feature enables UI nodes and `fraction`.
 //!
+//! A launch script whose path ends in `.drive` uses the text format instead of JSON Lines, for
+//! example `key_tap Space hold_frames=3` and `expect player_hp >= 3`. See
+//! [`text_script`] and `docs/script-format.md`. `drive/send` also takes `.drive` lines as strings.
+//!
 //! A script can call any BRP method the game serves with `{"command":"remote","method":"name",
 //! "params":<optional>}`, for example `world.mutate_resources` to set up state. Methods starting
 //! with `drive/` are refused when the command is parsed. An unknown or watching method, or one
@@ -69,6 +73,7 @@ pub mod state_handlers;
 pub mod status;
 pub mod steps;
 pub mod targets;
+pub mod text_script;
 pub mod time_control;
 pub mod window_control;
 
@@ -84,3 +89,4 @@ pub use state_handlers::{DriverStateHandlers, InputDriverAppExt};
 pub use status::DriverStatus;
 pub use steps::{DriverQueue, DriverStep};
 pub use targets::{DriverTargets, IntoDriverTarget, TargetError, TargetOutput};
+pub use text_script::{TextParseError, parse_text_line};
