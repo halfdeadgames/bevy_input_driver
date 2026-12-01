@@ -1,0 +1,28 @@
+# Menu regression for examples/ui_menu.rs: Start button and volume slider. Run from the crate
+# folder:
+#   cargo run --example ui_menu -- --input-script examples/ui_menu.drive
+# Expected: every line passes and the process exits with code 0.
+
+set_seed 42
+wait_until_drawn timeout_seconds=30s
+
+# Nodes are found by Name. The game registers no targets.
+expect component(entity="Volume Slider", type=Node)
+expect resource(type=Volume, path=".0") == 0.5
+
+# Drag the handle 100 logical pixels right. The thumb travels 280 px (track 300 minus handle 20),
+# so the value moves 100 / 280 = 0.357, from 0.5 to 0.857.
+drag "Volume Handle" by=[100, 0]
+expect resource(type=Volume, path=".0") within 0.02 of 0.857
+screenshot target/drive/ui_menu_volume_after_drag.png region="Volume Slider" padding=8
+
+# Drag from the slider's center to its left end, by name and fraction.
+drag {"target":"name","name":"Volume Slider","fraction":[0.5,0.5]} {"target":"name","name":"Volume Slider","fraction":[0.0,0.5]}
+expect resource(type=Volume, path=".0") within 0.02 of 0.0
+
+click "Start"
+wait_until GameState == Playing timeout_seconds=2s
+expect exists(name="Menu Root") == false
+screenshot target/drive/ui_menu_playing.png
+
+quit
