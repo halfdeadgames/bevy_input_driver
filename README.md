@@ -49,7 +49,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `mouse_move` | `{"command":"mouse_move","x":100,"y":80}` or `{"command":"mouse_move","at":{"target":"cell","column":3,"row":5}}` |
 | `mouse_down` / `mouse_up` | `{"command":"mouse_down","button":"Right"}` |
 | `click` | `{"command":"click","x":140,"y":80}` (moves first when `x` and `y` or `at` are given) |
-| `drag` | `{"command":"drag","from":[450,300],"to":[200,300],"frames":10}` (`from` and `to` can each be a target object; give `"by":[200,0]`, an offset in logical pixels that may be negative, instead of `to` to end at `from` plus the offset) |
+| `drag` | `{"command":"drag","from":[450,300],"to":[200,300],"frames":10}` (`from` and `to` can each be a target object; or give `"by":[200,0]` instead of `to` to end at `from` plus that offset, in logical pixels; negative values are allowed) |
 | `scroll` | `{"command":"scroll","y":-3,"unit":"line"}` (`line` or `pixel`) |
 | `touch` | `{"command":"touch","phase":"started","x":50,"y":60,"id":0}` (`started`, `moved`, `ended`, `canceled`) |
 | `touch_drag` | `{"command":"touch_drag","from":[0,0],"to":[100,100],"id":0,"frames":10}` (takes `by` instead of `to`, like `drag`) |
@@ -362,10 +362,10 @@ The driver registers one check itself, `hovered_entities`. It reads bevy_picking
 
 `log "player ended at {player_position}"` writes a note that a test run can show afterwards. It ends the frame first, like `expect`, then reads each named check, writes an `info!` line such as `input driver log: scripts/x.drive:17: player ended at [13.12,3.25]`, and adds `{"id","source","line","text"}` to the `notes` list in `drive/status` (the latest 50, oldest first; `drive/clear` leaves it alone).
 
-- The braces hold the name of a check that takes no arguments, nothing else. `{{` and `}}` write a literal brace; an unclosed `{` or a lone `}` is a parse error.
+- Each pair of braces holds only the name of a check that takes no arguments. `{{` and `}}` write a literal brace; an unclosed `{` or a lone `}` is a parse error.
 - A string value is written without quotes, anything else as compact JSON.
 - Reading a check for a note is not an `expect`: it adds nothing to `checks` and never counts in `checks_failed`.
-- A name that no check has fails the command, with the same message as an unknown check in `expect`, and counts in `logs_failed`, so `quit` exits with code 1. The failed command writes no `notes` entry, so values from other placeholders on that line are not kept. A check that exists but returns an error right now is written inline as `{player_position: error: <message>}`, and the command passes.
+- A name that matches no registered check fails the command, with the same message as an unknown check in `expect`, and counts in `logs_failed`, so `quit` exits with code 1. The failed command writes no `notes` entry, so values from other placeholders on that line are not kept. A check that exists but returns an error when the log reads it is written inline as `{player_position: error: <message>}`, and the command passes.
 
 ## Targets
 
