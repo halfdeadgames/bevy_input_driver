@@ -311,15 +311,17 @@ pub fn queue_check_wait_evaluation(commands: &mut Commands, evaluation: CheckEva
     });
 }
 
-/// The exit a `quit` produces: an error exit when any check, target, or remote call has failed,
-/// else success.
+/// The exit a `quit` produces: an error exit when any check, target, remote call, or
+/// `wait_until_drawn` has failed, else success.
 #[must_use]
 pub fn exit_for_failures(
     checks_failed: u64,
     targets_failed: u64,
     remote_calls_failed: u64,
+    drawn_waits_failed: u64,
 ) -> AppExit {
-    if checks_failed > 0 || targets_failed > 0 || remote_calls_failed > 0 {
+    if checks_failed > 0 || targets_failed > 0 || remote_calls_failed > 0 || drawn_waits_failed > 0
+    {
         AppExit::error()
     } else {
         AppExit::Success
@@ -335,6 +337,7 @@ pub fn queue_quit(commands: &mut Commands) {
             status.checks_failed,
             status.targets_failed,
             status.remote_calls_failed,
+            status.drawn_waits_failed,
         );
         world.resource_mut::<Messages<AppExit>>().write(exit);
     });
@@ -1116,11 +1119,24 @@ mod tests {
 
     #[test]
     fn failed_checks_targets_or_remote_calls_choose_the_error_exit() {
-        assert_eq!(exit_for_failures(0, 0, 0), AppExit::Success);
-        assert_eq!(exit_for_failures(1, 0, 0), AppExit::error());
-        assert_eq!(exit_for_failures(u64::MAX, 0, 0), AppExit::error());
-        assert_eq!(exit_for_failures(0, 1, 0), AppExit::error());
-        assert_eq!(exit_for_failures(0, 0, 1), AppExit::error());
+        assert_eq!(exit_for_failures(0, 0, 0, 0), AppExit::Success);
+        assert_eq!(exit_for_failures(1, 0, 0, 0), AppExit::error());
+        assert_eq!(exit_for_failures(u64::MAX, 0, 0, 0), AppExit::error());
+        assert_eq!(exit_for_failures(0, 1, 0, 0), AppExit::error());
+        assert_eq!(exit_for_failures(0, 0, 1, 0), AppExit::error());
+        assert_eq!(exit_for_failures(0, 0, 0, 1), AppExit::error());
+    }
+
+    #[test]
+    fn quit_exits_with_an_error_when_only_a_drawn_wait_failed() {
+        let mut world = world_with_checks();
+        world.init_resource::<Messages<AppExit>>();
+        world.resource_mut::<DriverStatus>().drawn_waits_failed = 1;
+        queue_quit(&mut world.commands());
+        world.flush();
+        let messages = world.resource::<Messages<AppExit>>();
+        let exits: Vec<AppExit> = messages.get_cursor().read(messages).cloned().collect();
+        assert_eq!(exits, vec![AppExit::error()]);
     }
 
     #[test]

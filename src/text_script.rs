@@ -16,7 +16,7 @@ use std::fmt;
 
 use serde_json::{Map, Number, Value};
 
-use crate::commands::{DriverCommand, parse_command_value};
+use crate::commands::{DriverCommand, ParsedCommand, parse_command_value};
 
 const COMMENT_START: char = '#';
 const COMPARISON_CHARACTERS: &str = "=!<>";
@@ -25,6 +25,7 @@ const BARE_WORD_EXTRAS: &str = "_-./:\\";
 const POSITION_FIELD: &str = "at";
 const WITHIN_WORD: &str = "within";
 const OF_WORD: &str = "of";
+const ALWAYS_WORD: &str = "always";
 const INVALID_STRING: &str = "invalid quoted string: the escapes are \\\" \\\\ \\/ \\b \\f \\n \\r \\t \
                               and \\uXXXX, and a raw tab or control character must be escaped";
 
@@ -397,6 +398,11 @@ static COMMANDS: &[CommandSpec] = &[
         name: "quit",
         fields: &[],
         positional: 0,
+    },
+    CommandSpec {
+        name: "on_failure",
+        fields: &[required("action", Kind::Text).hinted("stop or continue")],
+        positional: 1,
     },
     CommandSpec {
         name: "set_seed",
@@ -1549,13 +1555,33 @@ pub fn strip_text_comment(line: &str) -> &str {
 /// holds only a comment.
 ///
 /// The line goes through the same validation as a JSON command, so defaults and value messages
-/// match.
+/// match. A leading `always` word is refused, because a bare command has nowhere to keep it:
+/// only a script file or `drive/send` keeps it.
 ///
 /// # Errors
 ///
 /// Returns [`TextParseError`] with the one-based column of the problem for a syntax error, an
-/// unknown command or field, a wrong value type, or a value the JSON rules reject.
+/// unknown command or field, a wrong value type, or a value the JSON rules reject, and for a
+/// line marked `always`.
 pub fn parse_text_line(line: &str) -> Result<Option<DriverCommand>, TextParseError> {
+    match parse_marked_text_line(line)? {
+        Some(ParsedCommand { always: true, .. }) => Err(TextParseError {
+            column: None,
+            message: "`always` is only kept in a script file or drive/send, not by this parser"
+                .to_owned(),
+        }),
+        parsed => Ok(parsed.map(|marked| marked.command)),
+    }
+}
+
+/// Parses one `.drive` text line like [`parse_text_line`], and also reads the `always` word that
+/// may come before the command name, as in `always screenshot out/after.png`.
+///
+/// # Errors
+///
+/// Returns [`TextParseError`] under the same conditions as [`parse_text_line`], and for `always`
+/// with no command after it or followed by a second `always`.
+pub(crate) fn parse_marked_text_line(line: &str) -> Result<Option<ParsedCommand>, TextParseError> {
     if line.contains(['\n', '\r']) {
         return Err(TextParseError {
             column: None,
@@ -1568,6 +1594,23 @@ pub fn parse_text_line(line: &str) -> Result<Option<DriverCommand>, TextParseErr
     }
     let mut cursor = Cursor::new(content);
     cursor.skip_blanks();
+    let always = cursor.peek_atom() == ALWAYS_WORD;
+    if always {
+        cursor.read_atom();
+        cursor.skip_blanks();
+        if cursor.peek().is_none() {
+            return Err(fail(
+                cursor.end_column(),
+                "always needs a command after it, such as always screenshot out/after.png",
+            ));
+        }
+        if cursor.peek_atom() == ALWAYS_WORD {
+            return Err(fail(
+                cursor.column(),
+                "always takes one command; found a second \"always\" here",
+            ));
+        }
+    }
     cursor.command_column = cursor.column();
     let command_column = cursor.command_column;
     let spec = read_command_spec(&mut cursor)?;
@@ -1579,14 +1622,14 @@ pub fn parse_text_line(line: &str) -> Result<Option<DriverCommand>, TextParseErr
     }
     parser.require_fields()?;
     parse_command_value(Value::Object(parser.object))
-        .map(Some)
+        .map(|command| Some(ParsedCommand { command, always }))
         .map_err(|problem| fail(command_column, problem.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::parse_command_text;
+    use crate::commands::{parse_command_text, parse_marked_command_text};
 
     const EXAMPLES: &str = include_str!("../tests/data/script_format_examples.tsv");
 
@@ -1611,8 +1654,11 @@ mod tests {
         let mut count = 0;
         for row in EXAMPLES.lines().filter(|row| !row.trim().is_empty()) {
             let (text, json) = row.split_once('\t').expect("row should hold a tab");
-            let from_json = parse_command_text(json).expect("example JSON should parse");
-            assert_eq!(parse(text), from_json, "{text}");
+            let from_json = parse_marked_command_text(json).expect("example JSON should parse");
+            let from_text = parse_marked_text_line(text)
+                .expect("example line should parse")
+                .expect("example line should hold a command");
+            assert_eq!(from_text, from_json, "{text}");
             count += 1;
         }
         assert!(count >= 50, "only {count} examples");
@@ -1629,6 +1675,63 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn the_always_word_marks_a_command_and_is_not_a_command() {
+        let marked = parse_marked_text_line("always screenshot out/after.png")
+            .expect("line should parse")
+            .expect("line should hold a command");
+        assert!(marked.always);
+        assert_eq!(
+            marked.command,
+            parse("screenshot out/after.png"),
+            "the marker does not change the command"
+        );
+        let plain = parse_marked_text_line("quit")
+            .expect("line should parse")
+            .expect("line should hold a command");
+        assert!(!plain.always);
+        assert!(parse_error("always quit").message.contains("`always`"));
+        assert!(COMMANDS.iter().all(|spec| spec.name != ALWAYS_WORD));
+    }
+
+    #[test]
+    fn always_alone_and_always_always_are_refused_with_columns() {
+        assert_eq!(
+            parse_marked_text_line("always").expect_err("always alone"),
+            TextParseError {
+                column: Some(7),
+                message:
+                    "always needs a command after it, such as always screenshot out/after.png"
+                        .to_owned()
+            }
+        );
+        assert_eq!(
+            parse_marked_text_line("always always quit").expect_err("always twice"),
+            TextParseError {
+                column: Some(8),
+                message: "always takes one command; found a second \"always\" here".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn errors_after_always_point_at_the_command_columns() {
+        let error = parse_marked_text_line("always key_tapp Space").expect_err("typo");
+        assert_eq!(error.column, Some(8));
+        assert!(error.message.contains("unknown command"), "{error}");
+    }
+
+    #[test]
+    fn on_failure_takes_stop_or_continue() {
+        assert_eq!(
+            parse("on_failure continue"),
+            parse_command_text(r#"{"command":"on_failure","action":"continue"}"#)
+                .expect("JSON should parse")
+        );
+        assert!(parse_text_line("on_failure").is_err());
+        assert!(parse_text_line("on_failure sometimes").is_err());
     }
 
     #[test]

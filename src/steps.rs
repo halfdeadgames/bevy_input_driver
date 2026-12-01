@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::iter::repeat_n;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bevy::{
@@ -19,7 +20,9 @@ use serde_json::Value;
 use crate::{
     checks::{CheckResult, truncate_message},
     clipboard_injection::ClipboardAction,
-    commands::{DriverCommand, PointerPosition, RegionSource, ScrollUnit, TouchCommandPhase},
+    commands::{
+        DriverCommand, FailureMode, PointerPosition, RegionSource, ScrollUnit, TouchCommandPhase,
+    },
     comparison::Comparison,
     gamepad_injection::{GamepadAction, GamepadSlot},
     injection::{FileDragAction, ImeAction},
@@ -260,6 +263,71 @@ pub enum DriverStep {
     BeginSteppedFrames,
     /// Pause game time again at the end of a `step_frames` command.
     EndSteppedFrames,
+    /// The steps up to the matching [`DriverStep::EndCommand`] belong to this command, so a
+    /// failure while they run is reported against it.
+    #[doc(hidden)]
+    BeginCommand(Arc<CommandOrigin>),
+    /// The current command has run its last step. It counts as ok unless a failure was reported.
+    #[doc(hidden)]
+    EndCommand,
+    /// Choose what a failure does from here on.
+    #[doc(hidden)]
+    OnFailure(FailureMode),
+}
+
+impl DriverStep {
+    fn is_command_marker(&self) -> bool {
+        matches!(self, Self::BeginCommand(_) | Self::EndCommand)
+    }
+}
+
+/// Where a queued command came from, kept so a failure can name the script line.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOrigin {
+    /// Process-wide number of the command, counting from 1.
+    pub id: u64,
+    /// The script path as given on the command line, or `drive/send`.
+    pub source: String,
+    /// One-based line in the script file, or none for `drive/send`.
+    pub line: Option<usize>,
+    /// The command as written: the script line without comment and surrounding blanks, the text
+    /// line of a `drive/send` string item, or the compact JSON of an object item.
+    pub text: String,
+    /// True when the command still runs after a failure that stops the queue.
+    pub always: bool,
+}
+
+impl CommandOrigin {
+    /// Where the command is: `<path>:<line>` for a script, `command <id>` for `drive/send`.
+    #[must_use]
+    pub fn location(&self) -> String {
+        match self.line {
+            Some(line) => format!("{}:{line}", self.source),
+            None => format!("command {}", self.id),
+        }
+    }
+
+    /// The start of every failure message: the location, then the original text.
+    #[must_use]
+    pub fn prefix(&self) -> String {
+        format!("{}: {}", self.location(), self.text)
+    }
+}
+
+/// A command to queue, with where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SourcedCommand {
+    /// The script path as given on the command line, or `drive/send`.
+    pub source: String,
+    /// One-based line in the script file, or none for `drive/send`.
+    pub line: Option<usize>,
+    /// The command as written.
+    pub text: String,
+    /// True when the command still runs after a failure that stops the queue.
+    pub always: bool,
+    /// The parsed command.
+    pub command: DriverCommand,
 }
 
 fn then_end_frame(step: DriverStep) -> Vec<DriverStep> {
@@ -538,6 +606,7 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
         }
         DriverCommand::ReleaseAll {} => then_end_frame(DriverStep::ReleaseAll),
         DriverCommand::Quit {} => then_end_frame(DriverStep::Quit),
+        DriverCommand::OnFailure { action } => then_end_frame(DriverStep::OnFailure(*action)),
         DriverCommand::SetSeed { seed } => then_end_frame(DriverStep::SetSeed(*seed)),
         DriverCommand::TimePause {} => time_steps(TimeControlAction::Pause),
         DriverCommand::TimeResume {} => time_steps(TimeControlAction::Resume),
@@ -616,6 +685,23 @@ struct PendingWait {
     drawn_start_render_frame: u32,
     drawn_settle_frames: u32,
     check: Option<CheckWait>,
+    quit_deadline: Option<Instant>,
+}
+
+/// The longest a `quit` waits for pending screenshots before it exits anyway.
+const QUIT_SCREENSHOT_WAIT: Duration = Duration::from_secs(5);
+
+/// How a `quit` stands after one more frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuitWaitProgress {
+    /// No `quit` is waiting.
+    NotWaiting,
+    /// Screenshots are still being written and the cap has not passed.
+    StillWaiting,
+    /// No screenshot is pending, so the app can exit.
+    Ready,
+    /// The cap passed with screenshots still pending.
+    TimedOut,
 }
 
 /// One evaluation of a `wait_until` check, for the executor to queue as a world command.
@@ -737,9 +823,106 @@ pub struct DriverQueue {
     stepping_frames: bool,
     generation: u64,
     resolution_in_flight: bool,
+    last_command_id: u64,
+    // Set once a stop involved a launch script. Every later stop appends the `quit` again,
+    // because a stop drops the steps of the run's earlier `quit`.
+    quit_pending: bool,
 }
 
 impl DriverQueue {
+    /// Starts a `quit` that waits for pending screenshots, giving up after 5 seconds from `now`.
+    pub(crate) fn begin_quit_wait(&mut self, now: Instant) {
+        self.wait.quit_deadline = Some(now.checked_add(QUIT_SCREENSHOT_WAIT).unwrap_or(now));
+    }
+
+    /// Checks an active `quit` wait against whether screenshots are still pending.
+    pub(crate) fn poll_quit_wait(
+        &mut self,
+        now: Instant,
+        screenshots_pending: bool,
+    ) -> QuitWaitProgress {
+        let Some(deadline) = self.wait.quit_deadline else {
+            return QuitWaitProgress::NotWaiting;
+        };
+        if screenshots_pending && now < deadline {
+            return QuitWaitProgress::StillWaiting;
+        }
+        self.wait.quit_deadline = None;
+        if screenshots_pending {
+            QuitWaitProgress::TimedOut
+        } else {
+            QuitWaitProgress::Ready
+        }
+    }
+
+    /// Appends the expansion of every command, each between a begin and an end marker that carry
+    /// where the command came from, and returns the new commands' ids in order.
+    pub(crate) fn enqueue_sourced_commands(
+        &mut self,
+        commands: impl IntoIterator<Item = SourcedCommand>,
+    ) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for sourced in commands {
+            self.last_command_id += 1;
+            ids.push(self.last_command_id);
+            let origin = Arc::new(CommandOrigin {
+                id: self.last_command_id,
+                source: sourced.source,
+                line: sourced.line,
+                text: sourced.text,
+                always: sourced.always,
+            });
+            self.steps.push_back(DriverStep::BeginCommand(origin));
+            self.steps.extend(expand_command(&sourced.command));
+            self.steps.push_back(DriverStep::EndCommand);
+        }
+        ids
+    }
+
+    /// Drops every queued command that is not marked `always`, including what is left of the
+    /// failed command, and returns the dropped commands in order. Everything the driver holds is
+    /// released first, as `clear_and_release_all` does, and the commands marked `always` run after
+    /// that. When the failed command, or any command the stop drops or keeps, came from a launch
+    /// script, a `quit` ends the queue so the run exits by itself, and every later stop appends
+    /// it again.
+    pub(crate) fn stop_after_failure(
+        &mut self,
+        failed_from_script: bool,
+    ) -> Vec<Arc<CommandOrigin>> {
+        self.quit_pending |= failed_from_script;
+        let was_stepping_frames = std::mem::take(&mut self.stepping_frames);
+        let queued = std::mem::take(&mut self.steps);
+        self.generation = self.generation.wrapping_add(1);
+        self.wait = PendingWait::default();
+        self.steps.push_back(DriverStep::ReleaseAll);
+        if was_stepping_frames {
+            self.steps
+                .push_back(DriverStep::Time(TimeControlAction::Pause));
+        }
+        self.steps.push_back(DriverStep::EndFrame);
+        let mut skipped = Vec::new();
+        // Steps before the first begin marker are the rest of the failed command.
+        let mut keeping = false;
+        for step in queued {
+            if let DriverStep::BeginCommand(origin) = &step {
+                self.quit_pending |= origin.line.is_some();
+                keeping = origin.always;
+                if !keeping {
+                    skipped.push(Arc::clone(origin));
+                }
+            }
+            if keeping {
+                self.steps.push_back(step);
+            }
+        }
+        if self.quit_pending {
+            // The quit always comes last, and only once.
+            self.steps.retain(|step| *step != DriverStep::Quit);
+            self.steps.extend(then_end_frame(DriverStep::Quit));
+        }
+        skipped
+    }
+
     /// Records that a target resolution was queued and has not run yet, so the queue is not idle
     /// even though the command's steps are not queued yet.
     pub fn begin_target_resolution(&mut self) {
@@ -782,6 +965,7 @@ impl DriverQueue {
         self.steps.clear();
         self.generation = self.generation.wrapping_add(1);
         self.wait = PendingWait::default();
+        self.quit_pending = false;
         self.steps.push_back(DriverStep::ReleaseAll);
         if was_stepping_frames {
             self.steps
@@ -795,10 +979,13 @@ impl DriverQueue {
         self.stepping_frames = stepping_frames;
     }
 
-    /// Number of steps not yet run.
+    /// Number of steps not yet run. The markers that carry a command's origin do not count.
     #[must_use]
     pub fn step_count(&self) -> usize {
-        self.steps.len()
+        self.steps
+            .iter()
+            .filter(|step| !step.is_command_marker())
+            .count()
     }
 
     /// True when no step is pending, no target resolution is in flight, and no wait is active.
@@ -810,6 +997,7 @@ impl DriverQueue {
             && self.wait.until.is_none()
             && self.wait.drawn_deadline.is_none()
             && self.wait.check.is_none()
+            && self.wait.quit_deadline.is_none()
     }
 
     /// Removes and returns the next step.
@@ -1549,6 +1737,21 @@ mod tests {
             CheckWaitProgress::StillWaiting
         );
         assert_ne!(newer.generation, evaluation.generation);
+    }
+
+    #[test]
+    fn a_quit_wait_ends_when_screenshots_finish_or_after_five_seconds() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        assert_eq!(queue.poll_quit_wait(start, true), QuitWaitProgress::NotWaiting);
+        queue.begin_quit_wait(start);
+        assert!(!queue.is_idle());
+        assert_eq!(queue.poll_quit_wait(start, true), QuitWaitProgress::StillWaiting);
+        assert_eq!(queue.poll_quit_wait(start, false), QuitWaitProgress::Ready);
+        queue.begin_quit_wait(start);
+        let later = start + Duration::from_secs(6);
+        assert_eq!(queue.poll_quit_wait(later, true), QuitWaitProgress::TimedOut);
+        assert!(queue.is_idle());
     }
 
     #[test]

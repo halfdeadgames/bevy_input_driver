@@ -370,7 +370,7 @@ mod tests {
         status.synchronize_with_queue(&queue);
         assert_eq!(status.remote_calls_failed, 1);
         assert_eq!(
-            crate::checks::exit_for_failures(0, 0, status.remote_calls_failed),
+            crate::checks::exit_for_failures(0, 0, status.remote_calls_failed, 0),
             AppExit::error()
         );
     }

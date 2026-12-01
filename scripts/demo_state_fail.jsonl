@@ -2,6 +2,8 @@
 // Run from the crate folder:
 //   cargo run --example driver_demo -- --input-script scripts/demo_state_fail.jsonl --seed 42
 // Expected: four errors appear and the process exits with code 1.
+// Continue mode, so one run reports all four errors instead of stopping at the first.
+{"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 // Wrong state value: the demo starts Idle, so this reports `expected "Paused", got "Idle"`.
 {"command":"expect","check":"DemoState","equals":"Paused"}

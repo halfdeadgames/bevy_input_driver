@@ -2,6 +2,8 @@
 // crate folder:
 //   cargo run --example driver_demo -- --input-script scripts/demo_names_fail.jsonl --seed 42
 // Expected: three target errors appear and the process exits with code 1.
+// Continue mode, so one run reports all three target errors instead of stopping at the first.
+{"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 // Proves an unknown name fails: no entity is named "Nothing", so no input is sent.
 {"command":"click","at":"Nothing"}

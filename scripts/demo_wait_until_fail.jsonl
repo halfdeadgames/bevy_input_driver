@@ -2,6 +2,8 @@
 //   cargo run --example driver_demo -- --input-script scripts/demo_wait_until_fail.jsonl --seed 42
 // Expected: one wait times out and one fails at once on an unknown name, each recording one
 // failed check, and the process exits with code 1. The script keeps running after each failure.
+// Continue mode, so the second wait still runs after the first one times out.
+{"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 // Proves a timeout fails: the score stays 0, so the wait gives up after 0.5 seconds with
 // "last value 0".

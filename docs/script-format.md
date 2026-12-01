@@ -129,7 +129,7 @@ A shorter sugar for this is possible; see Settled question 3. It is not part of 
 
 Optional fields use the same values: `frames=30`, `button=Right`, `hold_frames=3`, `text="a"`, `cursor=[0, 2]`, `params={"resource": "game::Score"}`.
 
-## 5. The 51 commands (E1)
+## 5. The 52 commands (E1)
 
 Rules for every table:
 
@@ -190,7 +190,7 @@ Rules for every table:
 | `wait_until_drawn` | | `timeout_seconds` (default 60, number or duration), `settle_frames` (default 3) | `wait_until_drawn timeout_seconds=30s` | `{"command":"wait_until_drawn","timeout_seconds":30.0}` |
 | `wait_until` | check (bare word or call), then at most one comparison | `timeout_seconds` (default 10, above 0 and at most 3600, number or duration) | `wait_until GameState == Playing timeout_seconds=5s` | `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5.0}` |
 
-`wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_state_check` registers and the built-in resource and component checks. With no comparison it ends when the check returns any Ok value, including null. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors), so `quit` exits with code 1, and the script continues.
+`wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_state_check` registers and the built-in resource and component checks. With no comparison it ends when the check returns any Ok value, including null. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors). Like any failure, it stops the script unless `on_failure continue` is in effect, and `quit` exits with code 1.
 
 ### Window
 
@@ -238,7 +238,28 @@ A non-UI entity or a game-registered target only gives a point, so it fails with
 | `real_input` | `blocked` | | `real_input true` | `{"command":"real_input","blocked":true}` |
 | `release_all` | | | `release_all` | `{"command":"release_all"}` |
 | `quit` | | | `quit` | `{"command":"quit"}` |
+| `on_failure` | `action` | | `on_failure continue` | `{"command":"on_failure","action":"continue"}` |
 | `set_seed` | `seed` | | `set_seed 42` | `{"command":"set_seed","seed":42}` |
+
+#### Stopping on the first failure, and `always`
+
+A failure is a failed `expect`, a `wait_until` that timed out, a target that could not be resolved, a `remote` call that failed, or a `wait_until_drawn` that timed out. By default the first failure stops the run:
+
+- Every queued command that is not marked `always` is dropped. Each one gets a result with the outcome `skipped` and the message `skipped after the failure at <path>:<line>` (`command <id>` over `drive/send`), and adds 1 to `commands_skipped` in `drive/status`.
+- Everything the driver holds (keys, buttons, touches, gamepad inputs) is released, as `drive/clear` does.
+- The commands marked `always` then run in order, for cleanup such as a final screenshot.
+- A launch script then exits with code 1 once those commands are done, even though its `quit` line was skipped. Over BRP a stop drops the queued rest the same way and does not quit, unless a launch script is still queued: a stop that drops or keeps any command from a launch script quits by itself, whoever sent the failing command.
+- Every `quit` first waits until no screenshot is pending, for at most 5 seconds. On the cap it records an error naming the pending paths and exits anyway. A `quit` right after a `screenshot` therefore needs no `wait_frames` before it; existing `wait_frames` lines stay harmless.
+
+`on_failure stop` and `on_failure continue` choose the mode. The command takes effect when it runs, in queue order, and stays until another `on_failure` changes it. Under `continue`, a failure only records its message and counts; every command still runs, and `quit` exits with code 1 if any failure was counted.
+
+`always` is a marker, not a command. In a `.drive` file it is a word before the command, as in `always screenshot out/after.png`. In JSON it is the top-level key `"always": true` on any command object, as in `{"command":"screenshot","path":"out/after.png","always":true}`; the default is `false`. `always always ...` and a line with only `always` are parse errors.
+
+| Example text | Equivalent JSON |
+| --- | --- |
+| `on_failure stop` | `{"command":"on_failure","action":"stop"}` |
+| `always screenshot out/after.png` | `{"command":"screenshot","path":"out/after.png","always":true}` |
+| `always quit` | `{"command":"quit","always":true}` |
 
 ### Time
 
@@ -310,18 +331,20 @@ Rules:
 - `wait_until CHECK [COMPARISON]` takes exactly the same check and comparison forms, with the same rules and the same JSON keys. A bare `wait_until name` waits until the check returns any value.
 - The right-hand side of `==`, `!=`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
 
-Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. The text format adds the script line and its original text in front. The parser already keeps each command's line number and original text (`ScriptCommand` in `src/script_file.rs`), but the `line N: ...` prefix below arrives with the later todo "Report per-line results with line numbers and stop-on-failure"; until then failure messages have no line prefix. Examples of what the status `errors` list will show:
+Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. A failure in `errors` starts with the script path as given on the command line, the line number, and the line's original text. The same prefix is used for a failed `wait_until`, a failed target, a failed `remote` call, and a `wait_until_drawn` that timed out. Examples of what the status `errors` list shows:
 
 ```
-line 14: expect player_hp >= 3: expected at least 3, got 2
-line 15: expect item_count(kind=Sword) == 2: expected 2, got 1
-line 16: expect player_pos within 0.5 of [14, 3.25]: expected within 0.5 of [14, 3.25], got [14.9, 3.25] (distance 0.9)
-line 17: expect state != Menu: expected not "Menu", got "Menu"
+scripts/menu.drive:14: expect player_hp >= 3: expected at least 3, got 2
+scripts/menu.drive:15: expect item_count(kind=Sword) == 2: expected 2, got 1
+scripts/menu.drive:16: expect player_pos within 0.5 of [14, 3.25]: expected within 0.5 of [14, 3.25], got [14.9, 3.25] (distance 0.9)
+scripts/menu.drive:17: expect state != Menu: expected not "Menu", got "Menu"
 ```
 
 A non-number on the right of `<`, `<=`, `>`, or `>=` is a parse error (section 7), not a check failure.
 
-The failing line is shown in its original text form. When the command came from a client over JSON, the message uses the JSON form.
+The failing line is shown in its original text form. A JSON Lines script shows the JSON line as the text. A command sent over `drive/send` has no line, so its prefix is `command <id>: <text>: <reason>` (for example `command 7: expect state == Playing: expected "Playing", got "Menu"`), where the text is the text line of a string item or the compact JSON of an object item. `drive/send` replies with the ids of the commands it queued.
+
+Every queued command also gets one entry in the `results` list of `drive/status`: `{"id":17,"source":"scripts/menu.drive","line":9,"text":"expect GameState == Playing","outcome":"failed","message":"..."}`. The outcome is `ok`, `failed`, or `skipped`; `message` is null when the outcome is `ok`, and `line` is null for `drive/send`. The list keeps the latest 200 results, oldest first.
 
 ### Built-in checks: state, resource, component, and exists
 
@@ -364,7 +387,11 @@ script a.drive line 8 column 9: unterminated string, a quote opened here has no 
 script a.drive line 9 column 22: expect takes one comparison; found a second one "<=" here
 script a.drive line 10 column 7: a duration like 5s is not accepted for "frames"
 script a.drive line 11 column 1: .drive files hold one command per line; found text after the command at column 30
+script a.drive line 12 column 7: always needs a command after it, such as always screenshot out/after.png
+script a.drive line 13 column 8: always takes one command; found a second "always" here
 ```
+
+A failed command is not a parse error: it is reported at run time with the prefix described in section 6, and code 1 is the exit code of a run that stopped on a failure.
 
 Rules:
 
@@ -429,8 +456,6 @@ The JSON version loses the comments and the blank-line grouping, and needs about
 ## 9. Out of scope
 
 - Labels, jumps, and loops. There is no flow control.
-- "Always" steps, cleanup steps that run after a failure.
-- Stop on first failed check. Scripts keep running and `quit` sets the exit code, as today.
 - Includes, imports, and macros. One file is one script.
 - Variables and arithmetic.
 - A separate `drive/script` method that takes a whole script in one string. (`drive/send` with text lines is in scope; see "Sending text over BRP" in section 1.)

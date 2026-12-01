@@ -1,0 +1,12 @@
+# Shows on_failure and always for examples/driver_demo.rs. Run from the crate folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_stop.drive --seed 42
+# Expected: every check passes, so nothing is skipped and the process exits with code 0. The
+# always marker changes nothing while no command fails.
+wait_until_drawn
+expect button_is_green == false
+on_failure continue                 # failures would only be recorded from here on
+expect demo_score == 0
+on_failure stop                     # back to the default: the first failure stops the run
+always screenshot target/demo_stop/after.png
+expect demo_score >= 0
+quit

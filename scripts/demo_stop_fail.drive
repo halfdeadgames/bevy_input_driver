@@ -1,0 +1,14 @@
+# Deliberately failing test of stop-on-failure for examples/driver_demo.rs. Run from the crate
+# folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_stop_fail.drive --seed 42
+# Expected: the second expect fails, the plain commands after it are skipped
+# (see `results` and `commands_skipped` in drive/status), the always screenshot still runs, and the
+# process exits with code 1 by itself because the quit line was skipped. The quit waits for the
+# screenshot, so target/demo_stop_fail/after.png is written before the process exits.
+wait_until_drawn
+expect button_is_green == false
+expect button_is_green == true      # fails: the button is not green, so the run stops here
+click [140, 80]                     # skipped
+expect button_is_green == true      # skipped
+always screenshot target/demo_stop_fail/after.png
+quit                                # skipped

@@ -1,5 +1,7 @@
 //! Observable driver state, served by `drive/status`.
 
+use std::sync::Arc;
+
 use bevy::{
     input::{keyboard::KeyCode, mouse::MouseButton, touch::TouchPhase},
     log::error,
@@ -10,11 +12,13 @@ use serde::Serialize;
 
 use crate::{
     checks::CheckResult,
+    commands::FailureMode,
     remote_call::{RemoteCallError, failure_message},
     render_readiness::{FailedPipeline, RenderReadiness},
-    steps::DriverQueue,
+    steps::{CommandOrigin, DriverQueue},
 };
 
+const MAXIMUM_RECORDED_RESULTS: usize = 200;
 const MAXIMUM_RECORDED_ERRORS: usize = 50;
 const MAXIMUM_RECORDED_STATE_OPERATIONS: usize = 50;
 const MAXIMUM_RECORDED_CHECKS: usize = 50;
@@ -134,6 +138,65 @@ pub struct DriverStatus {
     /// a method that returned an error. Never capped, and `drive/clear` does not reset it, because
     /// a `quit` turns any failure into exit code 1.
     pub remote_calls_failed: u64,
+    /// `wait_until_drawn` commands that timed out. Never capped, and `drive/clear` does not reset
+    /// it, because a `quit` turns any failure into exit code 1.
+    pub drawn_waits_failed: u64,
+    /// The latest 200 command results, oldest first.
+    pub results: Vec<CommandResult>,
+    /// Commands dropped unrun because an earlier command failed while the failure mode was
+    /// `stop`. Never capped, and `drive/clear` does not reset it.
+    pub commands_skipped: u64,
+    /// What a failure does, set by `on_failure`.
+    #[serde(skip)]
+    pub(crate) failure_mode: FailureMode,
+    #[serde(skip)]
+    pub(crate) active_command: Option<ActiveCommand>,
+    #[serde(skip)]
+    pub(crate) stop_request: Option<StopRequest>,
+}
+
+/// How one command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutcome {
+    /// Every step ran and nothing failed.
+    Ok,
+    /// The command failed.
+    Failed,
+    /// An earlier failure dropped the command before it ran.
+    Skipped,
+}
+
+/// The outcome of one queued command, with where it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandResult {
+    /// The command's id, counting from 1.
+    pub id: u64,
+    /// The script path as given on the command line, or `drive/send`.
+    pub source: String,
+    /// One-based line in the script file, or none for `drive/send`.
+    pub line: Option<usize>,
+    /// The command as written.
+    pub text: String,
+    /// How the command ended.
+    pub outcome: CommandOutcome,
+    /// Why it failed or was skipped; none when it is ok.
+    pub message: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ActiveCommand {
+    origin: Arc<CommandOrigin>,
+    failed: bool,
+}
+
+/// A failure that asks the executor to stop the queue.
+#[derive(Debug)]
+pub(crate) struct StopRequest {
+    /// Where the failed command is, for the skipped commands' messages.
+    pub(crate) location: String,
+    /// True when the failed command came from a script, so the run should exit by itself.
+    pub(crate) from_script: bool,
 }
 
 /// Logs an error and records it in [`DriverStatus`] from code that only has the world.
@@ -159,10 +222,14 @@ impl DriverStatus {
 impl DriverStatus {
     /// Records an `expect` result, dropping the oldest past 50. A failure also counts in
     /// [`DriverStatus::checks_failed`] and is added to [`DriverStatus::errors`].
+    ///
+    /// While a queued command runs, the error starts with where the command came from, as in
+    /// `scripts/menu.drive:14: expect player_hp >= 3: expected at least 3, got 2`.
     pub fn note_check_result(&mut self, result: CheckResult) {
         let error = (!result.passed).then(|| {
             let reason = result.message.as_deref().unwrap_or("failed");
-            format!("expect {}: {reason}", result.check)
+            let plain = format!("expect {}: {reason}", result.check);
+            self.note_command_failure(plain, reason)
         });
         self.store_check_result(result, error);
     }
@@ -172,10 +239,12 @@ impl DriverStatus {
     /// starts with `wait_until` and names the check.
     pub fn note_wait_until_result(&mut self, result: CheckResult) {
         let error = (!result.passed).then(|| {
-            result
+            let message = result
                 .message
                 .clone()
-                .unwrap_or_else(|| format!("wait_until {}: failed", result.check))
+                .unwrap_or_else(|| format!("wait_until {}: failed", result.check));
+            let reason = wait_until_reason(&message);
+            self.note_command_failure(message.clone(), reason)
         });
         self.store_check_result(result, error);
     }
@@ -196,7 +265,8 @@ impl DriverStatus {
     /// and adds `message` to [`DriverStatus::errors`].
     pub fn note_target_failure(&mut self, message: String) {
         self.targets_failed += 1;
-        self.record_error(message);
+        let error = self.note_command_failure(message.clone(), reason_after_name(&message));
+        self.record_error(error);
     }
 }
 
@@ -206,7 +276,132 @@ impl DriverStatus {
     /// and cut to 1000 characters.
     pub fn note_remote_call_failure(&mut self, method: &str, error: &RemoteCallError) {
         self.remote_calls_failed += 1;
-        self.record_error(failure_message(method, error));
+        let message = failure_message(method, error);
+        let error = self.note_command_failure(message.clone(), reason_after_name(&message));
+        self.record_error(error);
+    }
+
+    /// Counts a `wait_until_drawn` that timed out in [`DriverStatus::drawn_waits_failed`] and adds
+    /// `message` to [`DriverStatus::errors`].
+    pub(crate) fn note_drawn_wait_failure(&mut self, message: String) {
+        self.drawn_waits_failed += 1;
+        let error = self.note_command_failure(message.clone(), reason_after_name(&message));
+        self.record_error(error);
+    }
+}
+
+// The part of `<name>: <reason>` after the first colon, for messages whose command is already
+// named by the prefix.
+fn reason_after_name(message: &str) -> &str {
+    message
+        .split_once(": ")
+        .map_or(message, |(_, reason)| reason)
+}
+
+// A `wait_until` message reads `wait_until <check and comparison>: <reason>`. The comparison may
+// hold a quoted value with a colon in it, so the split skips quoted text.
+fn wait_until_reason(message: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, character) in message.char_indices() {
+        if in_string {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if character == '"' {
+            in_string = true;
+        } else if message[index..].starts_with(": ") {
+            return &message[index + 2..];
+        }
+    }
+    message
+}
+
+impl DriverStatus {
+    /// Starts attributing failures to the command with this origin.
+    pub(crate) fn begin_command(&mut self, origin: Arc<CommandOrigin>) {
+        self.active_command = Some(ActiveCommand {
+            origin,
+            failed: false,
+        });
+    }
+
+    /// Ends the current command, recording it as ok unless a failure was reported against it.
+    pub(crate) fn finish_command(&mut self) {
+        if let Some(active) = self.active_command.take()
+            && !active.failed
+        {
+            self.push_result(&active.origin, CommandOutcome::Ok, None);
+        }
+    }
+
+    /// Forgets the current command without a result, and any pending request to stop the queue,
+    /// as when the queue is cleared under them.
+    pub(crate) fn abandon_current_command(&mut self) {
+        self.active_command = None;
+        self.stop_request = None;
+    }
+
+    /// Reports a failure against the current command and returns the error message to record.
+    ///
+    /// Without a current command, `plain` is the message, as before commands carried origins.
+    /// With one, the message is `<location>: <text>: <reason>`. The first failure of a command
+    /// also records its result and, while the failure mode is `stop`, asks the executor to drop
+    /// the commands queued after it.
+    fn note_command_failure(&mut self, plain: String, reason: &str) -> String {
+        let Some(active) = self.active_command.as_mut() else {
+            return plain;
+        };
+        let origin = Arc::clone(&active.origin);
+        let message = format!("{}: {reason}", origin.prefix());
+        if !active.failed {
+            active.failed = true;
+            self.push_result(&origin, CommandOutcome::Failed, Some(reason.to_owned()));
+            if self.failure_mode == FailureMode::Stop && self.stop_request.is_none() {
+                self.stop_request = Some(StopRequest {
+                    location: origin.location(),
+                    from_script: origin.line.is_some(),
+                });
+            }
+        }
+        message
+    }
+
+    /// Takes the pending request to stop the queue, and forgets the failed command.
+    pub(crate) fn take_stop_request(&mut self) -> Option<StopRequest> {
+        let request = self.stop_request.take()?;
+        self.active_command = None;
+        Some(request)
+    }
+
+    /// Records every command in `skipped` as skipped after the failure at `location`.
+    pub(crate) fn note_skipped_commands(&mut self, skipped: &[Arc<CommandOrigin>], location: &str) {
+        let message = format!("skipped after the failure at {location}");
+        for origin in skipped {
+            self.commands_skipped += 1;
+            self.push_result(origin, CommandOutcome::Skipped, Some(message.clone()));
+        }
+    }
+
+    fn push_result(
+        &mut self,
+        origin: &CommandOrigin,
+        outcome: CommandOutcome,
+        message: Option<String>,
+    ) {
+        self.results.push(CommandResult {
+            id: origin.id,
+            source: origin.source.clone(),
+            line: origin.line,
+            text: origin.text.clone(),
+            outcome,
+            message,
+        });
+        let excess = self.results.len().saturating_sub(MAXIMUM_RECORDED_RESULTS);
+        self.results.drain(..excess);
     }
 }
 
@@ -427,6 +622,144 @@ mod tests {
         }
         status.refresh_window_state(None, None, None);
         assert_eq!(status.window_os_focused, None);
+    }
+
+    fn origin(id: u64, line: Option<usize>, text: &str) -> Arc<CommandOrigin> {
+        Arc::new(CommandOrigin {
+            id,
+            source: if line.is_some() {
+                "scripts/menu.drive".to_owned()
+            } else {
+                "drive/send".to_owned()
+            },
+            line,
+            text: text.to_owned(),
+            always: false,
+        })
+    }
+
+    #[test]
+    fn failures_start_with_the_script_line_or_the_command_id() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(4, Some(14), "expect player_hp >= 3"));
+        status.note_check_result(CheckResult::failed(
+            "player_hp",
+            None,
+            "expected at least 3, got 2",
+        ));
+        status.begin_command(origin(5, None, "click Start"));
+        status.note_target_failure("click: no target named \"Start\"".to_owned());
+        assert_eq!(
+            status.errors,
+            vec![
+                "scripts/menu.drive:14: expect player_hp >= 3: expected at least 3, got 2"
+                    .to_owned(),
+                "command 5: click Start: no target named \"Start\"".to_owned()
+            ]
+        );
+        assert_eq!(status.results[0].outcome, CommandOutcome::Failed);
+        assert_eq!(
+            status.results[0].message.as_deref(),
+            Some("expected at least 3, got 2")
+        );
+    }
+
+    #[test]
+    fn reasons_do_not_repeat_the_command() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(1, Some(7), "wait_until state == \"a: b\""));
+        status.note_wait_until_result(CheckResult::failed(
+            "state",
+            None,
+            "wait_until state == \"a: b\": timed out after 1s; last value \"c\"",
+        ));
+        status.begin_command(origin(2, Some(8), "wait_until_drawn"));
+        status.note_drawn_wait_failure("wait_until_drawn: timed out: 2 of 3 pipelines".to_owned());
+        assert_eq!(
+            status.errors,
+            vec![
+                "scripts/menu.drive:7: wait_until state == \"a: b\": timed out after 1s; last \
+                 value \"c\""
+                    .to_owned(),
+                "scripts/menu.drive:8: wait_until_drawn: timed out: 2 of 3 pipelines".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn clearing_the_queue_forgets_a_pending_stop_request() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(1, None, "expect hp == 1"));
+        status.note_check_result(CheckResult::failed("hp", None, "expected 1, got 2"));
+        status.abandon_current_command();
+        assert!(status.take_stop_request().is_none());
+    }
+
+    #[test]
+    fn a_failure_without_a_command_keeps_the_plain_message() {
+        let mut status = DriverStatus::default();
+        status.note_check_result(CheckResult::failed("hp", None, "expected 5, got 3"));
+        assert_eq!(status.errors, vec!["expect hp: expected 5, got 3".to_owned()]);
+        assert!(status.results.is_empty());
+        assert!(status.take_stop_request().is_none());
+    }
+
+    #[test]
+    fn only_the_first_failure_of_a_command_makes_a_result_and_a_stop_request() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(1, Some(2), "remote game/set"));
+        status.note_drawn_wait_failure("first".to_owned());
+        status.note_drawn_wait_failure("second".to_owned());
+        status.finish_command();
+        assert_eq!(status.drawn_waits_failed, 2);
+        assert_eq!(status.errors.len(), 2);
+        assert_eq!(status.results.len(), 1);
+        let request = status.take_stop_request().expect("a stop was requested");
+        assert_eq!(request.location, "scripts/menu.drive:2");
+        assert!(request.from_script);
+    }
+
+    #[test]
+    fn continue_mode_counts_failures_without_a_stop_request() {
+        let mut status = DriverStatus {
+            failure_mode: FailureMode::Continue,
+            ..DriverStatus::default()
+        };
+        status.begin_command(origin(1, Some(2), "wait_until_drawn"));
+        status.note_drawn_wait_failure("timed out".to_owned());
+        assert_eq!(status.drawn_waits_failed, 1);
+        assert!(status.take_stop_request().is_none());
+    }
+
+    #[test]
+    fn keeps_only_the_latest_two_hundred_results() {
+        let mut status = DriverStatus::default();
+        for id in 1..=210 {
+            status.begin_command(origin(id, Some(1), "wait_frames 1"));
+            status.finish_command();
+        }
+        assert_eq!(status.results.len(), 200);
+        assert_eq!(status.results.first().map(|result| result.id), Some(11));
+        assert_eq!(status.results.last().map(|result| result.id), Some(210));
+    }
+
+    #[test]
+    fn results_serialize_with_snake_case_outcomes_and_null_message() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(17, None, "expect GameState == Playing"));
+        status.finish_command();
+        let json = serde_json::to_value(&status).expect("status should serialize");
+        assert_eq!(
+            json["results"][0],
+            serde_json::json!({
+                "id": 17,
+                "source": "drive/send",
+                "line": null,
+                "text": "expect GameState == Playing",
+                "outcome": "ok",
+                "message": null
+            })
+        );
     }
 
     #[test]

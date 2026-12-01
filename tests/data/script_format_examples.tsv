@@ -40,6 +40,10 @@ clipboard_restore	{"command":"clipboard_restore"}
 real_input true	{"command":"real_input","blocked":true}
 release_all	{"command":"release_all"}
 quit	{"command":"quit"}
+on_failure continue	{"command":"on_failure","action":"continue"}
+on_failure stop	{"command":"on_failure","action":"stop"}
+always screenshot out/after.png	{"command":"screenshot","path":"out/after.png","always":true}
+always quit	{"command":"quit","always":true}
 set_seed 42	{"command":"set_seed","seed":42}
 time_pause	{"command":"time_pause"}
 time_resume	{"command":"time_resume"}

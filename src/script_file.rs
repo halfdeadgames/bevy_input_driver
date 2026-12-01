@@ -9,12 +9,12 @@ use std::{
 use bevy::{app::AppExit, log::info, prelude::*};
 
 use crate::{
-    commands::{CommandParseError, DriverCommand, parse_command_text},
+    commands::{CommandParseError, DriverCommand, parse_marked_command_text},
     plugin::DriverSettings,
     real_input::RealInputBlocking,
     status::DriverStatus,
-    steps::DriverQueue,
-    text_script::{TextParseError, parse_text_line, strip_text_comment},
+    steps::{DriverQueue, SourcedCommand},
+    text_script::{TextParseError, parse_marked_text_line, strip_text_comment},
 };
 
 const SCRIPT_ARGUMENT: &str = "--input-script";
@@ -125,6 +125,9 @@ pub struct ScriptCommand {
     /// The command as written: the line without surrounding blanks and, in a `.drive` file,
     /// without a trailing comment.
     pub text: String,
+    /// True when the line is marked `always`, so it still runs after a failure that stops the
+    /// queue.
+    pub always: bool,
     /// The parsed command.
     pub command: DriverCommand,
 }
@@ -158,16 +161,17 @@ pub fn parse_script_text(path: &Path, text: &str) -> Result<Vec<ScriptCommand>, 
 fn parse_text_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>, ScriptFileError> {
     let mut commands = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        let parsed = parse_text_line(line).map_err(|source| ScriptFileError::TextLine {
+        let parsed = parse_marked_text_line(line).map_err(|source| ScriptFileError::TextLine {
             path: path.to_path_buf(),
             line: index + 1,
             source,
         })?;
-        if let Some(command) = parsed {
+        if let Some(parsed) = parsed {
             commands.push(ScriptCommand {
                 line: index + 1,
                 text: strip_text_comment(line).trim().to_owned(),
-                command,
+                always: parsed.always,
+                command: parsed.command,
             });
         }
     }
@@ -181,7 +185,7 @@ fn parse_json_lines_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>
         if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
             continue;
         }
-        let command = parse_command_text(line).map_err(|source| ScriptFileError::Line {
+        let parsed = parse_marked_command_text(line).map_err(|source| ScriptFileError::Line {
             path: path.to_path_buf(),
             line: index + 1,
             source,
@@ -189,7 +193,8 @@ fn parse_json_lines_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>
         commands.push(ScriptCommand {
             line: index + 1,
             text: line.to_owned(),
-            command,
+            always: parsed.always,
+            command: parsed.command,
         });
     }
     Ok(commands)
@@ -227,13 +232,17 @@ pub fn load_script_file(
     };
     match load_script_commands(&path) {
         Ok(commands) => {
-            queue.enqueue_commands(
-                commands
-                    .iter()
-                    .map(|script_command| &script_command.command),
-            );
+            let source = path.display().to_string();
+            let sourced = commands.into_iter().map(|script_command| SourcedCommand {
+                source: source.clone(),
+                line: Some(script_command.line),
+                text: script_command.text,
+                always: script_command.always,
+                command: script_command.command,
+            });
+            queue.enqueue_sourced_commands(sourced);
             blocking.block_for_first_command();
-            status.script_loaded = Some(path.display().to_string());
+            status.script_loaded = Some(source);
         }
         Err(problem) => fail_script_run(&problem, &mut status, &mut exits),
     }
@@ -430,6 +439,44 @@ mod tests {
             vec![AppExit::from_code(SCRIPT_NOT_RUN_EXIT_CODE)]
         );
         assert_eq!(world.resource::<DriverQueue>().step_count(), 0);
+    }
+
+    #[test]
+    fn always_lines_keep_their_mark_and_original_text_in_both_formats() {
+        let text = parse_script_text(Path::new("t.drive"), "always quit\nquit\n").expect("drive");
+        assert!(text[0].always);
+        assert!(!text[1].always);
+        assert_eq!(text[0].text, "always quit");
+        let json = parse_script_text(
+            Path::new("t.jsonl"),
+            "{\"command\":\"quit\",\"always\":true}\n{\"command\":\"quit\"}\n",
+        )
+        .expect("jsonl");
+        assert!(json[0].always);
+        assert!(!json[1].always);
+        assert_eq!(json[0].text, "{\"command\":\"quit\",\"always\":true}");
+        assert!(parse_script_text(Path::new("t.drive"), "always always quit\n").is_err());
+        assert!(parse_script_text(Path::new("t.drive"), "always\n").is_err());
+    }
+
+    #[test]
+    fn a_loaded_script_queues_commands_that_remember_their_line() {
+        let script_path = std::env::temp_dir().join(format!(
+            "bevy_input_driver_origin_{}.drive",
+            std::process::id()
+        ));
+        fs::write(&script_path, "# note\nwait_frames 1\nalways quit\n")
+            .expect("temp script should write");
+        let mut world = run_loader_with_plugin_script(script_path.clone());
+        let _ = fs::remove_file(&script_path);
+        let skipped = world
+            .resource_mut::<DriverQueue>()
+            .stop_after_failure(false);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].id, 1);
+        assert_eq!(skipped[0].line, Some(2));
+        assert_eq!(skipped[0].text, "wait_frames 1");
+        assert_eq!(skipped[0].source, script_path.display().to_string());
     }
 
     #[test]

@@ -4,6 +4,8 @@
 // Expected: three errors appear and the process exits with code 1: the remote call and the click
 // target each report `no entity named "missing"`, and the expect reports
 // `entity_named must be a string, got 5`.
+// Continue mode, so one run reports all three errors instead of stopping at the first.
+{"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 {"command":"remote","method":"world.mutate_components","params":{"entity":{"entity_named":"missing"},"component":"driver_demo::ToggleButton","path":".is_green","value":true}}
 {"command":"click","at":{"target":"entity_center","entity":{"entity_named":"missing"}}}

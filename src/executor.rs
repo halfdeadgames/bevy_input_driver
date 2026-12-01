@@ -23,7 +23,7 @@ use crate::{
     seed::queue_set_seed,
     state_handlers::queue_state_operation,
     status::DriverStatus,
-    steps::{CheckWaitProgress, DrawnWaitProgress, DriverQueue, DriverStep},
+    steps::{CheckWaitProgress, DrawnWaitProgress, DriverQueue, DriverStep, QuitWaitProgress},
     targets::queue_target_resolution,
     time_control::{TimeControlAction, queue_time_action},
     window_control::queue_window_action,
@@ -113,7 +113,7 @@ pub fn execute_driver_steps(
         }
         DrawnWaitProgress::TimedOut => {
             let message = drawn_timeout_message(readiness);
-            status.record_error(message);
+            status.note_drawn_wait_failure(message);
             false
         }
         DrawnWaitProgress::NotWaiting => false,
@@ -132,10 +132,53 @@ pub fn execute_driver_steps(
         }
         CheckWaitProgress::NotWaiting => false,
     };
-    if !waiting_until_drawn && !waiting_for_check && !queue.is_still_waiting(now) {
+    // A failure reported since the last frame, here or by a world command, drops what is queued
+    // before any further step runs.
+    if let Some(request) = status.take_stop_request() {
+        let skipped = queue.stop_after_failure(request.from_script);
+        status.note_skipped_commands(&skipped, &request.location);
+    }
+    // A `quit` lets screenshots finish first: exiting mid-capture loses the file.
+    let waiting_to_quit = match queue.poll_quit_wait(now, !status.pending_screenshots.is_empty()) {
+        QuitWaitProgress::StillWaiting => true,
+        QuitWaitProgress::Ready => {
+            queue_quit(&mut commands);
+            false
+        }
+        QuitWaitProgress::TimedOut => {
+            let paths = status.pending_screenshots.join(", ");
+            status.record_error(format!(
+                "quit: screenshots still pending after 5 seconds: {paths}"
+            ));
+            queue_quit(&mut commands);
+            false
+        }
+        QuitWaitProgress::NotWaiting => false,
+    };
+    if !waiting_until_drawn
+        && !waiting_for_check
+        && !waiting_to_quit
+        && !queue.is_still_waiting(now)
+    {
         while let Some(step) = queue.pop_next_step() {
             match step {
                 DriverStep::EndFrame => break,
+                DriverStep::Quit => {
+                    queue.begin_quit_wait(now);
+                    break;
+                }
+                DriverStep::BeginCommand(origin) => status.begin_command(origin),
+                DriverStep::EndCommand => status.finish_command(),
+                // The check runs after this system, so the next frame must see its outcome before
+                // another command starts.
+                DriverStep::Check {
+                    check,
+                    arguments,
+                    comparison,
+                } => {
+                    queue_check(&mut commands, check, arguments, comparison);
+                    break;
+                }
                 DriverStep::ResolveTargets(command) => {
                     queue.begin_target_resolution();
                     queue_target_resolution(&mut commands, command, queue.generation());
@@ -307,17 +350,7 @@ fn apply_step(
         DriverStep::Ime(action) => injector.ime(action.clone())?,
         DriverStep::Clipboard(action) => queue_clipboard_action(commands, action.clone()),
         DriverStep::RealInput { blocked } => blocking.set_blocked(*blocked),
-        DriverStep::Quit => queue_quit(commands),
-        DriverStep::Check {
-            check,
-            arguments,
-            comparison,
-        } => queue_check(
-            commands,
-            check.clone(),
-            arguments.clone(),
-            comparison.clone(),
-        ),
+        DriverStep::OnFailure(mode) => status.failure_mode = *mode,
         DriverStep::RemoteCall { method, parameters } => {
             queue_remote_call(commands, method.clone(), parameters.clone());
         }
@@ -334,6 +367,10 @@ fn apply_step(
         | DriverStep::WaitSeconds(_)
         | DriverStep::WaitUntilDrawn { .. }
         | DriverStep::WaitUntil { .. }
+        | DriverStep::Quit
+        | DriverStep::Check { .. }
+        | DriverStep::BeginCommand(_)
+        | DriverStep::EndCommand
         | DriverStep::BeginSteppedFrames
         | DriverStep::EndSteppedFrames => {}
     }
@@ -378,7 +415,8 @@ mod tests {
     use crate::{
         checks::register_driver_check_in_world, commands::parse_command_text,
         gamepad_injection::DriverGamepadPlugin, injection::DriverWindowEventPlugin,
-        real_input::DriverRealInputPlugin,
+        real_input::DriverRealInputPlugin, status::CommandOutcome, steps::SourcedCommand,
+        text_script::parse_marked_text_line,
     };
 
     fn window_app(window: Window) -> (App, Entity) {
@@ -694,5 +732,231 @@ mod tests {
         run_command(&mut app, r#"{"command":"focus","focused":true}"#);
 
         assert_eq!(app.world().resource::<DriverStatus>().errors.len(), 1);
+    }
+
+    // Each line is a `.drive` text line; a script source gives them line numbers, `drive/send`
+    // does not.
+    fn enqueue_lines(app: &mut App, source: &str, lines: &[&str]) -> Vec<u64> {
+        let commands: Vec<SourcedCommand> = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let parsed = parse_marked_text_line(line)
+                    .expect("line should parse")
+                    .expect("line should hold a command");
+                SourcedCommand {
+                    source: source.to_owned(),
+                    line: (source != "drive/send").then_some(index + 1),
+                    text: (*line).to_owned(),
+                    always: parsed.always,
+                    command: parsed.command,
+                }
+            })
+            .collect();
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .enqueue_sourced_commands(commands)
+    }
+
+    fn outcomes(status: &DriverStatus) -> Vec<(u64, CommandOutcome)> {
+        status
+            .results
+            .iter()
+            .map(|result| (result.id, result.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn a_failure_stops_the_script_skips_plain_commands_and_still_runs_always_commands() {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        let ids = enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "expect state == Playing",
+                "expect state == NameEntry",
+                "always expect count >= 1",
+            ],
+        );
+        assert_eq!(ids, vec![1, 2, 3]);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.errors.len(), 1);
+        assert!(
+            status.errors[0].starts_with("scripts/test.drive:1: expect state == Playing: "),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Failed),
+                (2, CommandOutcome::Skipped),
+                (3, CommandOutcome::Ok)
+            ]
+        );
+        assert_eq!(status.results[1].line, Some(2));
+        assert_eq!(
+            status.results[1].message.as_deref(),
+            Some("skipped after the failure at scripts/test.drive:1")
+        );
+        assert_eq!(status.commands_skipped, 1);
+        assert_eq!(status.checks.len(), 2);
+        // The script's own quit line, if it had one, was skipped, so the stop quits by itself.
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+    }
+
+    #[test]
+    fn a_failure_over_send_names_the_command_id_and_does_not_quit() {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &["expect state == Playing", "expect state == NameEntry"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert!(
+            status.errors[0].starts_with("command 1: expect state == Playing: "),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(status.results[0].line, None);
+        assert_eq!(
+            status.results[1].message.as_deref(),
+            Some("skipped after the failure at command 1")
+        );
+        assert!(written::<AppExit>(&app).is_empty());
+    }
+
+    #[test]
+    fn a_send_failure_still_quits_when_a_launch_script_is_queued() {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        enqueue_lines(&mut app, "drive/send", &["expect state == Playing"]);
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &["expect state == NameEntry", "quit"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.commands_skipped, 2);
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+    }
+
+    #[test]
+    fn a_failure_inside_an_always_command_keeps_the_appended_quit() {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        enqueue_lines(&mut app, "scripts/test.drive", &["expect state == Playing"]);
+        enqueue_lines(&mut app, "drive/send", &["always expect state == Playing"]);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 2);
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+    }
+
+    #[test]
+    fn clearing_the_queue_forgets_a_failure_that_was_about_to_stop_it() {
+        let mut app = wait_until_app();
+        enqueue_lines(&mut app, "drive/send", &["expect state == Playing"]);
+        // One frame ends the command's first barrier; the next queues the check.
+        app.update();
+        app.update();
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .clear_and_release_all();
+        app.world_mut()
+            .resource_mut::<DriverStatus>()
+            .abandon_current_command();
+        enqueue_lines(&mut app, "drive/send", &["expect state == NameEntry"]);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.commands_skipped, 0);
+        assert_eq!(status.results.last().map(|result| result.id), Some(2));
+        assert_eq!(
+            status.results.last().map(|result| result.outcome),
+            Some(CommandOutcome::Ok)
+        );
+    }
+
+    #[test]
+    fn quit_waits_for_pending_screenshots() {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        app.world_mut()
+            .resource_mut::<DriverStatus>()
+            .pending_screenshots
+            .push("shot.png".to_owned());
+        enqueue_lines(&mut app, "scripts/test.drive", &["quit"]);
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!(written::<AppExit>(&app).is_empty());
+
+        app.world_mut()
+            .resource_mut::<DriverStatus>()
+            .note_screenshot_saved("shot.png");
+        update_until_idle(&mut app);
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn on_failure_continue_keeps_running_after_a_failure() {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "on_failure continue",
+                "expect state == Playing",
+                "expect state == NameEntry",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Ok),
+                (2, CommandOutcome::Failed),
+                (3, CommandOutcome::Ok)
+            ]
+        );
+        assert_eq!(status.commands_skipped, 0);
+        assert_eq!(status.checks_failed, 1);
+        assert!(written::<AppExit>(&app).is_empty());
+    }
+
+    #[test]
+    fn on_failure_stop_after_continue_stops_again() {
+        let mut app = wait_until_app();
+        app.init_resource::<Messages<AppExit>>();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "on_failure continue",
+                "expect state == Playing",
+                "on_failure stop",
+                "expect state == Playing",
+                "expect state == NameEntry",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.commands_skipped, 1);
+        assert_eq!(status.checks_failed, 2);
     }
 }

@@ -2,6 +2,8 @@
 // folder:
 //   cargo run --example driver_demo -- --input-script scripts/demo_region_fail.jsonl --seed 42
 // Expected: two region errors appear, no file is written, and the process exits with code 1.
+// Continue mode, so one run reports both region errors instead of stopping at the first.
+{"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 // Proves a name that no entity has fails: the error names the screenshot path, and no file is
 // written. A failed Name lookup counts in targets_failed, which makes quit exit with code 1.

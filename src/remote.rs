@@ -11,12 +11,12 @@ use bevy::{
 use serde_json::{Value, json};
 
 use crate::{
-    commands::{DriverCommand, parse_command_value},
+    commands::{DriverCommand, parse_marked_command_value},
     plugin::DriverIdle,
     real_input::RealInputBlocking,
     status::DriverStatus,
-    steps::DriverQueue,
-    text_script::parse_text_line,
+    steps::{DriverQueue, SourcedCommand},
+    text_script::{parse_marked_text_line, strip_text_comment},
 };
 
 /// BRP method that queues one command or an array of commands.
@@ -160,17 +160,35 @@ fn invalid_parameters_error(message: String) -> BrpError {
     }
 }
 
+/// The `source` of every command that arrives through `drive/send`.
+pub(crate) const SEND_SOURCE: &str = "drive/send";
+
 // One `drive/send` item: a JSON command object, or a string holding one `.drive` text line.
-fn parse_send_item(item: Value) -> Result<DriverCommand, String> {
-    match item {
+fn parse_send_item(item: Value) -> Result<SourcedCommand, String> {
+    let (text, parsed) = match item {
         // A client may send file lines with their line endings still attached.
-        Value::String(line) => match parse_text_line(line.trim_end_matches(['\r', '\n'])) {
-            Ok(Some(command)) => Ok(command),
-            Ok(None) => Err("the text line holds no command".to_owned()),
-            Err(problem) => Err(problem.to_string()),
-        },
-        other => parse_command_value(other).map_err(|problem| problem.to_string()),
-    }
+        Value::String(line) => {
+            let line = line.trim_end_matches(['\r', '\n']);
+            let parsed = match parse_marked_text_line(line) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => return Err("the text line holds no command".to_owned()),
+                Err(problem) => return Err(problem.to_string()),
+            };
+            (strip_text_comment(line).trim().to_owned(), parsed)
+        }
+        other => {
+            let text = other.to_string();
+            let parsed = parse_marked_command_value(other).map_err(|problem| problem.to_string())?;
+            (text, parsed)
+        }
+    };
+    Ok(SourcedCommand {
+        source: SEND_SOURCE.to_owned(),
+        line: None,
+        text,
+        always: parsed.always,
+        command: parsed.command,
+    })
 }
 
 /// Parses `drive/send` params: one command, or an array of them. All or nothing.
@@ -180,8 +198,25 @@ fn parse_send_item(item: Value) -> Result<DriverCommand, String> {
 ///
 /// # Errors
 ///
-/// Returns a [`BrpError`] with the invalid-params code naming the failing array index.
+/// Returns a [`BrpError`] with the invalid-params code naming the failing array index. A command
+/// marked `always` is an error here, because this function returns bare commands that have
+/// nowhere to keep the mark; `drive/send` itself accepts it.
 pub fn parse_send_parameters(parameters: Option<Value>) -> Result<Vec<DriverCommand>, BrpError> {
+    let commands = parse_send_commands(parameters)?;
+    if let Some(index) = commands.iter().position(|sourced| sourced.always) {
+        return Err(invalid_parameters_error(format!(
+            "command {index}: `always` is only kept by drive/send, not by this parser"
+        )));
+    }
+    Ok(commands
+        .into_iter()
+        .map(|sourced| sourced.command)
+        .collect())
+}
+
+/// Parses `drive/send` params like [`parse_send_parameters`], keeping each command's source, text,
+/// and `always` mark so the queue can report failures against it.
+pub(crate) fn parse_send_commands(parameters: Option<Value>) -> Result<Vec<SourcedCommand>, BrpError> {
     match parameters {
         None | Some(Value::Null) => Err(invalid_parameters_error(
             "drive/send needs params: a command, or an array of commands, each a command object \
@@ -216,12 +251,12 @@ fn send_commands_method(
     mut queue: ResMut<DriverQueue>,
     mut blocking: ResMut<RealInputBlocking>,
 ) -> BrpResult {
-    let commands = parse_send_parameters(parameters)?;
-    queue.enqueue_commands(&commands);
-    if !commands.is_empty() {
+    let commands = parse_send_commands(parameters)?;
+    let ids = queue.enqueue_sourced_commands(commands);
+    if !ids.is_empty() {
         blocking.block_for_first_command();
     }
-    Ok(json!({ "queued": commands.len(), "queue_length": queue.step_count() }))
+    Ok(json!({ "queued": ids.len(), "queue_length": queue.step_count(), "ids": ids }))
 }
 
 fn status_method(
@@ -242,6 +277,7 @@ fn clear_method(
     blocking: Res<RealInputBlocking>,
 ) -> BrpResult {
     queue.clear_and_release_all();
+    status.abandon_current_command();
     status.synchronize_with_queue(&queue);
     status.real_input_blocked = blocking.is_blocked();
     status_json(&status)
@@ -250,6 +286,7 @@ fn clear_method(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::parse_command_value;
 
     #[test]
     fn accepts_one_object_or_an_array() {
@@ -273,6 +310,56 @@ mod tests {
 
     fn echo_parameters(In(parameters): In<Option<Value>>) -> BrpResult {
         Ok(parameters.unwrap_or(Value::Null))
+    }
+
+    fn send(world: &mut World, parameters: Value) -> Value {
+        world
+            .run_system_cached_with::<In<Option<Value>>, BrpResult, _, _>(
+                send_commands_method,
+                Some(parameters),
+            )
+            .expect("the send method should run")
+            .expect("the commands should parse")
+    }
+
+    #[test]
+    fn the_send_reply_lists_the_ids_of_the_new_commands() {
+        let mut world = World::new();
+        world.init_resource::<DriverQueue>();
+        world.init_resource::<RealInputBlocking>();
+        let first = send(&mut world, json!([{"command": "quit"}, "release_all"]));
+        assert_eq!(first["queued"], 2);
+        assert_eq!(first["ids"], json!([1, 2]));
+        let second = send(&mut world, json!({"command": "quit"}));
+        assert_eq!(second["ids"], json!([3]));
+        assert_eq!(second["queued"], 1);
+    }
+
+    #[test]
+    fn send_items_keep_their_text_and_the_always_mark() {
+        let commands = parse_send_commands(Some(json!([
+            "always quit # done",
+            {"command": "quit", "always": true},
+            {"command": "quit"}
+        ])))
+        .expect("items should parse");
+        assert_eq!(
+            commands
+                .iter()
+                .map(|sourced| sourced.always)
+                .collect::<Vec<_>>(),
+            vec![true, true, false]
+        );
+        assert_eq!(commands[0].text, "always quit");
+        assert_eq!(commands[2].text, r#"{"command":"quit"}"#);
+        assert!(commands.iter().all(|sourced| sourced.line.is_none()));
+        assert!(
+            commands
+                .iter()
+                .all(|sourced| sourced.source == SEND_SOURCE)
+        );
+        assert!(parse_send_commands(Some(json!(["always"]))).is_err());
+        assert!(parse_send_commands(Some(json!(["always always quit"]))).is_err());
     }
 
     #[test]

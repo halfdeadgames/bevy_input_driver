@@ -221,6 +221,20 @@ pub enum TouchCommandPhase {
     Canceled,
 }
 
+/// What a failed command does to the commands queued after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureMode {
+    /// Drop every queued command that is not marked `always`, then run the rest.
+    #[default]
+    Stop,
+    /// Keep running the queue, so one run reports every failure.
+    Continue,
+}
+
+/// The JSON key that marks a command as running even after a failure.
+const ALWAYS_KEY: &str = "always";
+
 /// One input or control command, as written in JSON.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -507,6 +521,12 @@ pub enum DriverCommand {
     ReleaseAll {},
     /// Exit the app: `AppExit::Success`, or `AppExit::error()` (code 1) when any `expect` failed.
     Quit {},
+    /// Choose what a failure does from this command on, until another `on_failure` changes it.
+    OnFailure {
+        /// `stop` (the default mode) drops the queued commands that are not marked `always` after
+        /// a failure; `continue` keeps running them.
+        action: FailureMode,
+    },
     /// Set `DriverSeed` to this value.
     SetSeed {
         /// The new seed.
@@ -1075,6 +1095,56 @@ pub fn parse_command_value(value: Value) -> Result<DriverCommand, CommandParseEr
         .validate()
 }
 
+/// A parsed command and whether it was marked `always`.
+///
+/// `always` is not part of [`DriverCommand`]: it belongs to the line or item that holds the
+/// command.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParsedCommand {
+    /// The command.
+    pub command: DriverCommand,
+    /// True when the command still runs after a failure that stops the queue.
+    pub always: bool,
+}
+
+/// Parses one command from JSON text, accepting the top-level key `"always": true`.
+///
+/// # Errors
+///
+/// Returns [`CommandParseError`] under the same conditions as [`parse_command_text`], and when
+/// `always` is not `true` or `false`.
+pub(crate) fn parse_marked_command_text(text: &str) -> Result<ParsedCommand, CommandParseError> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) if value.get(ALWAYS_KEY).is_some() => parse_marked_command_value(value),
+        // Malformed JSON and unmarked commands keep the error messages of `parse_command_text`.
+        _ => parse_command_text(text).map(|command| ParsedCommand {
+            command,
+            always: false,
+        }),
+    }
+}
+
+/// Parses one command from a decoded JSON value, accepting the top-level key `"always": true`.
+///
+/// # Errors
+///
+/// Returns [`CommandParseError`] under the same conditions as [`parse_command_value`], and when
+/// `always` is not `true` or `false`.
+pub(crate) fn parse_marked_command_value(
+    mut value: Value,
+) -> Result<ParsedCommand, CommandParseError> {
+    let always = match value.as_object_mut().and_then(|fields| fields.remove(ALWAYS_KEY)) {
+        None => false,
+        Some(Value::Bool(flag)) => flag,
+        Some(other) => {
+            return Err(CommandParseError::Invalid(format!(
+                "always must be true or false, got {other}"
+            )));
+        }
+    };
+    parse_command_value(value).map(|command| ParsedCommand { command, always })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1491,6 +1561,21 @@ mod tests {
         );
         assert_eq!(parse(r#"{"command":"quit"}"#), DriverCommand::Quit {});
         assert_eq!(
+            parse(r#"{"command":"on_failure","action":"continue"}"#),
+            DriverCommand::OnFailure {
+                action: FailureMode::Continue
+            }
+        );
+        assert!(parse_command_text(r#"{"command":"on_failure","action":"halt"}"#).is_err());
+        assert!(parse_command_text(r#"{"command":"on_failure"}"#).is_err());
+        assert_eq!(
+            parse(r#"{"command":"on_failure","action":"stop"}"#),
+            DriverCommand::OnFailure {
+                action: FailureMode::Stop
+            }
+        );
+        assert_eq!(
+
             parse(r#"{"command":"window_minimize"}"#),
             DriverCommand::WindowMinimize {}
         );
@@ -2018,5 +2103,28 @@ mod tests {
     fn rejects_the_old_command_and_millisecond_keys() {
         assert!(parse_command_text(r#"{"cmd":"quit"}"#).is_err());
         assert!(parse_command_text(r#"{"command":"time_fixed_step","ms":16}"#).is_err());
+    }
+
+    #[test]
+    fn the_always_key_marks_a_json_command_and_is_not_a_command_field() {
+        let marked = parse_marked_command_text(r#"{"command":"quit","always":true}"#)
+            .expect("marked command should parse");
+        assert_eq!(
+            marked,
+            ParsedCommand {
+                command: DriverCommand::Quit {},
+                always: true
+            }
+        );
+        let unmarked =
+            parse_marked_command_text(r#"{"command":"quit"}"#).expect("command should parse");
+        assert!(!unmarked.always);
+        let explicit_false = parse_marked_command_text(r#"{"command":"quit","always":false}"#)
+            .expect("command should parse");
+        assert!(!explicit_false.always);
+        let problem = parse_marked_command_text(r#"{"command":"quit","always":"yes"}"#)
+            .expect_err("a non-boolean always is refused");
+        assert!(problem.to_string().contains("always must be true or false"));
+        assert!(parse_command_text(r#"{"command":"quit","always":true}"#).is_err());
     }
 }

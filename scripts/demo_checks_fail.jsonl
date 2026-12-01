@@ -2,6 +2,8 @@
 //   cargo run --example driver_demo -- --input-script scripts/demo_checks_fail.jsonl --seed 42
 // Expected: two checks fail (a wrong equals and an unknown check name) and the process exits with
 // code 1.
+// Continue mode, so one run reports both failures instead of stopping at the first.
+{"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 {"command":"expect","check":"button_is_green","equals":false}
 {"command":"expect","check":"button_is_green","equals":true}
