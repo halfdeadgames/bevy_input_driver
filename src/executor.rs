@@ -1024,7 +1024,7 @@ mod tests {
 
     fn log_app() -> App {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         register_driver_check_in_world(app.world_mut(), "position".to_owned(), position_check);
         register_driver_check_in_world(app.world_mut(), "not_ready".to_owned(), not_ready_check);
         app
