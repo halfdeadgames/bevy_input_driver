@@ -1,0 +1,23 @@
+# Menu flow regression for examples/s1_menu_flow.rs: New Game -> hero name -> Playing. Run from
+# the crate folder:
+#   cargo run --example s1_menu_flow -- --input-script examples/s1_menu_flow.drive
+# Expected: every line passes and the process exits with code 0.
+
+wait_until_drawn timeout_seconds=30s    # window is up and a real frame was drawn
+
+# Targets are found by Name, not pixels. The button needs a Name component.
+click "New Game"
+
+# The name field is shown after the click above; type like a person would.
+wait_until exists(name="Enter your hero's name") == true timeout_seconds=5s
+type_text "Aria"
+key_tap Enter
+
+# GameState is registered with add_state_check (see the example).
+wait_until GameState == Playing timeout_seconds=5s
+expect GameState == Playing
+expect hero_name == "Aria"              # a second check, same syntax
+
+screenshot target/drive/menu_flow-playing.png
+
+quit                                    # exit code 0 if every expect held
