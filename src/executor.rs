@@ -827,7 +827,7 @@ mod tests {
     #[test]
     fn a_failure_stops_the_script_skips_plain_commands_and_still_runs_always_commands() {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         let ids = enqueue_lines(
             &mut app,
             "scripts/test.drive",
@@ -869,7 +869,7 @@ mod tests {
     #[test]
     fn a_failure_over_send_names_the_command_id_and_does_not_quit() {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         enqueue_lines(
             &mut app,
             "drive/send",
@@ -894,7 +894,7 @@ mod tests {
     #[test]
     fn a_send_failure_still_quits_when_a_launch_script_is_queued() {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         enqueue_lines(&mut app, "drive/send", &["expect state == Playing"]);
         enqueue_lines(
             &mut app,
@@ -911,7 +911,7 @@ mod tests {
     #[test]
     fn a_failure_inside_an_always_command_keeps_the_appended_quit() {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         enqueue_lines(&mut app, "scripts/test.drive", &["expect state == Playing"]);
         enqueue_lines(&mut app, "drive/send", &["always expect state == Playing"]);
         update_until_idle(&mut app);
@@ -949,7 +949,7 @@ mod tests {
     #[test]
     fn quit_waits_for_pending_screenshots() {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         app.world_mut()
             .resource_mut::<DriverStatus>()
             .pending_screenshots
@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn on_failure_continue_keeps_running_after_a_failure() {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         enqueue_lines(
             &mut app,
             "scripts/test.drive",
@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn on_failure_stop_after_continue_stops_again() {
         let mut app = wait_until_app();
-        app.init_resource::<Messages<AppExit>>();
+        app.add_message::<AppExit>();
         enqueue_lines(
             &mut app,
             "scripts/test.drive",
