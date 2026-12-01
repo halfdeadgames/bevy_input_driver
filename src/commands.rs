@@ -307,12 +307,18 @@ pub enum DriverCommand {
         #[serde(default)]
         at: Option<DriverTarget>,
     },
-    /// Press at `from`, move in evenly spaced steps to `to`, and release.
+    /// Press at `from`, move in evenly spaced steps to `to` (or `from` plus `by`), and release.
     Drag {
         /// Start position, `[x, y]` or a game-defined target.
         from: PointerPosition,
-        /// End position, `[x, y]` or a game-defined target.
-        to: PointerPosition,
+        /// End position, `[x, y]` or a game-defined target. Give exactly one of `to` and `by`;
+        /// parsing refuses both or neither, and a command built in Rust fails when queued.
+        #[serde(default)]
+        to: Option<PointerPosition>,
+        /// Offset `[dx, dy]` in plain logical pixels (may be negative) from the start position to
+        /// the end position. It is never a target.
+        #[serde(default)]
+        by: Option<LogicalPoint>,
         /// Button, `Left` by default.
         #[serde(default = "default_mouse_button")]
         button: MouseButton,
@@ -349,12 +355,18 @@ pub enum DriverCommand {
         #[serde(default)]
         id: u64,
     },
-    /// Touch down at `from`, move in evenly spaced steps to `to`, and lift.
+    /// Touch down at `from`, move in evenly spaced steps to `to` (or `from` plus `by`), and lift.
     TouchDrag {
         /// Start position, `[x, y]` or a game-defined target.
         from: PointerPosition,
-        /// End position, `[x, y]` or a game-defined target.
-        to: PointerPosition,
+        /// End position, `[x, y]` or a game-defined target. Give exactly one of `to` and `by`;
+        /// parsing refuses both or neither, and a command built in Rust fails when queued.
+        #[serde(default)]
+        to: Option<PointerPosition>,
+        /// Offset `[dx, dy]` in plain logical pixels (may be negative) from the start position to
+        /// the end position. It is never a target.
+        #[serde(default)]
+        by: Option<LogicalPoint>,
         /// Finger identifier.
         #[serde(default)]
         id: u64,
@@ -834,7 +846,7 @@ impl DriverCommand {
             }
             Self::Drag { from, to, .. } | Self::TouchDrag { from, to, .. } => {
                 matches!(from, PointerPosition::Target(_))
-                    || matches!(to, PointerPosition::Target(_))
+                    || matches!(to, Some(PointerPosition::Target(_)))
             }
             Self::Screenshot { region, .. } => matches!(region, Some(RegionSource::Target(_))),
             _ => false,
@@ -898,22 +910,26 @@ impl DriverCommand {
             Self::Drag {
                 from,
                 to,
+                by,
                 button,
                 frames,
             } => Self::Drag {
                 from: resolve_end(from, &mut resolve)?,
-                to: resolve_end(to, &mut resolve)?,
+                to: to.map(|end| resolve_end(end, &mut resolve)).transpose()?,
+                by,
                 button,
                 frames,
             },
             Self::TouchDrag {
                 from,
                 to,
+                by,
                 id,
                 frames,
             } => Self::TouchDrag {
                 from: resolve_end(from, &mut resolve)?,
-                to: resolve_end(to, &mut resolve)?,
+                to: to.map(|end| resolve_end(end, &mut resolve)).transpose()?,
+                by,
                 id,
                 frames,
             },
@@ -1053,6 +1069,24 @@ impl DriverCommand {
                 padding,
             } => screenshot_region_problem(path, region.as_ref(), *padding),
             Self::Expect { .. } | Self::WaitUntil { .. } => self.expect_comparison().err(),
+            Self::Drag { .. } | Self::TouchDrag { .. } => self.drag_end_problem(),
+            _ => None,
+        }
+    }
+
+    /// Why a `drag` or `touch_drag` has no usable end point: it gives both `to` and `by`, or
+    /// neither. Parsing refuses these; a command built in Rust skips parsing, so queueing checks
+    /// again.
+    pub(crate) fn drag_end_problem(&self) -> Option<String> {
+        let (Self::Drag { to, by, .. } | Self::TouchDrag { to, by, .. }) = self else {
+            return None;
+        };
+        let name = self.name();
+        match (to.is_some(), by.is_some()) {
+            (true, true) => Some(format!("{name} has both \"to\" and \"by\"; remove one")),
+            (false, false) => Some(format!(
+                "{name} needs a \"to\" ([x, y] or a target) or a \"by\" ([dx, dy])"
+            )),
             _ => None,
         }
     }
@@ -1230,7 +1264,8 @@ mod tests {
             parse(r#"{"command":"drag","from":[1,2],"to":[3,4]}"#),
             DriverCommand::Drag {
                 from: PointerPosition::Pixels([1.0, 2.0]),
-                to: PointerPosition::Pixels([3.0, 4.0]),
+                to: Some(PointerPosition::Pixels([3.0, 4.0])),
+                by: None,
                 button: MouseButton::Left,
                 frames: 10
             }
@@ -1323,7 +1358,8 @@ mod tests {
             parse(r#"{"command":"touch_drag","from":[0,0],"to":[9,9],"id":2}"#),
             DriverCommand::TouchDrag {
                 from: PointerPosition::Pixels([0.0, 0.0]),
-                to: PointerPosition::Pixels([9.0, 9.0]),
+                to: Some(PointerPosition::Pixels([9.0, 9.0])),
+                by: None,
                 id: 2,
                 frames: 10
             }
@@ -2012,7 +2048,8 @@ mod tests {
             ),
             DriverCommand::Drag {
                 from: PointerPosition::Pixels([1.0, 2.0]),
-                to: PointerPosition::Target(cell_target(3, 5)),
+                to: Some(PointerPosition::Target(cell_target(3, 5))),
+                by: None,
                 button: MouseButton::Left,
                 frames: 4
             }
@@ -2023,8 +2060,73 @@ mod tests {
             ),
             DriverCommand::TouchDrag {
                 from: PointerPosition::Target(cell_target(3, 5)),
-                to: PointerPosition::Pixels([9.0, 9.0]),
+                to: Some(PointerPosition::Pixels([9.0, 9.0])),
+                by: None,
                 id: 0,
+                frames: 10
+            }
+        );
+    }
+
+    #[test]
+    fn drag_by_parses_an_offset_and_needs_exactly_one_of_to_and_by() {
+        assert_eq!(
+            parse(r#"{"command":"drag","from":[1,2],"by":[100,0]}"#),
+            DriverCommand::Drag {
+                from: PointerPosition::Pixels([1.0, 2.0]),
+                to: None,
+                by: Some([100.0, 0.0]),
+                button: MouseButton::Left,
+                frames: 10
+            }
+        );
+        assert!(matches!(
+            parse(r#"{"command":"touch_drag","from":[1,2],"by":[-3,4]}"#),
+            DriverCommand::TouchDrag {
+                by: Some([-3.0, 4.0]),
+                to: None,
+                ..
+            }
+        ));
+        for (text, expected) in [
+            (
+                r#"{"command":"drag","from":[1,2],"to":[3,4],"by":[1,1]}"#,
+                "drag has both \"to\" and \"by\"; remove one",
+            ),
+            (
+                r#"{"command":"drag","from":[1,2]}"#,
+                "drag needs a \"to\" ([x, y] or a target) or a \"by\" ([dx, dy])",
+            ),
+            (
+                r#"{"command":"touch_drag","from":[1,2],"to":[3,4],"by":[1,1]}"#,
+                "touch_drag has both \"to\" and \"by\"; remove one",
+            ),
+            (
+                r#"{"command":"touch_drag","from":[1,2]}"#,
+                "touch_drag needs a \"to\" ([x, y] or a target) or a \"by\" ([dx, dy])",
+            ),
+        ] {
+            let problem = parse_command_text(text).expect_err("to and by are exclusive");
+            let message = problem.to_string();
+            assert!(message.contains(expected), "{text}: {message}");
+        }
+    }
+
+    #[test]
+    fn resolving_a_drag_by_keeps_the_offset() {
+        let command =
+            parse(r#"{"command":"drag","from":{"target":"cell","column":1,"row":1},"by":[100,0]}"#);
+        assert!(command.has_targets());
+        let resolved = command
+            .resolve_targets(|_| -> Result<Vec2, String> { Ok(Vec2::new(5.0, 6.0)) })
+            .expect("resolution should succeed");
+        assert_eq!(
+            resolved,
+            DriverCommand::Drag {
+                from: PointerPosition::Pixels([5.0, 6.0]),
+                to: None,
+                by: Some([100.0, 0.0]),
+                button: MouseButton::Left,
                 frames: 10
             }
         );
@@ -2094,7 +2196,8 @@ mod tests {
             resolved,
             DriverCommand::Drag {
                 from: PointerPosition::Pixels([1.0, 0.0]),
-                to: PointerPosition::Pixels([2.0, 0.0]),
+                to: Some(PointerPosition::Pixels([2.0, 0.0])),
+                by: None,
                 button: MouseButton::Left,
                 frames: 10
             }

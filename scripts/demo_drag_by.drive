@@ -1,0 +1,9 @@
+# Self-checking test of a relative drag for examples/driver_demo.rs. Run from the crate folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_drag_by.drive --seed 42
+# Expected: every check passes and the process exits with code 0. The square starts at left 400,
+# top 250; dragging from [450, 300] by [200, 80] ends at [650, 380], the same as
+# `drag [450, 300] [650, 380]`, so the square lands at left 600, top 330.
+wait_until_drawn
+drag [450, 300] by=[200, 80] frames=12
+expect square_top_left == [600, 330]
+quit

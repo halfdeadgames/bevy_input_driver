@@ -95,6 +95,8 @@ A plain number in these fields is allowed and means the field's own unit, exactl
 
 A position slot is any of: `at` (on `mouse_move`, `click`, `touch`) and `from` and `to` (on `drag` and `touch_drag`).
 
+Instead of `to`, `drag` and `touch_drag` can take `by`, an `[dx, dy]` offset in logical pixels from the start position. Write it as a named field, `drag "Volume Handle" by=[100, 0]`; the offset is only ever a pair of numbers, never a name or target. Give exactly one of `to` and `by`; giving both or neither is rejected when the line is parsed, before the script runs.
+
 | Text | Meaning | JSON |
 | --- | --- | --- |
 | `[140, 80]` | Pixel position, logical pixels | `{"x":140,"y":80}` for `click`, `mouse_move`, `touch`; `[140,80]` for `from` and `to` |
@@ -156,7 +158,7 @@ Rules for every table:
 | `mouse_down` | | `button` (default `Left`) | `mouse_down button=Right` | `{"command":"mouse_down","button":"Right"}` |
 | `mouse_up` | | `button` | `mouse_up` | `{"command":"mouse_up"}` |
 | `click` | position (optional) | `button` | `click cell(column=3, row=5)` | `{"command":"click","at":{"target":"cell","column":3,"row":5}}` |
-| `drag` | `from`, `to` | `button`, `frames` (default 10) | `drag [10, 20] [200, 20] frames=30 button=Right` | `{"command":"drag","from":[10,20],"to":[200,20],"button":"Right","frames":30}` |
+| `drag` | `from`, and one of `to` or `by` | `button`, `frames` (default 10) | `drag [10, 20] [200, 20] frames=30 button=Right`, or `drag "Volume Handle" by=[100, 0]` | `{"command":"drag","from":[10,20],"to":[200,20],"button":"Right","frames":30}`, or `{"command":"drag","from":"Volume Handle","by":[100,0]}` |
 | `scroll` | `x`, `y` (both optional, default 0) | `unit` (default `line`) | `scroll 0 -3 unit=pixel` | `{"command":"scroll","x":0,"y":-3,"unit":"pixel"}` |
 
 `click` with no position clicks where the cursor is, as JSON does with no `at`, `x`, or `y`. `scroll y=-3` skips `x`.
@@ -166,7 +168,7 @@ Rules for every table:
 | Command | Positional | Optional | Example text | Equivalent JSON |
 | --- | --- | --- | --- | --- |
 | `touch` | `phase`, position | `id` (default 0) | `touch started [5, 6] id=1` | `{"command":"touch","phase":"started","x":5,"y":6,"id":1}` |
-| `touch_drag` | `from`, `to` | `id`, `frames` (default 10) | `touch_drag [0, 0] [90, 90] frames=20` | `{"command":"touch_drag","from":[0,0],"to":[90,90],"frames":20}` |
+| `touch_drag` | `from`, and one of `to` or `by` | `id`, `frames` (default 10) | `touch_drag [0, 0] [90, 90] frames=20`, or `touch_drag [0, 0] by=[90, 90]` | `{"command":"touch_drag","from":[0,0],"to":[90,90],"frames":20}`, or `{"command":"touch_drag","from":[0,0],"by":[90,90]}` |
 | `pinch` | `delta` | | `pinch 0.5` | `{"command":"pinch","delta":0.5}` |
 | `rotate` | `delta` | | `rotate -0.25` | `{"command":"rotate","delta":-0.25}` |
 | `pan` | `x`, `y` | | `pan 10 -4` | `{"command":"pan","x":10,"y":-4}` |

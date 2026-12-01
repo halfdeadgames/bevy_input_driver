@@ -49,10 +49,10 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `mouse_move` | `{"command":"mouse_move","x":100,"y":80}` or `{"command":"mouse_move","at":{"target":"cell","column":3,"row":5}}` |
 | `mouse_down` / `mouse_up` | `{"command":"mouse_down","button":"Right"}` |
 | `click` | `{"command":"click","x":140,"y":80}` (moves first when `x` and `y` or `at` are given) |
-| `drag` | `{"command":"drag","from":[450,300],"to":[200,300],"frames":10}` (`from` and `to` can each be a target object) |
+| `drag` | `{"command":"drag","from":[450,300],"to":[200,300],"frames":10}` (`from` and `to` can each be a target object; give `"by":[200,0]`, an offset in logical pixels that may be negative, instead of `to` to end at `from` plus the offset) |
 | `scroll` | `{"command":"scroll","y":-3,"unit":"line"}` (`line` or `pixel`) |
 | `touch` | `{"command":"touch","phase":"started","x":50,"y":60,"id":0}` (`started`, `moved`, `ended`, `canceled`) |
-| `touch_drag` | `{"command":"touch_drag","from":[0,0],"to":[100,100],"id":0,"frames":10}` |
+| `touch_drag` | `{"command":"touch_drag","from":[0,0],"to":[100,100],"id":0,"frames":10}` (takes `by` instead of `to`, like `drag`) |
 | `pinch` / `rotate` | `{"command":"pinch","delta":0.5}` |
 | `pan` | `{"command":"pan","x":10,"y":0}` |
 | `double_tap` | `{"command":"double_tap"}` |
@@ -99,7 +99,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 
 Frame counts (`hold_frames`, `frames`, and `wait_frames`) are capped at 100000 per command; larger values are rejected. `click`, `drag`, `touch`, `touch_drag`, and `scroll` end with an extra frame so `bevy_picking`, which reads window events a frame late, has finished before the next command (such as a screenshot) runs. `drive/clear` also cancels touches the driver started, and pauses time again if a `step_frames` was running.
 
-Every command is visible to game systems for at least one frame of its own. `key_tap` is down, wait `hold_frames`, up, wait one frame, because a press and release in one frame are invisible to `pressed()`. `drag` moves to `from`, presses, makes `frames` evenly spaced moves ending exactly at `to`, and releases.
+Every command is visible to game systems for at least one frame of its own. `key_tap` is down, wait `hold_frames`, up, wait one frame, because a press and release in one frame are invisible to `pressed()`. `drag` moves to `from`, presses, makes `frames` evenly spaced moves ending exactly at `to`, or at `from` plus `by`, and releases.
 
 ## Live use over BRP
 
@@ -381,7 +381,7 @@ A target without `In` fails with `target "<name>" takes no arguments, got <argum
 Then write a target object where a position goes:
 
 - `mouse_move`, `click`, and `touch` take `"at": {"target":"cell","column":3,"row":5}` in place of `x` and `y`. Giving `at` together with `x` or `y` is rejected.
-- `drag` and `touch_drag` take a target object in place of either `[x, y]` in `from` and `to`, such as `"from":{"target":"cell","column":1,"row":1},"to":[400,300]`.
+- `drag` and `touch_drag` take a target object in place of either `[x, y]` in `from` and `to`, such as `"from":{"target":"cell","column":1,"row":1},"to":[400,300]`. `by` is always plain numbers, never a target.
 
 The key `target` holds the name, so your system never receives an argument called `target`. Every other key is passed through unchanged.
 

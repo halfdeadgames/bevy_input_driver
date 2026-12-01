@@ -75,6 +75,8 @@ enum Kind {
     Any,
     /// `[x, y]`, a quoted entity name, or a target.
     Position,
+    /// `[dx, dy]`: a pair of numbers, never a name or a target.
+    Offset,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,7 +198,8 @@ static COMMANDS: &[CommandSpec] = &[
         name: "drag",
         fields: &[
             required("from", Kind::Position).hinted(POSITION_HINT),
-            required("to", Kind::Position).hinted(POSITION_HINT),
+            optional("to", Kind::Position),
+            optional("by", Kind::Offset),
             optional("button", Kind::Text),
             optional("frames", Kind::Number),
         ],
@@ -224,7 +227,8 @@ static COMMANDS: &[CommandSpec] = &[
         name: "touch_drag",
         fields: &[
             required("from", Kind::Position).hinted(POSITION_HINT),
-            required("to", Kind::Position).hinted(POSITION_HINT),
+            optional("to", Kind::Position),
+            optional("by", Kind::Offset),
             optional("id", Kind::Number),
             optional("frames", Kind::Number),
         ],
@@ -631,6 +635,7 @@ fn expected_message(kind: Kind, field: &str, item: &Item) -> String {
         Kind::Boolean => "true or false",
         Kind::Any => "a value",
         Kind::Position => "a position ([x, y], a quoted entity name, or a target such as cell)",
+        Kind::Offset => "an offset such as [100, 0]",
     };
     format!(
         "expected {wanted} for \"{field}\", found {}",
@@ -743,6 +748,13 @@ fn convert_value(item: &Item, kind: Kind, field: &str) -> ParseResult<Value> {
             _ => Err(wrong()),
         },
         Kind::Position => convert_position(item, field),
+        Kind::Offset => match &item.value {
+            ItemValue::List(items) => {
+                let pair = pixel_pair(items, item.column, field)?;
+                Ok(Value::Array(pair.into()))
+            }
+            _ => Err(wrong()),
+        },
         Kind::Any => match &item.value {
             ItemValue::Word(text) | ItemValue::Text(text) => Ok(Value::String(text.clone())),
             ItemValue::Number { number, .. } => Ok(Value::Number(number.clone())),
@@ -1915,6 +1927,34 @@ mod tests {
     }
 
     #[test]
+    fn drag_by_reads_a_named_offset_pair() {
+        assert_eq!(
+            parse(r#"drag "Volume Handle" by=[100, 0]"#),
+            parse_command_text(r#"{"command":"drag","from":"Volume Handle","by":[100,0]}"#)
+                .expect("json")
+        );
+        assert_eq!(
+            parse("touch_drag [1, 2] by=[-3, 4] id=2"),
+            parse_command_text(r#"{"command":"touch_drag","from":[1,2],"by":[-3,4],"id":2}"#)
+                .expect("json")
+        );
+        for (line, expected) in [
+            ("drag [1, 2]", "drag needs a \"to\""),
+            (
+                "drag [1, 2] [3, 4] by=[1, 1]",
+                "drag has both \"to\" and \"by\"",
+            ),
+        ] {
+            assert!(parse_error(line).message.contains(expected), "{line}");
+        }
+        assert!(
+            parse_error("drag [1, 2] by=Handle")
+                .message
+                .contains("an offset")
+        );
+    }
+
+    #[test]
     fn a_line_break_inside_a_text_command_is_refused() {
         assert_eq!(parse_error("quit\nquit").column, None);
     }
@@ -2355,11 +2395,7 @@ mod tests {
 
     #[test]
     fn a_missing_required_field_names_the_hint() {
-        assert!(
-            parse_error("drag [1, 2]")
-                .message
-                .contains("a position such as")
-        );
+        assert!(parse_error("drag").message.contains("a position such as"));
         assert!(parse_error("expect").message.contains("needs a check name"));
         assert!(parse_error("remote").message.contains("a method name"));
     }

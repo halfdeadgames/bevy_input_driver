@@ -431,8 +431,19 @@ fn pixel_position(x: Option<f32>, y: Option<f32>) -> Option<Vec2> {
 
 // Parsing guarantees every pointer command has pixels once its targets are resolved. A command
 // built by hand without them expands to nothing, because there is nowhere to point.
-fn drag_ends(from: &PointerPosition, to: &PointerPosition) -> Option<(Vec2, Vec2)> {
-    from.pixels().zip(to.pixels())
+// The end is `to`, or the start plus `by`; validation guarantees exactly one of them is given.
+fn drag_ends(
+    from: &PointerPosition,
+    to: Option<&PointerPosition>,
+    by: Option<[f32; 2]>,
+) -> Option<(Vec2, Vec2)> {
+    let start = from.pixels()?;
+    let end = match (to, by) {
+        (Some(end), None) => end.pixels()?,
+        (None, Some(offset)) => start + Vec2::from(offset),
+        _ => return None,
+    };
+    Some((start, end))
 }
 
 /// Expands one command into primitive steps. Every input step is followed by an
@@ -442,6 +453,15 @@ fn drag_ends(from: &PointerPosition, to: &PointerPosition) -> Option<(Vec2, Vec2
 /// [`DriverStep::ResolveTargets`], because the target's pixels are unknown until it runs.
 #[must_use]
 pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
+    // A drag built in Rust skips parsing, so a missing or doubled end point becomes a failing
+    // step, as a hand-built `Expect` with a bad comparison does, instead of expanding to nothing.
+    if let Some(problem) = command.drag_end_problem() {
+        return vec![DriverStep::Check {
+            check: command.name().to_owned(),
+            arguments: Value::Null,
+            comparison: Err(problem),
+        }];
+    }
     if command.has_targets() {
         return vec![DriverStep::ResolveTargets(command.clone())];
     }
@@ -471,9 +491,10 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
         DriverCommand::Drag {
             from,
             to,
+            by,
             button,
             frames,
-        } => drag_ends(from, to).map_or_else(Vec::new, |(from, to)| {
+        } => drag_ends(from, to.as_ref(), *by).map_or_else(Vec::new, |(from, to)| {
             mouse_drag_steps(from, to, *button, *frames)
         }),
         DriverCommand::Scroll { x, y, unit } => {
@@ -498,9 +519,10 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
         DriverCommand::TouchDrag {
             from,
             to,
+            by,
             id,
             frames,
-        } => drag_ends(from, to).map_or_else(Vec::new, |(from, to)| {
+        } => drag_ends(from, to.as_ref(), *by).map_or_else(Vec::new, |(from, to)| {
             touch_drag_steps(from, to, *id, *frames)
         }),
         DriverCommand::Pinch { delta } => then_end_frame(DriverStep::Pinch { delta: *delta }),
@@ -1234,6 +1256,43 @@ mod tests {
             .position(|step| matches!(step, DriverStep::MouseUp { .. }));
         assert!(down < up);
         assert_eq!(steps.last(), Some(&DriverStep::EndFrame));
+    }
+
+    #[test]
+    fn drag_by_ends_at_the_start_plus_the_offset() {
+        let by_steps = expand(r#"{"command":"drag","from":[10,20],"by":[100,50],"frames":4}"#);
+        let to_steps = expand(r#"{"command":"drag","from":[10,20],"to":[110,70],"frames":4}"#);
+        assert_eq!(by_steps, to_steps);
+        let touch_by = expand(r#"{"command":"touch_drag","from":[1,1],"by":[2,2],"id":7}"#);
+        let touch_to = expand(r#"{"command":"touch_drag","from":[1,1],"to":[3,3],"id":7}"#);
+        assert_eq!(touch_by, touch_to);
+    }
+
+    #[test]
+    fn a_hand_built_drag_without_one_end_point_expands_to_a_failing_step() {
+        for (to, by) in [
+            (None, None),
+            (Some(PointerPosition::Pixels([1.0, 1.0])), Some([1.0, 1.0])),
+        ] {
+            let command = DriverCommand::Drag {
+                from: PointerPosition::Pixels([0.0, 0.0]),
+                to,
+                by,
+                button: MouseButton::Left,
+                frames: 4,
+            };
+            let steps = expand_command(&command);
+            assert!(
+                matches!(
+                    steps.as_slice(),
+                    [DriverStep::Check {
+                        comparison: Err(_),
+                        ..
+                    }]
+                ),
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]

@@ -1373,7 +1373,10 @@ mod tests {
             unreachable!("a drag");
         };
         assert!(matches!(from, crate::commands::PointerPosition::Target(_)));
-        assert!(matches!(to, crate::commands::PointerPosition::Target(_)));
+        assert!(matches!(
+            to,
+            Some(crate::commands::PointerPosition::Target(_))
+        ));
     }
 
     #[test]
