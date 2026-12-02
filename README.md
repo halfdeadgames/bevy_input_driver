@@ -272,6 +272,32 @@ When `--port` is not given, every `drive.py` action reads the file. It checks th
 
 A game repo should add `.drive/` to its `.gitignore`.
 
+## Python client (pytest)
+
+`tools/drive_client.py` lets a Python test launch the game off screen, send `.drive` lines, wait for each one to finish, and check values. A failed command raises `DriveError` (an `AssertionError`), and the message names the command text.
+
+```python
+from drive_client import Game, DriveError
+
+with Game.launch(example="s1_menu_flow", seed=42) as game:
+    game.send('click "New Game"', 'type_text "Ayla"', "key_tap Enter")
+    assert game.read("GameState") == "Playing"
+```
+
+- `Game.launch(exe=, example=, bin=, features=, release=, seed=, on_screen=, timeout=, log_path=, extra=)`: starts the game and waits for its first drawn frame. Give exactly one of `exe`, `example`, or `bin`. It builds with cargo for `example` and `bin`.
+  Without `log_path` the log goes to a new temp folder. `close()` deletes that folder when the game exited with code 0, and keeps it after any other outcome (a nonzero code, a kill, or an error in the `with` block) so you can read the log. A folder you pass with `log_path` is never deleted.
+- `Game.connect(port)`: attaches to a game that is already running.
+- `game.send(*lines, timeout=30.0)`: sends `.drive` lines or command dicts, waits for them, and returns the results. It raises `DriveError` when one failed, was skipped, is missing, or timed out.
+- `game.read(check)`: returns a check's value as plain JSON.
+- `game.rpc(method, params=None)`: calls any `drive/*` method and returns its result.
+- `game.status()` and `game.list(section=None)`: return `drive/status` and `drive/list`.
+- `game.close()`: sends quit, kills the game if it does not exit, and returns the exit code. The `with` block calls it for you.
+- `game.port`, `game.pid`, and `game.log_path`: where the game listens, its process id, and its log file.
+
+`drive_client.py` needs `drive.py` in the same folder. Copy both files, or add `tools/` to `sys.path`. It uses only the standard library. See "Python tools: requirements" for the Python version.
+
+The sample tests in `tools/pytest_example/` show a `game` fixture and three tests for `examples/s1_menu_flow.rs`. They need `pip install pytest` (pytest 8 or newer). Run them from the crate folder with `python -m pytest tools/pytest_example`. The first run builds the example with cargo.
+
 ## Launch file
 
 A JSON Lines file with one command per line. Blank lines and lines starting with `//` or `#` are skipped. The whole file is parsed first. If the file can't be read, a line is not a valid command, or `--drive-script` has no path after it, nothing is queued. The problem, with the file name and line number where they apply, is logged and recorded in `drive/status` under `errors`, and the game exits with code 2. A mistyped path ends the run instead of leaving the game idle. Code 2 tells a test runner the script never ran. Code 1 means it ran and a command failed.
