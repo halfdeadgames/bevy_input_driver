@@ -358,10 +358,10 @@ The tools in `tools/`:
 - `check_failure_counters.py`: checks that every kind of failure has its own `*_failed` counter.
 - `command_table.py`: prints a markdown outline of every script command from `src/commands.rs`.
 - `test_drive.py`: unit tests for `drive.py` that need no game. Run `python -I -m unittest discover -s tools -p "test_*.py"`.
-- `drive_client.py`: a Python client for pytest and other test harnesses (see "Python client (pytest)").
-- `test_drive_client.py` and `test_drive_status.py`: unit tests for `drive_client.py` and for the `status` text of `drive.py`, run by the same command.
+- `drive_client.py`: a Python client that lets pytest and other test harnesses drive the game (see "Python client (pytest)").
+- `test_drive_client.py` and `test_drive_status.py`: unit tests for `drive_client.py` and for the `status` text that `drive.py` prints. The `unittest` command in the line above runs them too.
 
-`drive_client.py` is a Python client for test harnesses; it also uses only the standard library. Its sample tests in `tools/pytest_example/` also need pytest: run `pip install pytest` (pytest 8 or newer). See "Python client (pytest)" below.
+`drive_client.py` also uses only the standard library. Its sample tests in `tools/pytest_example/` are the one exception: they need pytest 8 or newer. To install it, run `pip install pytest`. See "Python client (pytest)" below for how to use the client.
 
 ## Python client (pytest)
 
