@@ -245,6 +245,12 @@ pub fn execute_driver_steps(
                     queue_log(&mut commands, text);
                     break;
                 }
+                // Like a check, the read runs after this system, so the next frame must see its
+                // outcome before another command starts.
+                DriverStep::ReadCheck { check, arguments } => {
+                    queue_read(&mut commands, check, arguments);
+                    break;
+                }
                 DriverStep::ResolveTargets(command) => {
                     queue.begin_target_resolution();
                     queue_target_resolution(&mut commands, command, queue.generation());
@@ -342,6 +348,31 @@ fn queue_log(commands: &mut Commands, text: String) {
                 .resource_mut::<DriverStatus>()
                 .note_log_failure(&reason),
         };
+    });
+}
+
+/// Queues a world command that runs a check once and records its value on the running `read`
+/// command.
+///
+/// The check runs through [`run_check`] and never through `note_check_result`, so a read adds
+/// nothing to the `checks` list and never counts in `checks_failed`. An unknown name fails the
+/// command; a check that errors right now leaves it ok with no value.
+fn queue_read(commands: &mut Commands, check: String, arguments: Value) {
+    commands.queue(move |world: &mut World| {
+        let label = if arguments.is_null() {
+            check.clone()
+        } else {
+            format!("{check}({arguments})")
+        };
+        let outcome = run_check(world, &check, arguments);
+        let mut status = world.resource_mut::<DriverStatus>();
+        match outcome {
+            Ok(value) => status.note_read(&label, value),
+            Err(problem @ CheckError::Unknown { .. }) => {
+                status.note_read_failure(&problem.to_string());
+            }
+            Err(problem) => status.note_read_error(&label, &problem.to_string()),
+        }
     });
 }
 
@@ -479,6 +510,7 @@ fn apply_step(
         | DriverStep::Quit
         | DriverStep::Check { .. }
         | DriverStep::Log { .. }
+        | DriverStep::ReadCheck { .. }
         | DriverStep::BeginCommand(_)
         | DriverStep::EndCommand
         | DriverStep::BeginSteppedFrames
@@ -1231,6 +1263,72 @@ mod tests {
         assert_eq!(status.checks_failed, 0);
         assert!(status.checks.is_empty());
         assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+    }
+
+    #[test]
+    fn a_read_records_the_value_without_touching_the_checks() {
+        let mut app = log_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &["read position", "read state", "quit"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            status.results[0].value,
+            Some(serde_json::json!([13.12, 3.25]))
+        );
+        assert_eq!(status.results[0].outcome, CommandOutcome::Ok);
+        assert_eq!(status.results[0].message, None);
+        assert_eq!(
+            status.results[1].value,
+            Some(serde_json::json!("NameEntry"))
+        );
+        assert!(status.checks.is_empty());
+        assert_eq!(status.checks_failed, 0);
+        assert_eq!(status.reads_failed, 0);
+        assert!(status.errors.is_empty());
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn a_read_of_a_check_that_errors_is_ok_with_an_error_message_and_no_value() {
+        let mut app = log_app();
+        enqueue_lines(&mut app, "drive/send", &["read not_ready"]);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(outcomes(status), vec![(1, CommandOutcome::Ok)]);
+        assert_eq!(status.results[0].value, None);
+        assert_eq!(
+            status.results[0].message.as_deref(),
+            Some("error: not ready")
+        );
+        assert_eq!(status.reads_failed, 0);
+        assert!(status.errors.is_empty());
+    }
+
+    #[test]
+    fn a_read_of_an_unknown_check_fails_and_counts_in_reads_failed() {
+        let mut app = log_app();
+        enqueue_lines(&mut app, "drive/send", &["read nope"]);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(outcomes(status), vec![(1, CommandOutcome::Failed)]);
+        assert_eq!(status.results[0].value, None);
+        assert_eq!(status.reads_failed, 1);
+        assert_eq!(status.checks_failed, 0);
+        assert!(status.checks.is_empty());
+        assert_eq!(status.errors.len(), 1);
+        assert!(
+            status.errors[0].starts_with(r#"command 1: read nope: no check named "nope""#),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(crate::checks::exit_for_failures(status), AppExit::error());
     }
 
     // A game with save and load hooks that both return `outcome`, or with no hooks at all.

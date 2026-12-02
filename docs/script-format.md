@@ -131,7 +131,7 @@ A shorter sugar for this is possible; see Settled question 3. It is not part of 
 
 Optional fields use the same values: `frames=30`, `button=Right`, `hold_frames=3`, `text="a"`, `cursor=[0, 2]`, `params={"resource": "game::Score"}`.
 
-## 5. The 54 commands (E1)
+## 5. The 55 commands (E1)
 
 Rules for every table:
 
@@ -247,7 +247,7 @@ A non-UI entity or a game-registered target only gives a point, so it fails with
 
 #### Stopping on the first failure, and `always`
 
-A failure is a failed `expect`, a `wait_until` that timed out, a target that could not be resolved, a `remote` call that failed, a `wait_until_drawn` that timed out, or a `save_state` or `load_state` that failed. By default the first failure stops the run:
+A failure is a failed `expect`, a `wait_until` that timed out, a target that could not be resolved, a `remote` call that failed, a `wait_until_drawn` that timed out, a `log` or `read` that names an unknown check, or a `save_state` or `load_state` that failed. By default the first failure stops the run:
 
 - Every queued command that is not marked `always` is dropped. Each one gets a result with the outcome `skipped` and the message `skipped after the failure at <path>:<line>` (`command <id>` over `drive/send`), and adds 1 to `commands_skipped` in `drive/status`.
 - Everything the driver holds (keys, buttons, touches, gamepad inputs) is released, as `drive/clear` does.
@@ -302,6 +302,15 @@ Section 6 covers `expect` in full.
 `log` writes a note that a script reader, an AI agent, or a test runner can read later. It writes an `info!` line such as `input driver log: scripts/x.drive:17: player ended at [13.12,3.25]` and adds an entry to the `notes` list of `drive/status`: the command's `id`, `source`, and `line` (as in `results`) and the filled-in `text`. The list keeps the latest 50 entries, oldest first.
 
 A name in braces is replaced by the value of the check with that name, read when the command runs. Only checks that take no arguments can be named, and the braces hold the name and nothing else. A string value is written without quotes; any other value is compact JSON, such as `[13.12,3.25]`. Write `{{` and `}}` for a literal `{` and `}`; an unclosed `{` or a lone `}` is a parse error. Reading a check for a note is not an `expect`: it adds nothing to `checks` and never counts in `checks_failed`. In a launch script, a name that no check has stops the run before it starts, with code 2 (see section 7). Sent over `drive/send`, the same unknown name fails the `log` command instead, like an unknown check in `expect`; it counts in `logs_failed` of `drive/status`, so a `quit` exits with code 1. A check that exists but returns an error right now is written inline as `{player_position: error: <message>}`, and the command passes. Like any command, `log` is skipped after an earlier failure unless it is marked `always`.
+
+### Read
+
+| Command | Positional | Optional | Example text | Equivalent JSON |
+| --- | --- | --- | --- | --- |
+| `read` | check (bare word or call), and no comparison | none | `read GameState` | `{"command":"read","check":"GameState"}` |
+| `read` with a call | check call | none | `read resource(type=Score, path=".points")` | `{"command":"read","check":"resource","arguments":{"type":"Score","path":".points"}}` |
+
+`read` runs a check once and records its value. It never passes or fails: it takes the same check forms as `expect` but no comparison, and a comparison after the check is a parse error that names `read`. The value goes in the new `value` field of the command's entry in `results` (absent for every other command), and `read` writes an `info!` line such as `input driver read: scripts/x.drive:4: GameState = "Playing"`, with the value as compact JSON. Reading a check is not an `expect`: it adds nothing to `checks` and never counts in `checks_failed`. In a launch script, a name that no check has stops the run before it starts, with code 2 (see section 7). Sent over `drive/send`, the same unknown name fails the `read` command and adds the error to `errors`, prefixed with where the command came from; it counts in `reads_failed` of `drive/status`, so a `quit` exits with code 1. A check that exists but returns an error right now leaves the command `ok` with no `value`, and `message` holds `error: <problem>`. Like any command, `read` is skipped after an earlier failure unless it is marked `always`. Over `tools/drive.py send --wait`, each read prints a line `read <text> = <value>`.
 
 ### Remote
 
@@ -362,7 +371,7 @@ A non-number on the right of `<`, `<=`, `>`, or `>=` is a parse error (section 7
 
 The failing line is shown in its original text form. A JSON Lines script shows the JSON line as the text. A command sent over `drive/send` has no line, so its prefix is `command <id>: <text>: <reason>` (for example `command 7: expect state == Playing: expected "Playing", got "Menu"`), where the text is the text line of a string item or the compact JSON of an object item. `drive/send` replies with the ids of the commands it queued.
 
-Every queued command also gets one entry in the `results` list of `drive/status`: `{"id":17,"source":"scripts/menu.drive","line":9,"text":"expect GameState == Playing","outcome":"failed","message":"..."}`. The outcome is `ok`, `failed`, or `skipped`; `message` is null when the outcome is `ok`, and `line` is null for `drive/send`. The list keeps the latest 200 results, oldest first.
+Every queued command also gets one entry in the `results` list of `drive/status`: `{"id":17,"source":"scripts/menu.drive","line":9,"text":"expect GameState == Playing","outcome":"failed","message":"..."}`. The outcome is `ok`, `failed`, or `skipped`; `message` is null when the outcome is `ok` (except for a `read` whose check returned an error, which is `ok` with the message `error: <problem>`), and `line` is null for `drive/send`. A `read` also adds `"value"` with what it read; no other command has that key. The list keeps the latest 200 results, oldest first.
 
 ### Built-in checks: state, resource, component, and exists
 
@@ -430,13 +439,13 @@ Rules:
 | Code | Meaning |
 | --- | --- |
 | 0 | Every command ran and none failed. |
-| 1 | A command failed while the script ran. |
+| 1 | A command failed while the script ran. Every failure counter in `drive/status` (`checks_failed`, `targets_failed`, `remote_calls_failed`, `drawn_waits_failed`, `logs_failed`, `reads_failed`, `state_operations_failed`) turns a `quit` into this code. |
 | 2 | The script could not be used, so nothing ran. |
 | 3 | The game exited before the script finished. |
 | 101 | The game panicked. This is Rust's own code; the driver does not change it. |
 
 - The end of a launch script quits, exactly like a `quit` line, so `quit` is optional. A script whose last command is `quit` gets no second one.
-- After the script parses, and before any command runs, the driver checks every name that must be registered: the check in `expect` and `wait_until`, each `{check}` placeholder in `log`, and the target kind in every position or region (`click cell(column=3)` names the target `cell`). Each unknown name is reported with the script path and line, and a close match is suggested. All of them are listed, not only the first, and the run exits with code 2.
+- After the script parses, and before any command runs, the driver checks every name that must be registered: the check in `expect`, `wait_until`, and `read`, each `{check}` placeholder in `log`, and the target kind in every position or region (`click cell(column=3)` names the target `cell`). Each unknown name is reported with the script path and line, and a close match is suggested. All of them are listed, not only the first, and the run exits with code 2.
 - Entity names (`click "New Game"`) are not checked this way, because the entities spawn later. They fail at run time with code 1, as do names sent over `drive/send` and `remote` method names.
 - Code 3 means the game wrote its own exit, or its last window closed, before the script reached its `quit`. The error names the script line still running (`running line: t.drive:6`), or else the next line that had not started: `the game exited before the script finished; next line: t.drive:7`. If the game exited with its own error code (1 or higher), that code is kept, so code 3 only appears when the game's own exit was a success.
 

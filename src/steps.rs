@@ -229,6 +229,13 @@ pub enum DriverStep {
         /// The text as written, with check names in braces.
         text: String,
     },
+    /// Run a registered check once and record its value without passing or failing.
+    ReadCheck {
+        /// Name the check was registered under.
+        check: String,
+        /// Input handed to the check.
+        arguments: Value,
+    },
     /// Call a Bevy Remote Protocol method in this world and record a failure.
     RemoteCall {
         /// Method name.
@@ -687,6 +694,14 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
         DriverCommand::Log { text } => {
             vec![DriverStep::EndFrame, DriverStep::Log { text: text.clone() }]
         }
+        // The barrier lets game systems react to every earlier input before the check is read.
+        DriverCommand::Read { check, arguments } => vec![
+            DriverStep::EndFrame,
+            DriverStep::ReadCheck {
+                check: check.clone(),
+                arguments: arguments.clone().unwrap_or_default(),
+            },
+        ],
         // The first barrier lets the game react to earlier input before the call; the last lets
         // game systems see the change next frame.
         DriverCommand::Remote { method, parameters } => vec![
@@ -1482,6 +1497,20 @@ mod tests {
                     check: "hp".to_owned(),
                     arguments: Value::Null,
                     comparison: Ok(Some(Comparison::Equals(Value::from(3)))),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn read_ends_the_frame_before_it_reads() {
+        assert_eq!(
+            expand(r#"{"command":"read","check":"hp"}"#),
+            vec![
+                DriverStep::EndFrame,
+                DriverStep::ReadCheck {
+                    check: "hp".to_owned(),
+                    arguments: Value::Null,
                 }
             ]
         );

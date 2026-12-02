@@ -201,6 +201,9 @@ pub struct DriverStatus {
     /// capped, and `drive/clear` does not reset it, because a `quit` turns any failure into exit
     /// code 1.
     pub logs_failed: u64,
+    /// `read` commands that failed because the check name is not registered. Never capped, and
+    /// `drive/clear` does not reset it, because a `quit` turns any failure into exit code 1.
+    pub reads_failed: u64,
     /// `save_state` and `load_state` commands that failed: no hooks registered, the hook could
     /// not run, or the hook returned an error such as a missing file. Never capped, and
     /// `drive/clear` does not reset it, because a `quit` turns any failure into exit code 1.
@@ -253,8 +256,13 @@ pub struct CommandResult {
     pub text: String,
     /// How the command ended.
     pub outcome: CommandOutcome,
-    /// Why it failed or was skipped; none when it is ok.
+    /// Why it failed or was skipped; none when it is ok, except that a `read` whose check
+    /// returned an error is ok with no `value` and the reason here as `error: <problem>`.
     pub message: Option<String>,
+    /// What a `read` command read, as JSON; absent for every other command, and for a `read`
+    /// that failed or whose check returned an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -262,6 +270,9 @@ pub(crate) struct ActiveCommand {
     origin: Arc<CommandOrigin>,
     failed: bool,
     started: Instant,
+    // Set by a running `read`, and carried into the command's result when it finishes ok.
+    read_value: Option<Value>,
+    read_message: Option<String>,
 }
 
 // Only wait commands report how long they took, in wall-clock time.
@@ -392,6 +403,45 @@ impl DriverStatus {
         let error = self.note_command_failure(format!("log: {reason}"), reason);
         self.record_error(error);
     }
+
+    /// Records what the running `read` command read: writes it to the log and keeps it for the
+    /// command's entry in [`DriverStatus::results`]. `label` is the check as written, with its
+    /// arguments. Nothing is added to [`DriverStatus::checks`] or counted in
+    /// [`DriverStatus::checks_failed`].
+    pub(crate) fn note_read(&mut self, label: &str, value: Value) {
+        let location = self.read_location();
+        info!("input driver read: {location}: {label} = {value}");
+        if let Some(active) = self.active_command.as_mut() {
+            active.read_value = Some(value);
+        }
+    }
+
+    /// Records that the running `read` command's check exists but returned an error: the command
+    /// stays ok, with no value and the problem as its `error: <problem>` message.
+    pub(crate) fn note_read_error(&mut self, label: &str, problem: &str) {
+        let location = self.read_location();
+        info!("input driver read: {location}: {label} = error: {problem}");
+        if let Some(active) = self.active_command.as_mut() {
+            active.read_message = Some(format!("error: {problem}"));
+        }
+    }
+
+    /// Fails the running `read` command with `reason` and adds the message to
+    /// [`DriverStatus::errors`]. It counts in [`DriverStatus::reads_failed`]. It is not an
+    /// `expect`, so nothing is added to [`DriverStatus::checks`] or counted in
+    /// [`DriverStatus::checks_failed`].
+    pub(crate) fn note_read_failure(&mut self, reason: &str) {
+        self.reads_failed += 1;
+        let error = self.note_command_failure(format!("read: {reason}"), reason);
+        self.record_error(error);
+    }
+
+    // The same origin text `log` uses; without a command, `drive/send` as command 0.
+    fn read_location(&self) -> String {
+        self.active_command
+            .as_ref()
+            .map_or_else(|| "command 0".to_owned(), |active| active.origin.location())
+    }
 }
 
 impl DriverStatus {
@@ -461,16 +511,25 @@ impl DriverStatus {
             origin,
             failed: false,
             started: Instant::now(),
+            read_value: None,
+            read_message: None,
         });
     }
 
     /// Ends the current command, recording it as ok unless a failure was reported against it.
+    /// A `read` carries the value it read, or why it has none, into the result.
     pub(crate) fn finish_command(&mut self) {
         if let Some(active) = self.active_command.take()
             && !active.failed
         {
             let elapsed = reported_duration(&active.origin, active.started);
-            self.push_result(&active.origin, CommandOutcome::Ok, None, elapsed);
+            self.push_result(
+                &active.origin,
+                CommandOutcome::Ok,
+                active.read_message,
+                active.read_value,
+                elapsed,
+            );
         }
     }
 
@@ -508,6 +567,7 @@ impl DriverStatus {
                 &origin,
                 CommandOutcome::Failed,
                 Some(reason.to_owned()),
+                None,
                 elapsed,
             );
             if self.failure_mode == FailureMode::Stop && self.stop_request.is_none() {
@@ -532,7 +592,13 @@ impl DriverStatus {
         let message = format!("skipped after the failure at {location}");
         for origin in skipped {
             self.commands_skipped += 1;
-            self.push_result(origin, CommandOutcome::Skipped, Some(message.clone()), None);
+            self.push_result(
+                origin,
+                CommandOutcome::Skipped,
+                Some(message.clone()),
+                None,
+                None,
+            );
         }
     }
 
@@ -541,6 +607,7 @@ impl DriverStatus {
         origin: &CommandOrigin,
         outcome: CommandOutcome,
         message: Option<String>,
+        value: Option<Value>,
         elapsed: Option<Duration>,
     ) {
         console::print_line(&console::result_line(
@@ -561,6 +628,7 @@ impl DriverStatus {
             text: origin.text.clone(),
             outcome,
             message,
+            value,
         });
         let excess = self.results.len().saturating_sub(MAXIMUM_RECORDED_RESULTS);
         self.results.drain(..excess);
@@ -919,6 +987,50 @@ mod tests {
             vec!["scripts/menu.drive:9: log \"{nope}\": no check named \"nope\"".to_owned()]
         );
         assert_eq!(status.results[0].outcome, CommandOutcome::Failed);
+    }
+
+    #[test]
+    fn a_read_carries_its_value_into_the_result_and_is_not_an_expect() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(1, Some(4), "read hp"));
+        status.note_read("hp", serde_json::json!(5));
+        status.finish_command();
+        status.begin_command(origin(2, Some(5), "read mood"));
+        status.note_read_error("mood", "not ready");
+        status.finish_command();
+        status.begin_command(origin(3, Some(6), "quit"));
+        status.finish_command();
+        assert_eq!(status.results[0].value, Some(serde_json::json!(5)));
+        assert_eq!(status.results[0].message, None);
+        assert_eq!(status.results[1].value, None);
+        assert_eq!(status.results[1].outcome, CommandOutcome::Ok);
+        assert_eq!(
+            status.results[1].message.as_deref(),
+            Some("error: not ready")
+        );
+        assert_eq!(status.results[2].value, None);
+        assert!(status.checks.is_empty());
+        assert_eq!(status.checks_failed, 0);
+        assert_eq!(status.reads_failed, 0);
+        let first = serde_json::to_value(&status.results[0]).expect("result should serialize");
+        assert_eq!(first["value"], serde_json::json!(5));
+        let last = serde_json::to_value(&status.results[2]).expect("result should serialize");
+        assert!(last.get("value").is_none());
+    }
+
+    #[test]
+    fn a_failed_read_counts_in_reads_failed_only() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(3, Some(9), "read nope"));
+        status.note_read_failure("no check named \"nope\"");
+        assert_eq!(status.reads_failed, 1);
+        assert_eq!(status.checks_failed, 0);
+        assert_eq!(status.results[0].outcome, CommandOutcome::Failed);
+        assert_eq!(status.results[0].value, None);
+        assert_eq!(
+            status.errors,
+            vec!["scripts/menu.drive:9: read nope: no check named \"nope\"".to_owned()]
+        );
     }
 
     #[test]

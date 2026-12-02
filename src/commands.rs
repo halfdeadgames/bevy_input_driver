@@ -680,6 +680,22 @@ pub enum DriverCommand {
         /// The note, with check names in braces.
         text: String,
     },
+    /// Run a check once, in the frame after everything before it, and record its value in the
+    /// `value` of the command's entry in `results` and in the log. The command never passes or
+    /// fails a check: it adds nothing to `checks` and never counts in `checks_failed`.
+    ///
+    /// Takes the same `check` and `arguments` as `expect`, with no comparison key. A name that no
+    /// check has fails the command and counts in `reads_failed`; a check that exists but returns
+    /// an error leaves the command Ok with no `value` and the problem in `message`.
+    ///
+    /// Example: `{"command":"read","check":"resource","arguments":{"type":"Score","path":".points"}}`.
+    Read {
+        /// Name the check was registered under.
+        check: String,
+        /// Input handed to the check; `null` when absent.
+        #[serde(default)]
+        arguments: Option<Value>,
+    },
     /// Call a Bevy Remote Protocol method in the running game, as the HTTP transport would, in
     /// the frame after everything before it. Failures land in `errors` and count in
     /// `remote_calls_failed` of `drive/status`.
@@ -980,7 +996,9 @@ impl DriverCommand {
                 region: Some(RegionSource::Target(target)),
                 ..
             } => add_target(target),
-            Self::Expect { check, .. } | Self::WaitUntil { check, .. } => {
+            Self::Expect { check, .. }
+            | Self::WaitUntil { check, .. }
+            | Self::Read { check, .. } => {
                 names.checks.push(check.clone());
             }
             Self::Log { text } => {
@@ -1422,6 +1440,28 @@ mod tests {
             }
         );
         assert!(parse_command_text(r#"{"command":"log"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_a_read_command() {
+        assert_eq!(
+            parse(r#"{"command":"read","check":"GameState"}"#),
+            DriverCommand::Read {
+                check: "GameState".to_owned(),
+                arguments: None
+            }
+        );
+        assert_eq!(
+            parse(r#"{"command":"read","check":"resource","arguments":{"type":"Score"}}"#),
+            DriverCommand::Read {
+                check: "resource".to_owned(),
+                arguments: Some(serde_json::json!({"type": "Score"}))
+            }
+        );
+        assert!(parse_command_text(r#"{"command":"read"}"#).is_err());
+        assert!(parse_command_text(r#"{"command":"read","check":"a","equals":1}"#).is_err());
+        let names = parse(r#"{"command":"read","check":"GameState"}"#).referenced_names();
+        assert_eq!(names.checks, vec!["GameState".to_owned()]);
     }
 
     fn problem(text: &str) -> String {

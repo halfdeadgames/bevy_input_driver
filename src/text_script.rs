@@ -30,6 +30,7 @@ const WITHIN_WORD: &str = "within";
 const CONTAINS_WORD: &str = "contains";
 const OF_WORD: &str = "of";
 const ALWAYS_WORD: &str = "always";
+const READ_COMMAND: &str = "read";
 const INVALID_STRING: &str = "invalid quoted string: the escapes are \\\" \\\\ \\/ \\b \\f \\n \\r \\t \
                               and \\uXXXX, and a raw tab or control character must be escaped";
 
@@ -133,6 +134,11 @@ impl CommandSpec {
     // `expect` and `wait_until` read a check and one comparison instead of plain fields.
     fn takes_comparison(&self) -> bool {
         self.name == "expect" || self.name == "wait_until"
+    }
+
+    // `read` names a check like `expect` does, but a comparison after it is an error.
+    fn takes_check_line(&self) -> bool {
+        self.takes_comparison() || self.name == READ_COMMAND
     }
 
     fn field_index(&self, name: &str) -> Option<usize> {
@@ -466,6 +472,11 @@ static COMMANDS: &[CommandSpec] = &[
         name: "log",
         fields: &[required("text", Kind::Text).hinted(TEXT_HINT)],
         positional: 1,
+    },
+    CommandSpec {
+        name: READ_COMMAND,
+        fields: &[],
+        positional: 0,
     },
     CommandSpec {
         name: "remote",
@@ -1394,6 +1405,16 @@ impl LineParser {
                 return Ok(());
             };
             let column = self.cursor.column();
+            if self.spec.name == READ_COMMAND {
+                let found = self.cursor.found_here();
+                return Err(fail(
+                    column,
+                    format!(
+                        "read takes only a check name and no comparison; found \"{found}\" \
+                         (use expect to compare a value)"
+                    ),
+                ));
+            }
             let is_operator = COMPARISON_CHARACTERS.contains(first);
             let word = self.cursor.peek_atom();
             if is_operator || word == WITHIN_WORD || word == CONTAINS_WORD {
@@ -1647,7 +1668,7 @@ pub(crate) fn parse_marked_text_line(line: &str) -> Result<Option<ParsedCommand>
     let command_column = cursor.command_column;
     let spec = read_command_spec(&mut cursor)?;
     let mut parser = LineParser::new(cursor, spec);
-    if spec.takes_comparison() {
+    if spec.takes_check_line() {
         parser.parse_check_line()?;
     } else {
         parser.parse_plain_fields()?;
@@ -2510,6 +2531,38 @@ mod tests {
         assert!(parse_error("drag").message.contains("a position such as"));
         assert!(parse_error("expect").message.contains("needs a check name"));
         assert!(parse_error("remote").message.contains("a method name"));
+    }
+
+    #[test]
+    fn read_takes_a_bare_word_or_a_call_and_no_comparison() {
+        assert_eq!(
+            parse("read GameState"),
+            DriverCommand::Read {
+                check: "GameState".to_owned(),
+                arguments: None
+            }
+        );
+        assert_eq!(
+            parse(r#"read resource(type=Score, path=".points")"#),
+            parse_command_text(
+                r#"{"command":"read","check":"resource","arguments":{"type":"Score","path":".points"}}"#
+            )
+            .expect("JSON should parse")
+        );
+        for line in [
+            "read hp >= 3",
+            "read hp == 3",
+            "read hp contains 3",
+            "read hp within 1 of 3",
+            "read hp extra",
+        ] {
+            let message = parse_error(line).message;
+            assert!(
+                message.starts_with("read takes only a check name"),
+                "{message}"
+            );
+        }
+        assert!(parse_error("read").message.contains("needs a check name"));
     }
 
     #[test]

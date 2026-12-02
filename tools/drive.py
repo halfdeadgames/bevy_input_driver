@@ -115,17 +115,52 @@ def wait_until_idle(port, timeout, game_was_reachable=False):
 
 def send_commands(arguments, commands, origin=None):
     """Sends commands as one array, then optionally waits."""
-    print(json.dumps(call(arguments.port, "drive/send", commands, origin), indent=2))
+    reply = call(arguments.port, "drive/send", commands, origin)
+    print(json.dumps(reply, indent=2))
     if arguments.wait:
-        finish_wait(arguments, game_was_reachable=True)
+        sent_ids = reply.get("ids", []) if isinstance(reply, dict) else []
+        finish_wait(arguments, game_was_reachable=True, sent_ids=sent_ids)
 
 
-def finish_wait(arguments, game_was_reachable=False):
-    """Waits for idle and exits 1 on timeout."""
+def print_read_results(status, sent_ids):
+    """Prints one line for each sent command that read a value or could not read one.
+
+    A result with a `value` prints `<text> = <compact JSON value>`. A result with a
+    `message` that is a read (its text starts with `read ` or is JSON with "command":"read") and
+    is still ok prints `<text>: <message>`, the case of a check that returned an error.
+    """
+    wanted = set(sent_ids)
+    for result in status.get("results", []):
+        if result.get("id") not in wanted:
+            continue
+        text = result.get("text", "")
+        if "value" in result:
+            value = json.dumps(result["value"], separators=(",", ":"), ensure_ascii=False)
+            print(f"{text} = {value}")
+        elif result.get("outcome") == "ok" and result.get("message") and is_read_text(text):
+            print(f"{text}: {result['message']}")
+
+
+def is_read_text(text):
+    """True when a result's command text is a `read` command, written as text or as JSON."""
+    stripped = text.strip()
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        words = stripped.split()
+        if words[:1] == ["always"]:
+            words = words[1:]
+        return words[:1] == ["read"]
+    return isinstance(parsed, dict) and parsed.get("command") == "read"
+
+
+def finish_wait(arguments, game_was_reachable=False, sent_ids=()):
+    """Waits for idle and exits 1 on timeout, then prints what the sent reads found."""
     status = wait_until_idle(arguments.port, arguments.timeout, game_was_reachable)
     if status is None:
         sys.exit(EXIT_TIMEOUT)
     print(json.dumps(status, indent=2))
+    print_read_results(status, sent_ids)
 
 
 def build_parser():

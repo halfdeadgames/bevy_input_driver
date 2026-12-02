@@ -1,0 +1,10 @@
+# Self-checking test of the read command for examples/driver_demo.rs. Run from the crate folder:
+#   cargo run --example driver_demo -- --input-script scripts/demo_read.drive --seed 42
+# Expected: three `input driver read:` lines (button_is_green = false, square_top_left =
+# [400.0,250.0], and DemoState with its current state), nothing is added to the checks list, and the
+# process exits with code 0.
+wait_until_drawn
+read button_is_green
+read square_top_left
+read DemoState
+quit

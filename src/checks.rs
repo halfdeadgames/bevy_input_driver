@@ -313,7 +313,7 @@ pub fn queue_check_wait_evaluation(commands: &mut Commands, evaluation: CheckEva
 }
 
 /// The exit a `quit` produces: an error exit when any check, target, remote call,
-/// `wait_until_drawn`, `log`, `save_state`, or `load_state` has failed, else success.
+/// `wait_until_drawn`, `log`, `read`, `save_state`, or `load_state` has failed, else success.
 #[must_use]
 pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
     if status.checks_failed > 0
@@ -321,6 +321,7 @@ pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
         || status.remote_calls_failed > 0
         || status.drawn_waits_failed > 0
         || status.logs_failed > 0
+        || status.reads_failed > 0
         || status.state_operations_failed > 0
     {
         AppExit::error()
@@ -1145,6 +1146,7 @@ mod tests {
             AppExit::error()
         );
         assert_eq!(with(|status| status.logs_failed = 1), AppExit::error());
+        assert_eq!(with(|status| status.reads_failed = 1), AppExit::error());
         assert_eq!(
             with(|status| status.state_operations_failed = 1),
             AppExit::error()
