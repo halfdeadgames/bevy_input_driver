@@ -101,6 +101,7 @@ Instead of `to`, `drag` and `touch_drag` can take `by`, an `[dx, dy]` offset in 
 | --- | --- | --- |
 | `[140, 80]` | Pixel position, logical pixels | `{"x":140,"y":80}` for `click`, `mouse_move`, `touch`; `[140,80]` for `from` and `to` |
 | `"Start"` | Entity with `Name` "Start", its center (built-in `name` target) | `"Start"` for an `at`, `from`, or `to` slot; the object form `{"target":"name","name":"Start","fraction":[0.9,0.5]}` adds options (see Settled question 2) |
+| `name(name="Start", fraction=[0.9, 0.5])` | A point inside the UI node named "Start": `fraction` is `[x, y]` from its top-left corner, 0.0 to 1.0, for UI nodes only (the built-in `name` target with options) | `{"target":"name","name":"Start","fraction":[0.9,0.5]}` |
 | `cell(column=3, row=5)` | Game-registered target `cell` with arguments | `{"target":"cell","column":3,"row":5}` |
 | `cell` | Target with no arguments (bare word in a position slot) | `{"target":"cell"}` |
 

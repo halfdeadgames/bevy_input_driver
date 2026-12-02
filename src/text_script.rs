@@ -2085,6 +2085,26 @@ mod tests {
     }
 
     #[test]
+    fn name_call_with_fraction_works_in_position_slots() {
+        assert_eq!(
+            parse(
+                r#"drag name(name="Volume Slider", fraction=[0.5, 0.5]) name(name="Volume Slider", fraction=[0.0, 0.5])"#
+            ),
+            parse_command_text(
+                r#"{"command":"drag","from":{"target":"name","name":"Volume Slider","fraction":[0.5,0.5]},"to":{"target":"name","name":"Volume Slider","fraction":[0.0,0.5]}}"#
+            )
+            .expect("json")
+        );
+        assert_eq!(
+            parse(r#"click name(name="Start", fraction=[0.9, 0.5])"#),
+            parse_command_text(
+                r#"{"command":"click","at":{"target":"name","name":"Start","fraction":[0.9,0.5]}}"#
+            )
+            .expect("json")
+        );
+    }
+
+    #[test]
     fn target_arguments_take_every_value_kind() {
         assert_eq!(
             parse(r#"click spot(a=1, b=two, c="three four", d=true, e=null, f=[1, "x"], g={"k": 1})"#),
