@@ -156,6 +156,7 @@ The driver prints plain lines to stdout, each starting with `[drive]`, so a test
 [drive] menu_flow.drive: 9 commands
 [drive]  1 ok    wait_until_drawn (0.8s)
 [drive]  2 ok    click "New Game"
+[drive]  3 ok    read hero_name = "Aria"
 [drive]  6 FAIL  wait_until state == "Playing"
 [drive]          timed out after 5s; last value "NameEntry"
 [drive]  7 skip  expect hero_name == "Aria"
@@ -165,6 +166,7 @@ The driver prints plain lines to stdout, each starting with `[drive]`, so a test
 - A header names the script file and counts its commands, not counting the `quit` the driver adds at the end. A `quit` prints no result line, because the game exits before that command finishes; the verdict line takes its place.
 - Every other command result gets one line: `ok`, `FAIL`, or `skip` (dropped after an earlier failure). Commands sent over `drive/send` print too.
 - Wait commands (`wait_seconds`, `wait_frames`, `wait_until`, `wait_until_drawn`) show how long they took, in real seconds.
+- A `read` line ends with ` = ` and the value as compact JSON, or ` = error: <problem>` when the check returned an error. A value over 100 characters is cut and ends in `...`; `drive/status` keeps the full value.
 - A `FAIL` line is followed by one line with the failure message. A `skip` line has none.
 - Every run ends with a verdict that agrees with the exit code. `PASS <file>` means exit 0. `FAIL <file> (line N)` names the first failed line that came from the script, not from `drive/send`; the `(line N)` part is left out when no script line failed.
 - Code 2 prints each problem on its own line, then `FAIL <file>: script not run`. When the game exits early, the run prints `FAIL <file>: the game exited before the script finished (line N)`; the exit code is 3, or the game's own error code if it set one.

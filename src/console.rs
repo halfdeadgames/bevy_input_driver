@@ -13,6 +13,8 @@ const PREFIX: &str = "[drive]";
 // `{id:>2} {word:<5} `.
 const DETAIL_INDENT: usize = 9;
 
+const MAXIMUM_READ_CHARACTERS: usize = 100;
+
 /// Prints one line to stdout. The one place the driver prints.
 pub(crate) fn print_line(text: &str) {
     println!("{text}");
@@ -31,12 +33,14 @@ pub(crate) fn header(file_name: &str, command_count: usize) -> String {
     format!("{PREFIX} {file_name}: {command_count} commands")
 }
 
-/// The line for one command result. `elapsed` is shown after the text, in seconds with one
-/// decimal.
+/// The line for one command result. `read` is what a `read` command read (compact JSON, or
+/// `error: <problem>`), shown after the text as ` = <read>` and cut at 100 characters. `elapsed`
+/// is shown after that, in seconds with one decimal.
 pub(crate) fn result_line(
     id: u64,
     outcome: CommandOutcome,
     text: &str,
+    read: Option<&str>,
     elapsed: Option<Duration>,
 ) -> String {
     let word = match outcome {
@@ -47,7 +51,16 @@ pub(crate) fn result_line(
     let duration = elapsed.map_or_else(String::new, |elapsed| {
         format!(" ({:.1}s)", elapsed.as_secs_f64())
     });
-    format!("{PREFIX} {id:>2} {word:<5} {text}{duration}")
+    let read = read.map_or_else(String::new, |read| format!(" = {}", shortened(read)));
+    format!("{PREFIX} {id:>2} {word:<5} {text}{read}{duration}")
+}
+
+// Cuts at a character count so a multi-byte character is never split.
+fn shortened(read: &str) -> String {
+    match read.char_indices().nth(MAXIMUM_READ_CHARACTERS) {
+        Some((cut, _)) => format!("{}...", &read[..cut]),
+        None => read.to_owned(),
+    }
 }
 
 /// The line under a failed command, with the failure message starting under the command text.
@@ -125,12 +138,13 @@ mod tests {
                 1,
                 CommandOutcome::Ok,
                 "wait_until_drawn",
+                None,
                 Some(Duration::from_millis(800))
             ),
             "[drive]  1 ok    wait_until_drawn (0.8s)"
         );
         assert_eq!(
-            result_line(2, CommandOutcome::Ok, "click \"New Game\"", None),
+            result_line(2, CommandOutcome::Ok, "click \"New Game\"", None, None),
             "[drive]  2 ok    click \"New Game\""
         );
     }
@@ -142,6 +156,7 @@ mod tests {
                 6,
                 CommandOutcome::Failed,
                 "wait_until state == \"Playing\"",
+                None,
                 None
             ),
             "[drive]  6 FAIL  wait_until state == \"Playing\""
@@ -159,6 +174,7 @@ mod tests {
                 6,
                 CommandOutcome::Failed,
                 "wait_seconds 5",
+                None,
                 Some(Duration::from_millis(5040))
             ),
             "[drive]  6 FAIL  wait_seconds 5 (5.0s)"
@@ -172,9 +188,60 @@ mod tests {
                 7,
                 CommandOutcome::Skipped,
                 "expect hero_name == \"Aria\"",
+                None,
                 None
             ),
             "[drive]  7 skip  expect hero_name == \"Aria\""
+        );
+    }
+
+    #[test]
+    fn a_read_line_ends_with_the_value() {
+        assert_eq!(
+            result_line(2, CommandOutcome::Ok, "read hero_name", Some("\"Aria\""), None),
+            "[drive]  2 ok    read hero_name = \"Aria\""
+        );
+        assert_eq!(
+            result_line(3, CommandOutcome::Ok, "read button_is_green", Some("false"), None),
+            "[drive]  3 ok    read button_is_green = false"
+        );
+    }
+
+    #[test]
+    fn a_read_error_shows_the_problem() {
+        assert_eq!(
+            result_line(
+                5,
+                CommandOutcome::Ok,
+                "read boss_hp",
+                Some("error: boss not spawned yet"),
+                None
+            ),
+            "[drive]  5 ok    read boss_hp = error: boss not spawned yet"
+        );
+    }
+
+    #[test]
+    fn a_long_read_value_is_cut_at_one_hundred_characters() {
+        let exact = "a".repeat(100);
+        assert_eq!(
+            result_line(1, CommandOutcome::Ok, "read x", Some(&exact), None),
+            format!("[drive]  1 ok    read x = {exact}")
+        );
+        let long = "a".repeat(101);
+        assert_eq!(
+            result_line(1, CommandOutcome::Ok, "read x", Some(&long), None),
+            format!("[drive]  1 ok    read x = {exact}...")
+        );
+    }
+
+    #[test]
+    fn a_read_cut_never_splits_a_multi_byte_character() {
+        let value = format!("{}é{}", "a".repeat(99), "b".repeat(5));
+        let kept = format!("{}é", "a".repeat(99));
+        assert_eq!(
+            result_line(1, CommandOutcome::Ok, "read x", Some(&value), None),
+            format!("[drive]  1 ok    read x = {kept}...")
         );
     }
 

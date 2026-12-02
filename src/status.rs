@@ -610,10 +610,20 @@ impl DriverStatus {
         value: Option<Value>,
         elapsed: Option<Duration>,
     ) {
+        // Only a command that ends ok carries a read value or a read error message.
+        let read = if outcome == CommandOutcome::Ok {
+            value
+                .as_ref()
+                .map(Value::to_string)
+                .or_else(|| message.clone())
+        } else {
+            None
+        };
         console::print_line(&console::result_line(
             origin.id,
             outcome,
             &origin.text,
+            read.as_deref(),
             elapsed,
         ));
         if outcome == CommandOutcome::Failed
