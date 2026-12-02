@@ -30,10 +30,9 @@ use serde_json::Value;
 use crate::{
     checks::{bevy_error_message, truncate_message},
     commands::{DriverCommand, DriverTarget, RegionSource},
-    entity_names::{EntityNameError, find_entity_named, index_names, resolve_entity_names},
+    entity_names::{EntityNameError, find_matches, named_path, resolve_entity_names},
     status::DriverStatus,
     steps::{DriverQueue, expand_command},
-    text_script::{closest, did_you_mean},
 };
 
 /// One-shot system id of a target that receives the script's arguments and returns a logical
@@ -653,12 +652,14 @@ type NamedEntityData = (
     UiPart,
 );
 
+/// Every entity, named or not: a path lookup walks unnamed ancestors too, and an unnamed entity
+/// has no `Name`.
 type NamedEntities<'world, 'state> = Query<
     'world,
     'state,
     (
         Entity,
-        &'static Name,
+        Option<&'static Name>,
         Has<Disabled>,
         Option<&'static ChildOf>,
     ),
@@ -675,58 +676,82 @@ fn single_entity_named(
     targets: Option<&DriverTargets>,
     name: &str,
 ) -> Result<Entity, String> {
-    let enabled = index_names(
+    let parent_of = |entity: Entity| {
         names
-            .iter()
-            .filter(|(_, _, is_disabled, _)| !is_disabled)
-            .map(|(entity, entity_name, _, _)| (entity, entity_name)),
-    );
-    match find_entity_named(&enabled, name) {
-        Ok(entity) => Ok(entity),
-        Err(EntityNameError::SeveralMatches { name, count }) => Err(several_matches_message(
-            names,
-            &enabled[&name],
-            &name,
-            count,
-        )),
-        Err(problem) => {
-            let first_disabled = names
+            .get(entity)
+            .ok()
+            .and_then(|(_, _, _, child_of)| child_of.map(ChildOf::parent))
+    };
+    let name_of = |entity: Entity| {
+        names
+            .get(entity)
+            .ok()
+            .and_then(|(_, entity_name, _, _)| entity_name.map(|found| found.as_str().to_owned()))
+    };
+    let entries: Vec<(Entity, &str)> = names
+        .iter()
+        .filter_map(|(entity, entity_name, _, _)| entity_name.map(|found| (entity, found.as_str())))
+        .collect();
+    let is_disabled = |entity: Entity| names.get(entity).is_ok_and(|(_, _, disabled, _)| disabled);
+    // The whole-name and path readings are compared across enabled and disabled entities, so a
+    // disabled match on one reading and an enabled match on the other still fail as ambiguous.
+    // Only then do disabled entities count solely when every match is disabled.
+    match find_matches(&entries, &parent_of, &name_of, name) {
+        Ok(matches) => {
+            let enabled: Vec<Entity> = matches
                 .iter()
-                .find(|(_, entity_name, _, _)| entity_name.as_str() == name)
-                .map(|(entity, _, _, _)| entity);
-            if let Some(entity) = first_disabled {
-                return Ok(entity);
+                .copied()
+                .filter(|entity| !is_disabled(*entity))
+                .collect();
+            match (enabled.as_slice(), matches.first()) {
+                ([entity], _) => Ok(*entity),
+                ([], Some(first_disabled)) => Ok(*first_disabled),
+                (several, _) => Err(several_matches_message(names, several, name, several.len())),
             }
-            let suggestion = did_you_mean(closest(name, distinct_names(names).into_iter()));
+        }
+        Err(problem) if problem.is_not_found() => {
             let hint = if targets.is_some_and(|targets| targets.get(name).is_some()) {
                 format!("; to use the target {name:?}, write {{\"target\":{name:?}, ...}}")
             } else {
                 String::new()
             };
-            Err(format!("{problem}{suggestion}{hint}"))
+            Err(format!("{problem}{hint}"))
         }
+        Err(problem) => Err(problem.to_string()),
     }
 }
 
-/// Every distinct `Name` in the world, enabled or disabled, in sorted order.
-fn distinct_names<'world>(names: &'world NamedEntities) -> BTreeSet<&'world str> {
-    names
-        .iter()
-        .map(|(_, entity_name, _, _)| entity_name.as_str())
-        .collect()
-}
-
-/// Names each matching entity with its parent, so the script writer can tell them apart.
+/// Names each matching entity with its parent, so the script writer can tell them apart. For a
+/// name with `/` it shows each match's full named path instead, which is what to write to pick it.
 fn several_matches_message(
     names: &NamedEntities,
     matches: &[Entity],
     name: &str,
     count: usize,
 ) -> String {
+    let parent_of = |entity: Entity| {
+        names
+            .get(entity)
+            .ok()
+            .and_then(|(_, _, _, child_of)| child_of.map(ChildOf::parent))
+    };
+    let name_of = |entity: Entity| {
+        names
+            .get(entity)
+            .ok()
+            .and_then(|(_, entity_name, _, _)| entity_name.map(|found| found.as_str().to_owned()))
+    };
     let listed: Vec<String> = matches
         .iter()
         .take(MAXIMUM_LISTED_MATCHES)
-        .map(|entity| format!("{entity} ({})", parent_label(names, *entity)))
+        .map(|entity| {
+            let label = if name.contains('/') {
+                named_path(*entity, &parent_of, &name_of)
+            } else {
+                parent_label(names, *entity)
+            };
+            format!("{entity} ({label})")
+        })
         .collect();
     let hidden = count.saturating_sub(MAXIMUM_LISTED_MATCHES);
     let more = if hidden > 0 {
@@ -734,10 +759,58 @@ fn several_matches_message(
     } else {
         String::new()
     };
+    let advice = match unique_path_hint(matches, name, &parent_of, &name_of) {
+        Some(path) => format!("write a path such as {path:?}, or give each a unique Name"),
+        None => "give each a unique Name".to_owned(),
+    };
     format!(
-        "{count} entities named {name:?}: {}{more}; give each a unique Name",
+        "{count} entities named {name:?}: {}{more}; {advice}",
         listed.join(", ")
     )
+}
+
+/// The named path of the first match that picks only that match, if one is longer than `name`.
+fn unique_path_hint(
+    matches: &[Entity],
+    name: &str,
+    parent_of: &dyn Fn(Entity) -> Option<Entity>,
+    name_of: &dyn Fn(Entity) -> Option<String>,
+) -> Option<String> {
+    let paths: Vec<Vec<String>> = matches
+        .iter()
+        .map(|entity| {
+            let mut parts: Vec<String> = name_of(*entity).into_iter().collect();
+            let mut current = *entity;
+            while let Some(parent) = parent_of(current) {
+                parts.extend(name_of(parent));
+                current = parent;
+            }
+            parts.reverse();
+            parts
+        })
+        .collect();
+    paths.iter().find_map(|candidate| {
+        let text = candidate.join("/");
+        let readable = candidate.len() > 1 && candidate.iter().all(|part| !part.contains('/'));
+        let picks_one = paths
+            .iter()
+            .filter(|other| is_ordered_subsequence(candidate, other))
+            .count()
+            == 1;
+        (readable && text != name && picks_one).then_some(text)
+    })
+}
+
+/// True when `wanted` ends with the same leaf as `path` and its other parts appear in `path` in
+/// order, the way a name path matches an entity's named ancestors.
+fn is_ordered_subsequence(wanted: &[String], path: &[String]) -> bool {
+    if wanted.last() != path.last() {
+        return false;
+    }
+    let mut remaining = path[..path.len().saturating_sub(1)].iter();
+    wanted[..wanted.len().saturating_sub(1)]
+        .iter()
+        .all(|part| remaining.any(|candidate| candidate == part))
 }
 
 /// `under Inventory` for a named parent, `under 7v0` for an unnamed one, else `no parent`.
@@ -751,7 +824,12 @@ fn parent_label(names: &NamedEntities, entity: Entity) -> String {
     let parent = child_of.parent();
     names.get(parent).map_or_else(
         |_| format!("under {parent}"),
-        |(_, parent_name, _, _)| format!("under {parent_name}"),
+        |(_, parent_name, _, _)| {
+            parent_name.map_or_else(
+                || format!("under {parent}"),
+                |found| format!("under {found}"),
+            )
+        },
     )
 }
 
@@ -1592,7 +1670,7 @@ mod tests {
         assert_eq!(
             problem,
             format!(
-                r#"2 entities named "Slot 0": {first} (under Inventory), {second} (under {unnamed}); give each a unique Name"#
+                r#"2 entities named "Slot 0": {first} (under Inventory), {second} (under {unnamed}); write a path such as "Inventory/Slot 0", or give each a unique Name"#
             )
         );
     }
@@ -1623,6 +1701,87 @@ mod tests {
         app.world_mut().spawn(Name::new("Options"));
         let problem = name_failure(&mut app, serde_json::json!({"name": "Strat"}));
         assert_eq!(problem, r#"no entity named "Strat"; did you mean "Start"?"#);
+    }
+
+    #[test]
+    fn a_disabled_whole_name_and_an_enabled_path_match_are_ambiguous() {
+        let mut app = name_app();
+        app.world_mut().spawn((Name::new("A/B"), Disabled));
+        let parent = app.world_mut().spawn(Name::new("A")).id();
+        app.world_mut().spawn((Name::new("B"), ChildOf(parent)));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "A/B"}));
+        assert!(problem.contains("is ambiguous"), "{problem}");
+    }
+
+    #[test]
+    fn an_enabled_whole_name_and_a_disabled_path_match_are_ambiguous() {
+        let mut app = name_app();
+        app.world_mut().spawn(Name::new("A/B"));
+        let parent = app.world_mut().spawn(Name::new("A")).id();
+        app.world_mut()
+            .spawn((Name::new("B"), ChildOf(parent), Disabled));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "A/B"}));
+        assert!(problem.contains("is ambiguous"), "{problem}");
+    }
+
+    #[test]
+    fn a_path_picks_the_match_inside_the_named_ancestor() {
+        let mut app = name_app();
+        let inventory = app.world_mut().spawn(Name::new("Inventory")).id();
+        let shop = app.world_mut().spawn(Name::new("Shop")).id();
+        let grid = app.world_mut().spawn(ChildOf(inventory)).id();
+        app.world_mut().spawn((
+            Name::new("Slot 0"),
+            ChildOf(shop),
+            GlobalTransform::default(),
+        ));
+        app.world_mut().spawn((
+            Name::new("Slot 0"),
+            ChildOf(grid),
+            GlobalTransform::default(),
+            InheritedVisibility::HIDDEN,
+        ));
+        // The hidden failure proves the Inventory slot, not the Shop slot, was picked.
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Inventory/Slot 0"}));
+        assert!(problem.contains("is hidden"), "{problem}");
+    }
+
+    #[test]
+    fn several_path_matches_are_listed_with_their_paths() {
+        let mut app = name_app();
+        let inventory = app.world_mut().spawn(Name::new("Inventory")).id();
+        let row = app
+            .world_mut()
+            .spawn((Name::new("Row"), ChildOf(inventory)))
+            .id();
+        let first = app
+            .world_mut()
+            .spawn((Name::new("Slot 0"), ChildOf(inventory)))
+            .id();
+        let second = app
+            .world_mut()
+            .spawn((Name::new("Slot 0"), ChildOf(row)))
+            .id();
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Inventory/Slot 0"}));
+        assert_eq!(
+            problem,
+            format!(
+                r#"2 entities named "Inventory/Slot 0": {first} (Inventory/Slot 0), {second} (Inventory/Row/Slot 0); write a path such as "Inventory/Row/Slot 0", or give each a unique Name"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_path_part_is_reported_with_a_suggestion() {
+        let mut app = name_app();
+        let inventory = app.world_mut().spawn(Name::new("Inventory")).id();
+        app.world_mut()
+            .spawn((Name::new("Slot 0"), ChildOf(inventory)));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Inventory/Slot 9"}));
+        assert_eq!(
+            problem,
+            r#"no entity named "Slot 9" inside "Inventory"; did you mean "Inventory/Slot 0"?"#
+        );
     }
 
     #[test]

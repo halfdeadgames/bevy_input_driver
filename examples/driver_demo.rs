@@ -31,6 +31,14 @@ struct ToggleButton {
     is_green: bool,
 }
 
+/// A clickable cell in one of the panels; reflected so a script can read `.is_green` with the
+/// `component` check.
+#[derive(Component, Reflect)]
+#[reflect(Component)]
+struct SlotCell {
+    is_green: bool,
+}
+
 #[derive(Component)]
 struct DraggableSquare {
     top_left: Vec2,
@@ -104,12 +112,14 @@ fn main() -> AppExit {
         .init_resource::<DemoScore>()
         .register_type::<DemoScore>()
         .register_type::<ToggleButton>()
+        .register_type::<SlotCell>()
         .add_systems(
             Startup,
             (
                 spawn_camera,
                 spawn_toggle_button,
                 spawn_draggable_square,
+                spawn_slot_panels,
                 spawn_typed_text_line,
                 spawn_status_text_line,
             ),
@@ -192,6 +202,48 @@ fn move_square_with_drag(
     square.top_left += drag.delta;
     node.left = Val::Px(square.top_left.x);
     node.top = Val::Px(square.top_left.y);
+    Ok(())
+}
+
+/// Two named panels that each hold a child named "Slot 0", so a script has to write
+/// "Inventory/Slot 0" or "Shop/Slot 0" to pick one. Both sit in the top right, clear of the
+/// button, the square, and the text lines.
+fn spawn_slot_panels(mut commands: Commands) {
+    for (panel_name, left) in [("Inventory", 300.0), ("Shop", 500.0)] {
+        commands
+            .spawn((
+                absolute_node(left, 40.0, 160.0, 120.0),
+                Name::new(panel_name),
+            ))
+            .with_children(|panel| {
+                panel
+                    .spawn((
+                        Node {
+                            width: Val::Px(100.0),
+                            height: Val::Px(60.0),
+                            margin: UiRect::all(Val::Px(20.0)),
+                            ..default()
+                        },
+                        BackgroundColor(DARK_BLUE),
+                        SlotCell { is_green: false },
+                        Name::new("Slot 0"),
+                    ))
+                    .observe(toggle_slot_color);
+            });
+    }
+}
+
+fn toggle_slot_color(
+    click: On<PointerClick>,
+    mut slots: Query<(&mut SlotCell, &mut BackgroundColor)>,
+) -> Result {
+    let (mut slot, mut background) = slots.get_mut(click.event_target())?;
+    slot.is_green = !slot.is_green;
+    background.0 = if slot.is_green {
+        BRIGHT_GREEN
+    } else {
+        DARK_BLUE
+    };
     Ok(())
 }
 

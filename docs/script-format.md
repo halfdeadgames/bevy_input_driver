@@ -107,6 +107,17 @@ Instead of `to`, `drag` and `touch_drag` can take `by`, an `[dx, dy]` offset in 
 
 The `"Quoted text"` position form needs no game code: the driver registers the built-in `name` target. A game that registers its own target called `name` replaces it (registering any other name twice panics at startup).
 
+#### Name paths
+
+When several entities share a `Name`, write the path to the one you want: `click "Inventory/Slot 0"` picks the `Slot 0` inside `Inventory`. The rule is the same for the `name` target, the `region` of a screenshot, the `exists` check, and `entity_named` markers (and so for `component(entity=...)`):
+
+- The whole string is tried first. If an entity is named exactly `Inventory/Slot 0`, that is the match.
+- Otherwise the string is a path. The last part is the entity's own `Name`. Each earlier part is the `Name` of an ancestor, nearest first. The ancestors need not be direct: unnamed ancestors and ancestors with other names in between are skipped. `"Menu/Inventory/Slot 0"` needs an `Inventory` above the slot and a `Menu` above that. Matching is case-sensitive.
+- An empty part (`"/Slot 0"`, `"Inventory/"`, `"A//B"`) is an error that explains the path syntax.
+- If both readings match (an entity named `A/B`, and a `B` under an `A`), the lookup fails and names both, so nothing is picked silently.
+- If several entities match the path, the error lists each one with its full named path, so you can see what to write. If none match, the error says which part failed and suggests the closest name or path.
+- Entities with the `Disabled` component keep their usual rule: they count only when every match is disabled (`exists` ignores them).
+
 Because JSON has two spellings for a pixel position (`x` and `y` keys on `click`, `mouse_move`, and `touch`; an `[x, y]` array on `drag` and `touch_drag`), the text format has one: `[x, y]`. The parser fills `x` and `y` for the first group and the array for the second. The JSON rule "exactly one of `at` or `x` and `y`" holds automatically, because there is one slot.
 
 ### Call form
@@ -389,6 +400,7 @@ The driver offers four ways to read game data without a check system written by 
 | `expect resource(type=Volume, path=".0") within 0.02 of 0.83` | `{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}` |
 | `expect component(entity=Player, type=Health, path=".current") >= 1` | `{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}` |
 | `expect exists(name="Menu Root") == false` | `{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}` |
+| `expect exists(name="Inventory/Slot 0") == true` | `{"command":"expect","check":"exists","arguments":{"name":"Inventory/Slot 0"},"equals":true}` |
 | `expect last_message contains "Bought"` | `{"command":"expect","check":"last_message","contains":"Bought"}` |
 
 `component` takes the entity as a plain `Name` string, so no `entity_named` object is needed. The type must derive `Reflect` and have `#[reflect(Resource)]` or `#[reflect(Component)]`.

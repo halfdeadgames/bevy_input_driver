@@ -1,0 +1,15 @@
+# Self-checking test of name paths for examples/driver_demo.rs. Run from the crate folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_name_path.drive --seed 42
+# Expected: every check passes and the process exits with code 0. The demo has two panels,
+# Inventory and Shop, and each holds a cell named "Slot 0". A path picks one of them.
+wait_until_drawn
+expect exists(name="Inventory/Slot 0") == true
+expect exists(name="Shop/Slot 0") == true
+expect exists(name="Shop/Slot 9") == false
+expect component(entity="Inventory/Slot 0", type=SlotCell, path=".is_green") == false
+click "Inventory/Slot 0"
+expect component(entity="Inventory/Slot 0", type=SlotCell, path=".is_green") == true
+expect component(entity="Shop/Slot 0", type=SlotCell, path=".is_green") == false
+click "Shop/Slot 0"
+expect component(entity="Shop/Slot 0", type=SlotCell, path=".is_green") == true
+quit

@@ -60,6 +60,7 @@ expect GameState == Playing	{"command":"expect","check":"GameState","equals":"Pl
 expect resource(type=Volume, path=".0") within 0.02 of 0.83	{"command":"expect","check":"resource","arguments":{"type":"Volume","path":".0"},"equals":0.83,"within":0.02}
 expect component(entity=Player, type=Health, path=".current") >= 1	{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}
 expect exists(name="Menu Root") == false	{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}
+expect exists(name="Inventory/Slot 0") == true	{"command":"expect","check":"exists","arguments":{"name":"Inventory/Slot 0"},"equals":true}
 expect last_message contains "Bought"	{"command":"expect","check":"last_message","contains":"Bought"}
 drag "Volume Handle" by=[100, 0] frames=12	{"command":"drag","from":"Volume Handle","by":[100,0],"frames":12}
 touch_drag [10, 20] by=[-30, 40.5] id=1	{"command":"touch_drag","from":[10,20],"by":[-30,40.5],"id":1}
