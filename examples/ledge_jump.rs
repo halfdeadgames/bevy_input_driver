@@ -1,7 +1,7 @@
 //! The smallest game for the timing bug repro: a player that jumps from the ground onto a ledge.
 //!
 //! Run the script that drives it from the crate folder:
-//!   cargo run --example ledge_jump -- --input-script examples/ledge_jump.drive
+//!   cargo run --example ledge_jump -- --drive-script examples/ledge_jump.drive
 //!
 //! `load_player` also clears the jump buffer, because that buffer is game state outside the save
 //! file, and a jump pressed before the load must not fire on the loaded state.

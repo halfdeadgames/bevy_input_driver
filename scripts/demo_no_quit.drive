@@ -1,5 +1,5 @@
 # A script with no quit line for examples/driver_demo.rs. Run from the crate folder:
-#   cargo run --example driver_demo -- --input-script scripts/demo_no_quit.drive --seed 42
+#   cargo run --example driver_demo -- --drive-script scripts/demo_no_quit.drive --seed 42
 # expected exit code: 0
 # Expected: the check passes and the run ends by itself after the last line, like quit, with exit
 # code 0.

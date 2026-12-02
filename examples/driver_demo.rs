@@ -87,7 +87,7 @@ fn main() -> AppExit {
             }),
             ..default()
         }))
-        // Idle unless launched with `--input-script <path>` or `--drive-port <port>`.
+        // Idle unless launched with `--drive-script <path>` or `--drive-port <port>`.
         .add_plugins(InputDriverPlugin::default())
         .add_save_hooks(save_demo_state, load_demo_state)
         .init_state::<DemoState>()

@@ -1,6 +1,6 @@
 // Deliberately failing test of region screenshots for examples/driver_demo.rs. Run from the crate
 // folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_region_fail.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_region_fail.jsonl --seed 42
 // Expected: two region errors appear, no file is written, and the process exits with code 1.
 // Continue mode, so one run reports both region errors instead of stopping at the first.
 {"command":"on_failure","action":"continue"}

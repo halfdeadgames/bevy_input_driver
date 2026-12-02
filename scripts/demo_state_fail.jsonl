@@ -1,6 +1,6 @@
 // Deliberately failing test for add_state_check and the built-in resource and component checks.
 // Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_state_fail.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_state_fail.jsonl --seed 42
 // Expected: four errors appear and the process exits with code 1.
 // Continue mode, so one run reports all four errors instead of stopping at the first.
 {"command":"on_failure","action":"continue"}

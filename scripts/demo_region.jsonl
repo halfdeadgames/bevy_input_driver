@@ -1,5 +1,5 @@
 // Self-checking test of region screenshots for examples/driver_demo.rs. Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_region.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_region.jsonl --seed 42
 // Expected: three cropped files appear in target/driver-region, no target fails, and the process
 // exits with code 0.
 {"command":"wait_until_drawn"}

@@ -1,6 +1,6 @@
 # The `.drive` text script format (design spec)
 
-Status: design approved. The parser exists (`src/text_script.rs`), `--input-script` picks it for `.drive` files, and `drive/send` accepts `.drive` text lines. This document adds a format and breaks nothing.
+Status: design approved. The parser exists (`src/text_script.rs`), `--drive-script` picks it for `.drive` files, and `drive/send` accepts `.drive` text lines. This document adds a format and breaks nothing.
 
 ## 1. Goal and audience
 
@@ -14,7 +14,7 @@ It is for three readers:
 
 JSON Lines stays. It is the wire format for client tools (the `drive/*` BRP methods, the Rust and Python harnesses). The text format is only a nicer way to write the same commands. Every text line maps one to one onto the same `DriverCommand` enum, so there is one set of semantics and no behavior that exists in only one format.
 
-Files ending in `.drive` use the text format. Files ending in `.jsonl` stay JSON Lines. The launch flag `--input-script <path>` picks the parser from the extension.
+Files ending in `.drive` use the text format. Files ending in `.jsonl` stay JSON Lines. The launch flag `--drive-script <path>` picks the parser from the extension.
 
 ### Sending text over BRP
 

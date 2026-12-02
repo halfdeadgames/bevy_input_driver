@@ -1,5 +1,5 @@
 // Self-checking test for examples/driver_demo.rs. Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_checks.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_checks.jsonl --seed 42
 // Expected: every check passes and the process exits with code 0. The button starts not green,
 // the click turns it green, and the drag moves the square from left 400, top 250 by (200, 80).
 {"command":"wait_until_drawn"}

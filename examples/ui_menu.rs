@@ -3,7 +3,7 @@
 //! is the plugin and one state check.
 //!
 //! Run the script that drives it from the crate folder:
-//!   cargo run --example ui_menu -- --input-script examples/ui_menu.drive
+//!   cargo run --example ui_menu -- --drive-script examples/ui_menu.drive
 
 use bevy::{
     prelude::*,

@@ -1,5 +1,5 @@
 # Shows on_failure and always for examples/driver_demo.rs. Run from the crate folder:
-#   cargo run --example driver_demo -- --input-script scripts/demo_stop.drive --seed 42
+#   cargo run --example driver_demo -- --drive-script scripts/demo_stop.drive --seed 42
 # Expected: every check passes, so nothing is skipped and the process exits with code 0. The
 # always marker changes nothing while no command fails.
 wait_until_drawn

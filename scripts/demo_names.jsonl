@@ -1,5 +1,5 @@
 // Self-checking test of built-in Name targets for examples/driver_demo.rs. Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_names.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_names.jsonl --seed 42
 // Expected: every check passes, no target fails, and the process exits with code 0.
 {"command":"wait_until_drawn"}
 // A bare string is the center of the entity with that Name. The button is 200 by 80 at (40, 40).

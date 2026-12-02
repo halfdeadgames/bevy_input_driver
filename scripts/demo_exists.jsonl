@@ -1,5 +1,5 @@
 // Self-checking test of the built-in exists check for examples/driver_demo.rs. Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_exists.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_exists.jsonl --seed 42
 // Expected: every check passes and the process exits with code 0.
 {"command":"wait_until_drawn"}
 // The demo spawns entities named "button" and "square". Matching is exact and case-sensitive.

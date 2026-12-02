@@ -44,7 +44,7 @@ def run_script(script: Path) -> int:
         "--example",
         "driver_demo",
         "--",
-        "--input-script",
+        "--drive-script",
         str(script),
     ]
     return subprocess.run(command, cwd=PROJECT_ROOT, check=False).returncode

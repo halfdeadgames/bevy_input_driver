@@ -1,6 +1,6 @@
 # Deliberately failing test of the .drive text format for examples/driver_demo.rs. Run from the
 # crate folder:
-#   cargo run --example driver_demo -- --input-script scripts/demo_text_fail.drive --seed 42
+#   cargo run --example driver_demo -- --drive-script scripts/demo_text_fail.drive --seed 42
 # Expected: three checks fail and the process exits with code 1. The script parses, so the exit
 # code comes from the failed checks, not from a parse error (which would be code 2).
 # Continue mode, so one run reports all three failures instead of stopping at the first.

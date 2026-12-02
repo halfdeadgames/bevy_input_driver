@@ -22,7 +22,10 @@ use crate::{
     },
 };
 
-const SCRIPT_ARGUMENT: &str = "--input-script";
+const SCRIPT_ARGUMENT: &str = "--drive-script";
+const OLD_SCRIPT_ARGUMENT: &str = "--input-script";
+const SCRIPT_ARGUMENT_WITH_EQUALS: &str = "--drive-script=";
+const OLD_SCRIPT_ARGUMENT_WITH_EQUALS: &str = "--input-script=";
 
 /// Exit code when a launch script cannot be used, so the run ends instead of idling: the file is
 /// missing or has a bad line, or a command names a check or target that nothing is registered
@@ -37,7 +40,7 @@ pub const GAME_EXITED_EARLY_EXIT_CODE: u8 = 3;
 /// Why a launch script could not be used.
 #[derive(Debug)]
 pub enum ScriptFileError {
-    /// `--input-script` was the last argument, with no path after it.
+    /// `--drive-script` was the last argument, with no path after it.
     MissingPathArgument,
     /// The file could not be read.
     Read {
@@ -134,8 +137,9 @@ impl fmt::Display for ScriptFileError {
 
 impl std::error::Error for ScriptFileError {}
 
-/// Finds the script path in process arguments, as `--input-script <path>` or
-/// `--input-script=<path>`. The first argument is the program name and is ignored by callers.
+/// Finds the script path in process arguments, as `--drive-script <path>` or
+/// `--drive-script=<path>`. The older spelling `--input-script` still works in both forms. The
+/// first argument is the program name and is ignored by callers.
 ///
 /// # Errors
 ///
@@ -145,13 +149,16 @@ pub fn script_path_from_arguments(
 ) -> Result<Option<PathBuf>, ScriptFileError> {
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
-        if argument == SCRIPT_ARGUMENT {
+        if argument == SCRIPT_ARGUMENT || argument == OLD_SCRIPT_ARGUMENT {
             return arguments
                 .next()
                 .map(|path| Some(PathBuf::from(path)))
                 .ok_or(ScriptFileError::MissingPathArgument);
         }
-        if let Some(path) = argument.strip_prefix("--input-script=") {
+        if let Some(path) = argument
+            .strip_prefix(SCRIPT_ARGUMENT_WITH_EQUALS)
+            .or_else(|| argument.strip_prefix(OLD_SCRIPT_ARGUMENT_WITH_EQUALS))
+        {
             return Ok(Some(PathBuf::from(path)));
         }
     }
@@ -319,7 +326,7 @@ fn unknown_name_errors(
 
 /// Startup system: loads the launch script, if one is named, and queues its commands.
 ///
-/// The `--input-script` process argument overrides the path set on the plugin. A script that does
+/// The `--drive-script` process argument overrides the path set on the plugin. A script that does
 /// not end with `quit` gets one, so the run ends after its last command. On any error nothing is
 /// queued, every error is recorded in [`DriverStatus::errors`], and the app exits with
 /// [`SCRIPT_NOT_RUN_EXIT_CODE`]. A check or target name that nothing is registered under is such
@@ -766,5 +773,20 @@ mod tests {
             None
         );
         assert!(script_path_from_arguments(arguments(&["--input-script"])).is_err());
+    }
+
+    #[test]
+    fn finds_drive_script_argument_in_both_forms() {
+        assert_eq!(
+            script_path_from_arguments(arguments(&["--drive-script", "a.jsonl"]))
+                .expect("flag with value"),
+            Some(PathBuf::from("a.jsonl"))
+        );
+        assert_eq!(
+            script_path_from_arguments(arguments(&["--drive-script=b.jsonl"]))
+                .expect("flag with equals"),
+            Some(PathBuf::from("b.jsonl"))
+        );
+        assert!(script_path_from_arguments(arguments(&["--drive-script"])).is_err());
     }
 }

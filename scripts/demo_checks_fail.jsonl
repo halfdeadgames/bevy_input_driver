@@ -1,5 +1,5 @@
 // Deliberately failing test for examples/driver_demo.rs. Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_checks_fail.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_checks_fail.jsonl --seed 42
 // Expected: one check fails (a wrong equals) and the process exits with code 1. An unknown check
 // name would stop the run before it starts with code 2 (see demo_unknown_name_fail.drive).
 // Continue mode, so the checks after the failure still run.

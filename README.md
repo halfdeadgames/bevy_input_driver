@@ -21,7 +21,7 @@ In `main.rs`, add the plugin after `DefaultPlugins`:
 app.add_plugins(bevy_input_driver::InputDriverPlugin::default());
 ```
 
-The plugin is idle by default: it adds no BRP server, no input blocking, and no driver systems except one change check on `DriverSeed` per frame, so a game launched without these flags runs as if the plugin were absent. Activate it with `--input-script <path>` (run a script), `--drive-port <port>` (serve BRP for live driving; `--drive-port=<port>` also works), or the plugin fields `script_path` and `port`. The flags override the fields. An active driver serves BRP on the `--drive-port` port, or on the `port` field if no flag is given, or on 15702 if neither is set. The port must be from 1 to 65535 (0 asks the system for any free port, which no client could find), and the last `--drive-port` given wins. A bad `--drive-port` value is logged and recorded in `drive/status` under `errors`, and the driver falls back to the field or 15702. `--seed` alone does not activate the driver, and `DriverSeed`, `add_check`, `add_target`, `add_state_check`, `add_save_hooks`, and `add_remote_method` work while idle. When idle, the driver logs one info line that says how to activate it.
+The plugin is idle by default: it adds no BRP server, no input blocking, and no driver systems except one change check on `DriverSeed` per frame, so a game launched without these flags runs as if the plugin were absent. Activate it with `--drive-script <path>` (run a script), `--drive-port <port>` (serve BRP for live driving; `--drive-port=<port>` also works), or the plugin fields `script_path` and `port`. The flags override the fields. An active driver serves BRP on the `--drive-port` port, or on the `port` field if no flag is given, or on 15702 if neither is set. The port must be from 1 to 65535 (0 asks the system for any free port, which no client could find), and the last `--drive-port` given wins. A bad `--drive-port` value is logged and recorded in `drive/status` under `errors`, and the driver falls back to the field or 15702. `--seed` alone does not activate the driver, and `DriverSeed`, `add_check`, `add_target`, `add_state_check`, `add_save_hooks`, and `add_remote_method` work while idle. When idle, the driver logs one info line that says how to activate it.
 
 To keep your own BRP settings (port, headers, extra transports), add `RemotePlugin` before the driver. The active driver then adds only its `drive/*` methods (and your `add_remote_method` methods) to it, keeps your HTTP port, and warns if `--drive-port` or the `port` field was also given:
 
@@ -122,13 +122,13 @@ Start the game with `--drive-port <port>` first, such as `cargo run --example dr
 
 ## Launch file
 
-A JSON Lines file with one command per line. Blank lines and lines starting with `//` or `#` are skipped. The whole file is parsed first. If the file can't be read, a line is not a valid command, or `--input-script` has no path after it, nothing is queued. The problem, with the file name and line number where they apply, is logged and recorded in `drive/status` under `errors`, and the game exits with code 2. A mistyped path ends the run instead of leaving the game idle. Code 2 tells a test runner the script never ran. Code 1 means it ran and a command failed.
+A JSON Lines file with one command per line. Blank lines and lines starting with `//` or `#` are skipped. The whole file is parsed first. If the file can't be read, a line is not a valid command, or `--drive-script` has no path after it, nothing is queued. The problem, with the file name and line number where they apply, is logged and recorded in `drive/status` under `errors`, and the game exits with code 2. A mistyped path ends the run instead of leaving the game idle. Code 2 tells a test runner the script never ran. Code 1 means it ran and a command failed.
 
 ```text
-cargo run -- --input-script tests/smoke.jsonl
+cargo run -- --drive-script tests/smoke.jsonl
 ```
 
-`--input-script` overrides `InputDriverPlugin::script_path`.
+`--drive-script` overrides `InputDriverPlugin::script_path`. The older spellings `--input-script` and `--on-screen` still work.
 
 ### Exit codes
 
@@ -146,7 +146,7 @@ A launch script run ends with one of these codes:
 - Code 2 covers a missing file, a bad line, and a check or target name that nothing is registered under. Every unknown name is reported with the script path and line, and a close match is suggested, such as `script t.drive line 8: unknown check "button_is_gren"; did you mean "button_is_green"?`. This is checked before any command runs.
 - Entity names (`click "New Game"`) are not checked up front, because the entities do not exist yet. A name that matches nothing fails at run time, so the exit code is 1. The same goes for names sent live over `drive/send`, and for `remote` method names.
 - Code 3 means the game wrote its own exit, or its last window closed, before the script reached its `quit`. The driver records an error that names the script line still running, or else the next line that had not started, such as `the game exited before the script finished; next line: t.drive:7`. If the game exited with its own error code (1 or higher), that code is kept, so code 3 only appears when the game's own exit was a success.
-- Try `cargo run --example driver_demo -- --input-script scripts/demo_no_quit.drive` (exits 0), `scripts/demo_unknown_name_fail.drive` (exits 2), and `scripts/demo_game_exits_fail.drive` (exits 3). Pressing Escape quits the demo. `tools/run_demo_scripts.py` reads a line such as `# expected exit code: 2` in a script's header.
+- Try `cargo run --example driver_demo -- --drive-script scripts/demo_no_quit.drive` (exits 0), `scripts/demo_unknown_name_fail.drive` (exits 2), and `scripts/demo_game_exits_fail.drive` (exits 3). Pressing Escape quits the demo. `tools/run_demo_scripts.py` reads a line such as `# expected exit code: 2` in a script's header.
 
 ### Console output
 
@@ -178,7 +178,7 @@ Every failure message in `errors` starts with where the command came from: `scri
 
 Mark a command that must run even after a failure, such as a final screenshot, with `always`: a word before the command in a `.drive` file (`always screenshot out/after.png`), or `"always": true` in a JSON command (`{"command":"screenshot","path":"out/after.png","always":true}`). `on_failure continue` (JSON `{"command":"on_failure","action":"continue"}`) keeps every command running after a failure, so one run reports every failure and `quit` still exits with code 1; `on_failure stop` switches back. See `scripts/demo_stop.drive` (exits 0) and `scripts/demo_stop_fail.drive` (exits 1).
 
-A script with `expect` lines is a self-checking test: the process exits with code 1 if any check failed, so a test runner only needs the exit code. A final `quit` is optional, because the end of a script quits (see [Exit codes](#exit-codes)). Try `cargo run --example driver_demo -- --input-script scripts/demo_checks.jsonl` (exits 0) and `scripts/demo_checks_fail.jsonl` (exits 1).
+A script with `expect` lines is a self-checking test: the process exits with code 1 if any check failed, so a test runner only needs the exit code. A final `quit` is optional, because the end of a script quits (see [Exit codes](#exit-codes)). Try `cargo run --example driver_demo -- --drive-script scripts/demo_checks.jsonl` (exits 0) and `scripts/demo_checks_fail.jsonl` (exits 1).
 
 ## Text scripts (`.drive`)
 
@@ -197,7 +197,7 @@ expect player_pos within 0.5 of [14, 3.25]
 quit
 ```
 
-The file is parsed completely before anything runs. A bad line, or a check or target name that nothing is registered under, stops the run with exit code 2 and a message such as `script tests/menu.drive line 3 column 1: unknown command "key_tapp"; did you mean "key_tap"?`. `drive/send` also takes `.drive` lines as JSON strings, and `tools/drive.py send 'key_tap Space'` or `send-file tests/menu.drive` use that. Try `cargo run --example driver_demo -- --input-script scripts/demo_text.drive` (exits 0) and `scripts/demo_text_fail.drive` (exits 1). The full format is in `docs/script-format.md`.
+The file is parsed completely before anything runs. A bad line, or a check or target name that nothing is registered under, stops the run with exit code 2 and a message such as `script tests/menu.drive line 3 column 1: unknown command "key_tapp"; did you mean "key_tap"?`. `drive/send` also takes `.drive` lines as JSON strings, and `tools/drive.py send 'key_tap Space'` or `send-file tests/menu.drive` use that. Try `cargo run --example driver_demo -- --drive-script scripts/demo_text.drive` (exits 0) and `scripts/demo_text_fail.drive` (exits 1). The full format is in `docs/script-format.md`.
 
 ## Blocking real input
 
@@ -224,9 +224,9 @@ A real mouse resting over a newly shown window sends cursor positions that mix w
 
 ## Off-screen start
 
-When a script path is given (`--input-script` or `InputDriverPlugin::script_path`) and the process arguments do not contain `--on-screen`, the driver places the primary window at (-30000, -30000), far off every monitor, and sets `Window::focused` to false so it does not steal focus. This happens before the operating system window exists, so it never flashes on screen. The window is not minimized, because a minimized window has no surface and screenshots are skipped. Set `InputDriverPlugin::off_screen_for_scripts` to false (default true) to turn this off in code. The setting is also stored in `DriverSettings`.
+When a script path is given (`--drive-script` or `InputDriverPlugin::script_path`) and the process arguments do not contain `--drive-on-screen`, the driver places the primary window at (-30000, -30000), far off every monitor, and sets `Window::focused` to false so it does not steal focus. This happens before the operating system window exists, so it never flashes on screen. The window is not minimized, because a minimized window has no surface and screenshots are skipped. Set `InputDriverPlugin::off_screen_for_scripts` to false (default true) to turn this off in code. The setting is also stored in `DriverSettings`.
 
-An unfocused window runs under Bevy's default `WinitSettings::game()` unfocused mode: reactive low power, at most 60 frames per second. For performance tests, run on-screen and focused: pass `--on-screen`, or run without a script. An on-screen window asks for focus as usual, but Windows may keep focus on the current window when a background program, such as an agent's shell, starts the game. Check `window_os_focused` in `drive/status`. If it reads `false`, click the window. Real clicks pass through the window while real input is blocked, so send `{"command":"real_input","blocked":false}` before you click.
+An unfocused window runs under Bevy's default `WinitSettings::game()` unfocused mode: reactive low power, at most 60 frames per second. For performance tests, run on-screen and focused: pass `--drive-on-screen`, or run without a script. An on-screen window asks for focus as usual, but Windows may keep focus on the current window when a background program, such as an agent's shell, starts the game. Check `window_os_focused` in `drive/status`. If it reads `false`, click the window. Real clicks pass through the window while real input is blocked, so send `{"command":"real_input","blocked":false}` before you click.
 
 ## Reading the active wait
 
@@ -476,7 +476,7 @@ The command ends the frame, calls the method, and ends the frame again. The game
 - Entity IDs: methods such as `world.mutate_components` need an entity ID, which a script cannot know before the game runs. Write `{"entity_named":"..."}` in its place (see [Entities by name](#entities-by-name)). Don't write a fixed ID: IDs depend on spawn order, so a fixed ID can change the wrong entity after the game changes what it spawns.
 - Resource and component names are full type paths, such as `my_game::Score`. The type must derive `Reflect` with `#[reflect(Resource)]` or `#[reflect(Component)]`.
 
-Try `cargo run --example driver_demo -- --input-script scripts/demo_remote.jsonl` (exits 0) and `scripts/demo_remote_fail.jsonl` (exits 1).
+Try `cargo run --example driver_demo -- --drive-script scripts/demo_remote.jsonl` (exits 0) and `scripts/demo_remote_fail.jsonl` (exits 1).
 
 ## Entities by name
 
@@ -495,7 +495,7 @@ The driver replaces it with the ID of the entity whose `Name` is exactly that te
 - Disabled entities are found too, so a script can look up an entity with Bevy's `Disabled` component to enable it again. A disabled entity and an enabled entity with the same name count as several matches.
 - Failures: no entity has that name (`no entity named "button"`), several entities have it (`3 entities are named "button"; give each a unique Name`), or the value is not a string (`entity_named must be a string, got 5`). The command does not run. The failure is counted the same way as other failures of that command: in `remote_calls_failed` for `remote`, as a failed check in `checks_failed` for `expect`, and in `targets_failed` for a target, so `quit` exits with code 1.
 
-Give each entity that your scripts look up by name a unique `Name`. Try `cargo run --example driver_demo -- --input-script scripts/demo_entity_named.jsonl` (exits 0) and `scripts/demo_entity_named_fail.jsonl` (exits 1).
+Give each entity that your scripts look up by name a unique `Name`. Try `cargo run --example driver_demo -- --drive-script scripts/demo_entity_named.jsonl` (exits 0) and `scripts/demo_entity_named_fail.jsonl` (exits 1).
 
 ## Game BRP methods
 

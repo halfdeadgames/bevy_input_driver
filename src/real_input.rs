@@ -29,7 +29,8 @@ use crate::{
     executor::winit_reports_focus, script_file::script_path_from_arguments, status::DriverStatus,
 };
 
-const ON_SCREEN_ARGUMENT: &str = "--on-screen";
+const ON_SCREEN_ARGUMENT: &str = "--drive-on-screen";
+const OLD_ON_SCREEN_ARGUMENT: &str = "--on-screen";
 
 // Inside the 16-bit coordinate range Windows accepts for window positions, far from any monitor
 // layout, and not Windows' own parking spot for minimized windows, which is (-32000, -32000).
@@ -270,7 +271,7 @@ fn copy_blocking_into_status(blocking: Res<RealInputBlocking>, mut status: ResMu
 /// Decides whether the primary window should start off every monitor.
 ///
 /// True when the plugin allows it, a script path is given, and the process arguments do not
-/// contain `--on-screen`.
+/// contain `--drive-on-screen` (or its older spelling `--on-screen`).
 #[must_use]
 pub fn should_place_off_screen(
     enabled: bool,
@@ -281,7 +282,7 @@ pub fn should_place_off_screen(
         && has_script
         && !arguments
             .into_iter()
-            .any(|argument| argument == ON_SCREEN_ARGUMENT)
+            .any(|argument| argument == ON_SCREEN_ARGUMENT || argument == OLD_ON_SCREEN_ARGUMENT)
 }
 
 /// Moves the primary window far off every monitor and marks it unfocused. Returns false when
@@ -305,7 +306,7 @@ pub fn place_window_off_screen_for_scripts(
     enabled: bool,
     plugin_script_path: Option<&Path>,
 ) {
-    // A malformed `--input-script` is recorded as an error at startup, so here it counts as none.
+    // A malformed `--drive-script` is recorded as an error at startup, so here it counts as none.
     let argument_script = script_path_from_arguments(std::env::args().skip(1))
         .ok()
         .flatten();
@@ -645,10 +646,15 @@ mod tests {
         assert!(should_place_off_screen(
             true,
             true,
-            arguments(&["--input-script", "a.jsonl"])
+            arguments(&["--drive-script", "a.jsonl"])
         ));
         assert!(!should_place_off_screen(true, false, arguments(&[])));
         assert!(!should_place_off_screen(false, true, arguments(&[])));
+        assert!(!should_place_off_screen(
+            true,
+            true,
+            arguments(&["--drive-on-screen", "--drive-script", "a.jsonl"])
+        ));
         assert!(!should_place_off_screen(
             true,
             true,

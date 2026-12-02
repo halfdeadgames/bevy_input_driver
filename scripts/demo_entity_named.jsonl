@@ -1,5 +1,5 @@
 // Self-checking test for entity_named lookups and examples/driver_demo.rs. Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_entity_named.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_entity_named.jsonl --seed 42
 // Expected: every check passes and the process exits with code 0. Each {"entity_named":"..."} is
 // swapped for the entity ID of the entity with that Name just before its command runs: in remote
 // params, in check arguments, and in target arguments.

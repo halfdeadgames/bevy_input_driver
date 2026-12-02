@@ -1,6 +1,6 @@
 # Menu regression for examples/ui_menu.rs: Start button and volume slider. Run from the crate
 # folder:
-#   cargo run --example ui_menu -- --input-script examples/ui_menu.drive
+#   cargo run --example ui_menu -- --drive-script examples/ui_menu.drive
 # Expected: every line passes and the process exits with code 0.
 
 set_seed 42

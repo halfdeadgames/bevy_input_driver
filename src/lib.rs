@@ -2,13 +2,13 @@
 //! and take screenshots.
 //!
 //! Commands arrive live over the Bevy Remote Protocol (`drive/send`) or from a JSON Lines file
-//! named at launch with `--input-script <path>`. Each command expands into per-frame steps that
+//! named at launch with `--drive-script <path>`. Each command expands into per-frame steps that
 //! write the same messages the windowing backend writes, so the game cannot tell injected input
 //! from real input.
 //!
 //! Add [`InputDriverPlugin`] to the app, typically behind a cargo feature. It stays idle (no BRP
 //! server, no input blocking, and no per-frame systems except one change check on `DriverSeed`)
-//! until `--input-script <path>` or `--drive-port <port>` is passed, or the plugin's
+//! until `--drive-script <path>` or `--drive-port <port>` is passed, or the plugin's
 //! `script_path` or `port` field is set. Then it
 //! serves BRP on the flag's port, else the field's, else 15702. Seeds and the registration methods
 //! of [`DriverAppExt`] work either way.

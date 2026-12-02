@@ -374,7 +374,7 @@ pub trait DriverAppExt {
     ///
     /// The handler receives the request params. Works before or after adding
     /// [`InputDriverPlugin`]. The methods are served only while a `RemotePlugin` exists: the
-    /// driver's, once an `--input-script` or `--drive-port` argument or a plugin field activates
+    /// driver's, once a `--drive-script` or `--drive-port` argument or a plugin field activates
     /// it, or one the game adds itself. An idle driver serves nothing and does not warn.
     /// Methods registered before any `RemoteMethods` exists are added when the driver's
     /// `RemotePlugin` builds or in `Startup`; if no `RemotePlugin` exists by then, a warning

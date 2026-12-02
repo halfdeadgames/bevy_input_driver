@@ -96,7 +96,7 @@ pub struct DriverSettings {
     /// default. `None` when the driver reuses the game's own `RemotePlugin`, whose port the game
     /// chose.
     pub port: Option<u16>,
-    /// Script to load at startup when `--input-script` is absent.
+    /// Script to load at startup when `--drive-script` is absent.
     pub script_path: Option<PathBuf>,
     /// Whether injected cursor moves also write `Window::cursor_position`.
     pub update_window_cursor_position: bool,
@@ -123,7 +123,7 @@ struct Activation {
 
 /// Lets an automated tester inject input and take screenshots in a running game.
 ///
-/// The plugin stays idle unless something activates it: the `--input-script <path>` or
+/// The plugin stays idle unless something activates it: the `--drive-script <path>` or
 /// `--drive-port <port>` process argument, [`InputDriverPlugin::script_path`], or
 /// [`InputDriverPlugin::port`]. An idle plugin adds no BRP server, no input blocking, and no
 /// driver systems except one change check on `DriverSeed` per frame, so a game can ship it behind a cargo feature and run plainly.
@@ -149,7 +149,7 @@ pub struct InputDriverPlugin {
     /// default, 15702.
     pub port: Option<u16>,
     /// Script of JSON Lines commands to run at startup. Setting it activates the driver. The
-    /// `--input-script <path>` process argument overrides it.
+    /// `--drive-script <path>` process argument overrides it.
     pub script_path: Option<PathBuf>,
     /// Seed stored in `DriverSeed`. The `--seed <u64>` process argument overrides it. A seed alone
     /// does not activate the driver.
@@ -161,8 +161,8 @@ pub struct InputDriverPlugin {
     /// a private cache, so any later change to the `Window` (a title, a cursor icon) warps the
     /// user's real OS cursor to the injected position. Turn it on only for unattended runs.
     pub update_window_cursor_position: bool,
-    /// When a script is given (`--input-script` or [`InputDriverPlugin::script_path`]) and the
-    /// process arguments lack `--on-screen`, start the primary window far off every monitor and
+    /// When a script is given (`--drive-script` or [`InputDriverPlugin::script_path`]) and the
+    /// process arguments lack `--drive-on-screen`, start the primary window far off every monitor and
     /// unfocused, so it neither covers the user's screen nor steals focus. Defaults to true.
     pub off_screen_for_scripts: bool,
 }
@@ -202,7 +202,7 @@ impl InputDriverPlugin {
 }
 
 fn log_driver_idle() {
-    info!("input driver idle; pass --input-script <path> or --drive-port {DEFAULT_PORT} to use it");
+    info!("input driver idle; pass --drive-script <path> or --drive-port {DEFAULT_PORT} to use it");
 }
 
 fn report_port_argument_problem(
@@ -368,9 +368,13 @@ mod tests {
     #[test]
     fn a_script_flag_or_field_activates_on_the_default_port() {
         let plugin = InputDriverPlugin::default();
-        let from_flag = plugin.activation(&arguments(&["--input-script", "a.jsonl"]));
+        let from_flag = plugin.activation(&arguments(&["--drive-script", "a.jsonl"]));
         assert!(from_flag.active);
         assert_eq!(from_flag.port, DEFAULT_PORT);
+
+        let from_old_flag = plugin.activation(&arguments(&["--input-script", "a.jsonl"]));
+        assert!(from_old_flag.active);
+        assert_eq!(from_old_flag.port, DEFAULT_PORT);
 
         let plugin = InputDriverPlugin {
             script_path: Some(Path::new("a.jsonl").to_path_buf()),
@@ -418,7 +422,7 @@ mod tests {
 
     #[test]
     fn a_bad_script_flag_still_activates() {
-        let activation = InputDriverPlugin::default().activation(&arguments(&["--input-script"]));
+        let activation = InputDriverPlugin::default().activation(&arguments(&["--drive-script"]));
         assert!(activation.active);
     }
 

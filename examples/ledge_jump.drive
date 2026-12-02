@@ -1,6 +1,6 @@
 # Timing bug repro for examples/ledge_jump.rs: load a savestate taken just before a jump, jump,
 # step 120 frames, and check that the player landed on the ledge. Run from the crate folder:
-#   cargo run --example ledge_jump -- --input-script examples/ledge_jump.drive
+#   cargo run --example ledge_jump -- --drive-script examples/ledge_jump.drive
 # Expected: every line passes and the process exits with code 0.
 #
 # examples/ledge_jump_saves/before_ledge_jump.json is plain JSON of the player state, in the format

@@ -1,5 +1,5 @@
 // Self-checking test for the remote command and examples/driver_demo.rs. Run from the crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_remote.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_remote.jsonl --seed 42
 // Expected: every check passes and the process exits with code 0. The demo score starts at 0, and
 // world.mutate_resources sets its points field to 7 through Bevy's remote methods.
 {"command":"wait_until_drawn"}

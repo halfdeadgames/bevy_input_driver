@@ -1,6 +1,6 @@
 # An unknown check name and an unknown target kind stop the run before any command runs. Run from
 # the crate folder:
-#   cargo run --example driver_demo -- --input-script scripts/demo_unknown_name_fail.drive --seed 42
+#   cargo run --example driver_demo -- --drive-script scripts/demo_unknown_name_fail.drive --seed 42
 # expected exit code: 2
 # Expected: one error for line 8 (with a did-you-mean hint for button_is_green) and one for line 9,
 # nothing runs, and the process exits with code 2.

@@ -1,7 +1,7 @@
 //! The smallest game for the menu flow regression test: main menu, hero name entry, playing.
 //!
 //! Run the script that drives it from the crate folder:
-//!   cargo run --example s1_menu_flow -- --input-script examples/s1_menu_flow.drive
+//!   cargo run --example s1_menu_flow -- --drive-script examples/s1_menu_flow.drive
 
 use bevy::{
     input::keyboard::KeyboardInput,

@@ -1,6 +1,6 @@
 // Deliberately failing test for entity_named lookups and examples/driver_demo.rs. Run from the
 // crate folder:
-//   cargo run --example driver_demo -- --input-script scripts/demo_entity_named_fail.jsonl --seed 42
+//   cargo run --example driver_demo -- --drive-script scripts/demo_entity_named_fail.jsonl --seed 42
 // Expected: three errors appear and the process exits with code 1: the remote call and the click
 // target each report `no entity named "missing"`, and the expect reports
 // `entity_named must be a string, got 5`.
