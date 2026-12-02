@@ -198,11 +198,23 @@ mod tests {
     #[test]
     fn a_read_line_ends_with_the_value() {
         assert_eq!(
-            result_line(2, CommandOutcome::Ok, "read hero_name", Some("\"Aria\""), None),
+            result_line(
+                2,
+                CommandOutcome::Ok,
+                "read hero_name",
+                Some("\"Aria\""),
+                None
+            ),
             "[drive]  2 ok    read hero_name = \"Aria\""
         );
         assert_eq!(
-            result_line(3, CommandOutcome::Ok, "read button_is_green", Some("false"), None),
+            result_line(
+                3,
+                CommandOutcome::Ok,
+                "read button_is_green",
+                Some("false"),
+                None
+            ),
             "[drive]  3 ok    read button_is_green = false"
         );
     }

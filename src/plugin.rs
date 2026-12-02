@@ -370,7 +370,11 @@ mod tests {
     #[test]
     fn the_off_screen_flag_alone_stays_idle_and_with_a_port_activates() {
         let plugin = InputDriverPlugin::default();
-        assert!(!plugin.activation(&arguments(&["--drive-off-screen"])).active);
+        assert!(
+            !plugin
+                .activation(&arguments(&["--drive-off-screen"]))
+                .active
+        );
         let with_port = plugin.activation(&arguments(&["--drive-port", "7", "--drive-off-screen"]));
         assert!(with_port.active);
         assert_eq!(with_port.port, 7);

@@ -616,9 +616,17 @@ mod tests {
     #[test]
     fn the_methods_section_lists_game_methods_sorted_with_descriptions() {
         let mut app = App::new();
-        register_remote_method(&mut app, "game/score".to_owned(), echo_method.described("Score"));
+        register_remote_method(
+            &mut app,
+            "game/score".to_owned(),
+            echo_method.described("Score"),
+        );
         register_remote_method(&mut app, "game/reset".to_owned(), echo_method);
-        register_remote_method(&mut app, "drive/mine".to_owned(), echo_method.described("No"));
+        register_remote_method(
+            &mut app,
+            "drive/mine".to_owned(),
+            echo_method.described("No"),
+        );
         let piped = echo_method.pipe(|In(result): In<BrpResult>| result);
         register_remote_method(&mut app, "game/piped".to_owned(), piped);
         let reply = list(app.world_mut(), Some(json!({"only": "methods"}))).expect("list works");

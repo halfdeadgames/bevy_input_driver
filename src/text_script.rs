@@ -1819,7 +1819,8 @@ mod tests {
                         .map(|(_, json)| json)
                 })
                 .unwrap_or_else(|| panic!("no tsv row for {}", spec.example));
-            let json: serde_json::Value = serde_json::from_str(json).expect("tsv JSON should parse");
+            let json: serde_json::Value =
+                serde_json::from_str(json).expect("tsv JSON should parse");
             assert_eq!(json["command"], spec.name, "{}", spec.example);
         }
     }

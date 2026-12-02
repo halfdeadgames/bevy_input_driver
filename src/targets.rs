@@ -951,8 +951,7 @@ pub(crate) struct UiTexts<'w, 's> {
 // stays a way to find a button. The alias keeps the deprecation allowance in one place.
 #[cfg(feature = "ui")]
 #[allow(deprecated)]
-type LegacyInteractionQuery<'w, 's> =
-    Query<'w, 's, (), (With<Interaction>, Allow<Disabled>)>;
+type LegacyInteractionQuery<'w, 's> = Query<'w, 's, (), (With<Interaction>, Allow<Disabled>)>;
 #[cfg(not(feature = "ui"))]
 pub(crate) type UiTexts<'w, 's> = ();
 
@@ -1082,7 +1081,11 @@ impl UiTexts<'_, '_> {
             }
         }
         // Like a `Name` lookup, disabled nodes count only when no enabled node matches.
-        let mut visible = if enabled.is_empty() { disabled } else { enabled };
+        let mut visible = if enabled.is_empty() {
+            disabled
+        } else {
+            enabled
+        };
         visible.sort_by_key(|entity| (entity.index_u32(), entity.generation().to_bits()));
         match (visible.as_slice(), hidden) {
             ([], None) => TextMatch::Missing,
@@ -1301,12 +1304,8 @@ const UI_FEATURE_NOTE: &str =
     " (the `ui` feature of bevy_input_driver is off, so no entity counts as a UI node)";
 
 /// What [`region_rectangle`] reads from each named entity, disabled ones included.
-type RegionEntities<'w, 's> = Query<
-    'w,
-    's,
-    (Has<Disabled>, Option<&'static InheritedVisibility>, UiPart),
-    Allow<Disabled>,
->;
+type RegionEntities<'w, 's> =
+    Query<'w, 's, (Has<Disabled>, Option<&'static InheritedVisibility>, UiPart), Allow<Disabled>>;
 
 /// The built-in region lookup: the logical rectangle of the one UI node the selector names.
 fn region_rectangle(
@@ -1352,7 +1351,11 @@ fn region_rectangle(
 
 /// The node to click for this visible UI text; an error when none, several, or only hidden ones.
 #[cfg(feature = "ui")]
-fn entity_with_text(names: &NamedEntities, texts: &UiTexts, wanted: &str) -> Result<Entity, String> {
+fn entity_with_text(
+    names: &NamedEntities,
+    texts: &UiTexts,
+    wanted: &str,
+) -> Result<Entity, String> {
     if let Some(entity) = texts.find_one(names, wanted)? {
         return Ok(entity);
     }
@@ -1431,7 +1434,11 @@ struct ScreenLookup<'w, 's> {
     cameras: Query<
         'w,
         's,
-        (&'static Camera, &'static GlobalTransform, &'static RenderTarget),
+        (
+            &'static Camera,
+            &'static GlobalTransform,
+            &'static RenderTarget,
+        ),
     >,
     primary_window: Query<'w, 's, Entity, With<PrimaryWindow>>,
     ui_scale: UiScaleParam<'w>,
@@ -1459,12 +1466,9 @@ impl ScreenLookup<'_, '_> {
             return Err(format!("{subject} ({entity}) is hidden").into());
         }
         let fraction_or_center = fraction.unwrap_or(Vec2::splat(0.5));
-        if let Some(position) = ui_position(
-            ui,
-            ui_scale_value(&self.ui_scale),
-            fraction_or_center,
-            name,
-        ) {
+        if let Some(position) =
+            ui_position(ui, ui_scale_value(&self.ui_scale), fraction_or_center, name)
+        {
             return Ok(position?);
         }
         if fraction.is_some() {
@@ -2511,10 +2515,7 @@ mod tests {
         let missing = region_failure(&mut app, r#""Nothing""#);
         assert_eq!(
             missing,
-            format!(
-                r#"region of "shots/a.png": {}"#,
-                not_found("Nothing", "")
-            )
+            format!(r#"region of "shots/a.png": {}"#, not_found("Nothing", ""))
         );
         let fraction = region_failure(
             &mut app,
@@ -2617,7 +2618,11 @@ mod tests {
 
     #[cfg(feature = "ui")]
     fn text_position(app: &mut App, target: &str, words: &str) -> Result<Vec2, TargetError> {
-        let key = if target == NAME_TARGET { "name" } else { "text" };
+        let key = if target == NAME_TARGET {
+            "name"
+        } else {
+            "text"
+        };
         let target = target_named(target, serde_json::json!({ key: words }));
         resolve_target(app.world_mut(), &target)
     }
@@ -2626,10 +2631,8 @@ mod tests {
     #[test]
     fn a_name_wins_over_text_with_the_same_string() {
         let mut app = text_app();
-        app.world_mut().spawn((
-            Name::new("New Game"),
-            laid_out(Vec2::new(100.0, 100.0)),
-        ));
+        app.world_mut()
+            .spawn((Name::new("New Game"), laid_out(Vec2::new(100.0, 100.0))));
         spawn_loose_text(&mut app, "New Game", Vec2::new(300.0, 300.0));
         assert_eq!(
             text_position(&mut app, NAME_TARGET, "New Game"),
@@ -2774,8 +2777,12 @@ mod tests {
     fn only_the_text_and_its_spans_make_up_its_text() {
         let mut app = text_app();
         let outer = spawn_loose_text(&mut app, "A", Vec2::new(1.0, 1.0));
-        let wrapper = app.world_mut().spawn((Node::default(), ChildOf(outer))).id();
-        app.world_mut().spawn((TextSpan::new("B"), ChildOf(wrapper)));
+        let wrapper = app
+            .world_mut()
+            .spawn((Node::default(), ChildOf(outer)))
+            .id();
+        app.world_mut()
+            .spawn((TextSpan::new("B"), ChildOf(wrapper)));
         spawn_text(&mut app, "C", outer, Vec2::new(2.0, 2.0));
         assert_eq!(
             text_position(&mut app, UI_TEXT_TARGET, "A"),
@@ -2878,7 +2885,10 @@ mod tests {
         else {
             unreachable!("the target ran and failed");
         };
-        assert_eq!(problem, r#"no UI text "Nwe Game"; did you mean "New Game"?"#);
+        assert_eq!(
+            problem,
+            r#"no UI text "Nwe Game"; did you mean "New Game"?"#
+        );
     }
 
     #[cfg(feature = "ui")]
@@ -2887,10 +2897,7 @@ mod tests {
         let mut app = text_app();
         let button = spawn_button(&mut app, Vec2::new(100.0, 50.0));
         spawn_text(&mut app, "Options", button, Vec2::ZERO);
-        for region in [
-            r#"{"target":"ui_text","text":"Options"}"#,
-            r#""Options""#,
-        ] {
+        for region in [r#"{"target":"ui_text","text":"Options"}"#, r#""Options""#] {
             let command = parse_command_text(&format!(
                 r#"{{"command":"screenshot","path":"a.png","region":{region}}}"#
             ))
@@ -2907,6 +2914,9 @@ mod tests {
             );
         }
         let extra = region_failure(&mut app, r#"{"target":"ui_text","text":"Options","x":1}"#);
-        assert!(extra.contains("a ui_text region takes only text"), "{extra}");
+        assert!(
+            extra.contains("a ui_text region takes only text"),
+            "{extra}"
+        );
     }
 }
