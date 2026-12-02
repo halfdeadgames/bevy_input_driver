@@ -436,11 +436,17 @@ mod tests {
 
     fn remote_names(app: &App) -> Vec<String> {
         let methods = app.world().resource::<RemoteMethods>();
-        ["drive/send", "drive/status", "drive/clear", "game/echo"]
-            .into_iter()
-            .filter(|name| methods.get(name).is_some())
-            .map(str::to_owned)
-            .collect()
+        [
+            "drive/send",
+            "drive/status",
+            "drive/clear",
+            "drive/wait",
+            "game/echo",
+        ]
+        .into_iter()
+        .filter(|name| methods.get(name).is_some())
+        .map(str::to_owned)
+        .collect()
     }
 
     #[test]
@@ -450,7 +456,7 @@ mod tests {
             .add_remote_method("game/echo", echo_parameters);
         InputDriverPlugin::default()
             .build_with_arguments(&mut app, &arguments(&["--drive-port", "9000"]));
-        assert_eq!(remote_names(&app).len(), 4);
+        assert_eq!(remote_names(&app).len(), 5);
         assert!(!app.is_plugin_added::<bevy::remote::http::RemoteHttpPlugin>());
         assert_eq!(app.world().resource::<DriverSettings>().port, None);
     }

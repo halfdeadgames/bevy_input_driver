@@ -23,7 +23,9 @@ use crate::{
     steps::{CommandOrigin, DriverQueue},
 };
 
-const MAXIMUM_RECORDED_RESULTS: usize = 200;
+/// How many results `drive/status` keeps.
+pub(crate) const MAXIMUM_RECORDED_RESULTS: usize = 200;
+const CLEARED_MESSAGE: &str = "dropped by drive/clear";
 const MAXIMUM_RECORDED_ERRORS: usize = 50;
 const MAXIMUM_RECORDED_STATE_OPERATIONS: usize = 50;
 const MAXIMUM_RECORDED_CHECKS: usize = 50;
@@ -208,10 +210,13 @@ pub struct DriverStatus {
     /// not run, or the hook returned an error such as a missing file. Never capped, and
     /// `drive/clear` does not reset it, because a `quit` turns any failure into exit code 1.
     pub state_operations_failed: u64,
-    /// The latest 200 command results, oldest first.
+    /// The latest 200 command results, oldest first. `drive/clear` adds a `skipped` result, with
+    /// the message `dropped by drive/clear`, for each command it drops and for the one that was
+    /// running.
     pub results: Vec<CommandResult>,
     /// Commands dropped unrun because an earlier command failed while the failure mode was
-    /// `stop`. Never capped, and `drive/clear` does not reset it.
+    /// `stop`. Never capped, and `drive/clear` does not reset it. Commands dropped by
+    /// `drive/clear` itself are not counted here.
     pub commands_skipped: u64,
     /// What a failure does, set by `on_failure`.
     #[serde(skip)]
@@ -239,7 +244,8 @@ pub enum CommandOutcome {
     Ok,
     /// The command failed.
     Failed,
-    /// An earlier failure dropped the command before it ran.
+    /// The command was dropped before it finished: by an earlier failure while the failure mode
+    /// is `stop`, or by `drive/clear`, which also skips the command that was running.
     Skipped,
 }
 
@@ -540,11 +546,24 @@ impl DriverStatus {
             .map(|active| active.origin.as_ref())
     }
 
-    /// Forgets the current command without a result, and any pending request to stop the queue,
-    /// as when the queue is cleared under them.
-    pub(crate) fn abandon_current_command(&mut self) {
-        self.active_command = None;
+    /// Records a `skipped` result with the message `dropped by drive/clear` for the running
+    /// command, unless it already failed, and for every command in `queued`. Also forgets any
+    /// pending request to stop the queue. These results do not count in
+    /// [`DriverStatus::commands_skipped`].
+    pub(crate) fn note_cleared_commands(&mut self, queued: &[Arc<CommandOrigin>]) {
         self.stop_request = None;
+        let running = self.active_command.take();
+        let running = running.filter(|active| !active.failed);
+        let origins = running.iter().map(|active| &active.origin).chain(queued);
+        for origin in origins {
+            self.push_result(
+                origin,
+                CommandOutcome::Skipped,
+                Some(CLEARED_MESSAGE.to_owned()),
+                None,
+                None,
+            );
+        }
     }
 
     /// Reports a failure against the current command and returns the error message to record.
@@ -956,7 +975,48 @@ mod tests {
         let mut status = DriverStatus::default();
         status.begin_command(origin(1, None, "expect hp == 1"));
         status.note_check_result(CheckResult::failed("hp", None, "expected 1, got 2"));
-        status.abandon_current_command();
+        status.note_cleared_commands(&[]);
+        assert!(status.take_stop_request().is_none());
+    }
+
+    #[test]
+    fn clearing_skips_the_running_and_the_queued_commands_without_counting_them() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(1, None, "wait_seconds 5"));
+        let queued = [origin(2, None, "key_tap A"), origin(3, None, "key_tap B")];
+        status.note_cleared_commands(&queued);
+        let outcomes: Vec<(u64, CommandOutcome)> = status
+            .results
+            .iter()
+            .map(|result| (result.id, result.outcome))
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                (1, CommandOutcome::Skipped),
+                (2, CommandOutcome::Skipped),
+                (3, CommandOutcome::Skipped)
+            ]
+        );
+        assert!(
+            status
+                .results
+                .iter()
+                .all(|result| { result.message.as_deref() == Some("dropped by drive/clear") })
+        );
+        assert_eq!(status.commands_skipped, 0);
+        assert!(status.active_origin().is_none());
+    }
+
+    #[test]
+    fn clearing_keeps_the_result_of_a_running_command_that_already_failed() {
+        let mut status = DriverStatus::default();
+        status.begin_command(origin(1, None, "expect hp == 1"));
+        status.note_check_result(CheckResult::failed("hp", None, "expected 1, got 2"));
+        status.note_cleared_commands(&[origin(2, None, "quit")]);
+        assert_eq!(status.results.len(), 2);
+        assert_eq!(status.results[0].outcome, CommandOutcome::Failed);
+        assert_eq!(status.results[1].outcome, CommandOutcome::Skipped);
         assert!(status.take_stop_request().is_none());
     }
 

@@ -1021,7 +1021,7 @@ mod tests {
             .clear_and_release_all();
         app.world_mut()
             .resource_mut::<DriverStatus>()
-            .abandon_current_command();
+            .note_cleared_commands(&[]);
         enqueue_lines(&mut app, "drive/send", &["expect state == NameEntry"]);
         update_until_idle(&mut app);
 

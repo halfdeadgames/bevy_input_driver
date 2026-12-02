@@ -1,4 +1,9 @@
-//! BRP methods: `drive/send`, `drive/status`, and `drive/clear`.
+//! BRP methods: `drive/send`, `drive/status`, `drive/clear`, and `drive/wait`.
+
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use bevy::{
     ecs::system::SystemId,
@@ -25,6 +30,10 @@ pub const SEND_METHOD: &str = "drive/send";
 pub const STATUS_METHOD: &str = "drive/status";
 /// BRP method that empties the queue and releases everything held.
 pub const CLEAR_METHOD: &str = "drive/clear";
+/// BRP method that replies once the commands with the given ids have finished, or once the driver
+/// is idle when no ids are given. It sends one reply, unless the method name is called with
+/// `+watch`.
+pub const WAIT_METHOD: &str = "drive/wait";
 
 /// One-shot system id of a game-provided BRP method.
 pub type RemoteMethodSystem = SystemId<In<Option<Value>>, BrpResult>;
@@ -124,7 +133,8 @@ impl Plugin for DriverRemotePlugin {
             RemotePlugin::default()
                 .with_method_main(SEND_METHOD, send_commands_method)
                 .with_method_main(STATUS_METHOD, status_method)
-                .with_method_main(CLEAR_METHOD, clear_method),
+                .with_method_main(CLEAR_METHOD, clear_method)
+                .with_watching_method_main(WAIT_METHOD, wait_method),
             RemoteHttpPlugin::default().with_port(self.port),
         ));
         drain_pending_remote_methods(app.world_mut());
@@ -139,6 +149,7 @@ pub(crate) fn add_driver_methods_to_game_remote(app: &mut App) {
     let send = app.register_system(send_commands_method);
     let status = app.register_system(status_method);
     let clear = app.register_system(clear_method);
+    let wait = app.register_system(wait_method);
     let mut methods = app.world_mut().resource_mut::<RemoteMethods>();
     methods.insert(SEND_METHOD.to_owned(), RemoteMethodSystemId::Instant(send));
     methods.insert(
@@ -149,6 +160,7 @@ pub(crate) fn add_driver_methods_to_game_remote(app: &mut App) {
         CLEAR_METHOD.to_owned(),
         RemoteMethodSystemId::Instant(clear),
     );
+    methods.insert(WAIT_METHOD.to_owned(), RemoteMethodSystemId::Watching(wait));
     drain_pending_remote_methods(app.world_mut());
 }
 
@@ -279,11 +291,216 @@ fn clear_method(
     mut queue: ResMut<DriverQueue>,
     blocking: Res<RealInputBlocking>,
 ) -> BrpResult {
+    let dropped = queue.queued_command_origins();
     queue.clear_and_release_all();
-    status.abandon_current_command();
+    status.note_cleared_commands(&dropped);
     status.synchronize_with_queue(&queue);
     status.real_input_blocked = blocking.is_blocked();
     status_json(&status)
+}
+
+const DEFAULT_WAIT_TIMEOUT_SECONDS: f64 = 30.0;
+const NEVER_SENT_REASON: &str = "no command with this id was sent yet";
+const EVICTED_REASON: &str = "its result is no longer kept (drive/status keeps the latest 200)";
+// A request is polled once per frame. An entry nobody polled for this many frames belonged to a
+// request that ended, such as a client that hung up.
+const WAIT_STALE_FRAMES: u64 = 1;
+
+/// What a `drive/wait` request asked for.
+#[derive(Debug, Clone, PartialEq)]
+struct WaitRequest {
+    /// Sorted and without duplicates; empty means wait for the driver to be idle.
+    ids: Vec<u64>,
+    timeout: Duration,
+}
+
+fn wait_parameters_error(message: String) -> BrpError {
+    invalid_parameters_error(format!("drive/wait: {message}"))
+}
+
+fn parse_wait_ids(value: &Value) -> Result<Vec<u64>, BrpError> {
+    let Value::Array(items) = value else {
+        return Err(wait_parameters_error(format!(
+            "ids must be an array of positive whole numbers, such as [3, 4], got {value}"
+        )));
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match item.as_u64().filter(|id| *id > 0) {
+            Some(id) => ids.push(id),
+            None => {
+                return Err(wait_parameters_error(format!(
+                    "ids[{index}] must be a positive whole number (command ids count from 1), \
+                     got {item}"
+                )));
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn parse_wait_timeout(value: &Value) -> Result<Duration, BrpError> {
+    let seconds = value
+        .as_f64()
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .ok_or_else(|| {
+            wait_parameters_error(format!(
+                "timeout_seconds must be a positive number of seconds, got {value}"
+            ))
+        })?;
+    Duration::try_from_secs_f64(seconds).map_err(|_| {
+        wait_parameters_error(format!(
+            "timeout_seconds is too large to wait for, got {value}"
+        ))
+    })
+}
+
+fn parse_wait_parameters(parameters: Option<&Value>) -> Result<WaitRequest, BrpError> {
+    let mut request = WaitRequest {
+        ids: Vec::new(),
+        timeout: Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_SECONDS),
+    };
+    let object = match parameters {
+        None | Some(Value::Null) => return Ok(request),
+        Some(Value::Object(object)) => object,
+        Some(other) => {
+            return Err(wait_parameters_error(format!(
+                "params must be an object such as {{\"ids\": [3, 4], \"timeout_seconds\": 10}}, \
+                 got {other}"
+            )));
+        }
+    };
+    for (key, value) in object {
+        match key.as_str() {
+            "ids" => request.ids = parse_wait_ids(value)?,
+            "timeout_seconds" => request.timeout = parse_wait_timeout(value)?,
+            unknown => {
+                return Err(wait_parameters_error(format!(
+                    "unknown key \"{unknown}\"; the keys are \"ids\" and \"timeout_seconds\""
+                )));
+            }
+        }
+    }
+    Ok(request)
+}
+
+/// Answers a `drive/wait` request from the current driver state, or none when it should keep
+/// waiting. `timed_out` says the request's time ran out.
+fn wait_reply(
+    request: &WaitRequest,
+    status: &DriverStatus,
+    queue: &DriverQueue,
+    timed_out: bool,
+) -> BrpResult<Option<Value>> {
+    if request.ids.is_empty() {
+        let idle = queue.is_idle() && status.pending_screenshots.is_empty();
+        if !idle && !timed_out {
+            return Ok(None);
+        }
+        return Ok(Some(
+            json!({ "done": idle, "results": [], "pending": [], "missing": [] }),
+        ));
+    }
+    let queued: Vec<u64> = queue
+        .queued_command_origins()
+        .iter()
+        .map(|origin| origin.id)
+        .collect();
+    let running = status.active_origin().map(|origin| origin.id);
+    let last_command_id = queue.last_command_id();
+    let mut results = Vec::new();
+    let mut pending = Vec::new();
+    let mut missing = Vec::new();
+    for &id in &request.ids {
+        // A failed command under `on_failure continue` has its result while it still runs.
+        if running == Some(id) {
+            pending.push(id);
+        } else if let Some(result) = status.results.iter().find(|result| result.id == id) {
+            results.push(serde_json::to_value(result).map_err(BrpError::internal)?);
+        } else if queued.contains(&id) {
+            pending.push(id);
+        } else {
+            let reason = if id > last_command_id {
+                NEVER_SENT_REASON
+            } else {
+                EVICTED_REASON
+            };
+            missing.push(json!({ "id": id, "reason": reason }));
+        }
+    }
+    let done = pending.is_empty();
+    if !done && !timed_out {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({ "done": done, "results": results, "pending": pending, "missing": missing }),
+    ))
+}
+
+// bevy_remote registers one system for a watching method and runs it for every open request, so
+// a `Local` is shared by all requests and the system sees only the request's params. Each
+// request is therefore told apart by its params, and two clients that send identical params
+// at the same time share one start time.
+#[derive(Debug, Default)]
+struct WaitTracker {
+    entries: HashMap<String, WaitEntry>,
+}
+
+#[derive(Debug)]
+struct WaitEntry {
+    started: Instant,
+    last_frame: u64,
+    finished: bool,
+}
+
+impl WaitTracker {
+    /// When the request with this key was first seen. A request is polled every frame, so an
+    /// entry nobody polled lately is forgotten, and a finished entry restarts its start time: a
+    /// later request with the same params starts a new wait.
+    fn started_at(&mut self, key: &str, frame: u64, now: Instant) -> Instant {
+        self.entries
+            .retain(|_, entry| frame <= entry.last_frame + WAIT_STALE_FRAMES);
+        let entry = self.entries.entry(key.to_owned()).or_insert(WaitEntry {
+            started: now,
+            last_frame: frame,
+            finished: false,
+        });
+        if entry.finished {
+            // The request that owned this entry already got its reply, so this is a new one.
+            entry.started = now;
+            entry.finished = false;
+        }
+        entry.last_frame = frame;
+        entry.started
+    }
+
+    fn finish(&mut self, key: &str) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.finished = true;
+        }
+    }
+}
+
+fn wait_method(
+    In(parameters): In<Option<Value>>,
+    status: Res<DriverStatus>,
+    queue: Res<DriverQueue>,
+    mut tracker: Local<WaitTracker>,
+) -> BrpResult<Option<Value>> {
+    let request = parse_wait_parameters(parameters.as_ref())?;
+    let key = parameters.map_or_else(String::new, |value| value.to_string());
+    let now = Instant::now();
+    let started = tracker.started_at(&key, status.frame_count, now);
+    let timed_out = started
+        .checked_add(request.timeout)
+        .is_some_and(|deadline| now >= deadline);
+    let reply = wait_reply(&request, &status, &queue, timed_out)?;
+    if reply.is_some() {
+        tracker.finish(&key);
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -464,6 +681,226 @@ mod tests {
         assert_eq!(error.code, error_codes::INVALID_PARAMS);
         assert!(error.message.contains("command 1"), "{}", error.message);
         assert!(error.message.contains("reserved"), "{}", error.message);
+    }
+
+    fn queue_with_commands(count: usize) -> DriverQueue {
+        let mut queue = DriverQueue::default();
+        let items: Vec<Value> = (0..count).map(|_| json!("release_all")).collect();
+        let commands = parse_send_commands(Some(Value::Array(items))).expect("commands parse");
+        queue.enqueue_sourced_commands(commands);
+        queue
+    }
+
+    fn finished(id: u64) -> crate::status::CommandResult {
+        crate::status::CommandResult {
+            id,
+            source: SEND_SOURCE.to_owned(),
+            line: None,
+            text: "release_all".to_owned(),
+            outcome: crate::status::CommandOutcome::Ok,
+            message: None,
+            value: None,
+        }
+    }
+
+    fn wait_request(parameters: Value) -> WaitRequest {
+        parse_wait_parameters(Some(&parameters)).expect("wait params should parse")
+    }
+
+    #[test]
+    fn a_wait_is_done_at_once_when_every_result_exists() {
+        let mut queue = queue_with_commands(2);
+        queue.clear_and_release_all();
+        let status = DriverStatus {
+            results: vec![finished(1), finished(2)],
+            ..DriverStatus::default()
+        };
+        let reply = wait_reply(
+            &wait_request(json!({"ids": [2, 1]})),
+            &status,
+            &queue,
+            false,
+        )
+        .expect("reply")
+        .expect("done");
+        assert_eq!(reply["done"], true);
+        assert_eq!(reply["results"][0]["id"], 1);
+        assert_eq!(reply["results"][1]["id"], 2);
+        assert_eq!(reply["pending"], json!([]));
+        assert_eq!(reply["missing"], json!([]));
+    }
+
+    #[test]
+    fn a_wait_keeps_waiting_while_a_command_is_queued() {
+        let queue = queue_with_commands(2);
+        let status = DriverStatus {
+            results: vec![finished(1)],
+            ..DriverStatus::default()
+        };
+        let request = wait_request(json!({"ids": [1, 2]}));
+        assert_eq!(
+            wait_reply(&request, &status, &queue, false).expect("ok"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_command_that_still_runs_is_pending_despite_its_result() {
+        let mut queue = queue_with_commands(1);
+        let origin = queue.queued_command_origins().remove(0);
+        queue.clear_and_release_all();
+        let mut status = DriverStatus::default();
+        status.begin_command(origin);
+        status.note_target_failure("click: no target named \"Start\"".to_owned());
+        assert_eq!(status.results.len(), 1);
+        let request = wait_request(json!({"ids": [1]}));
+        assert_eq!(
+            wait_reply(&request, &status, &queue, false).expect("ok"),
+            None
+        );
+        let reply = wait_reply(&request, &status, &queue, true)
+            .expect("ok")
+            .expect("a reply");
+        assert_eq!(reply["pending"], json!([1]));
+        assert_eq!(reply["results"], json!([]));
+    }
+
+    #[test]
+    fn a_timed_out_wait_replies_not_done_with_the_pending_ids() {
+        let queue = queue_with_commands(2);
+        let status = DriverStatus {
+            results: vec![finished(1)],
+            ..DriverStatus::default()
+        };
+        let request = wait_request(json!({"ids": [1, 2]}));
+        let reply = wait_reply(&request, &status, &queue, true)
+            .expect("ok")
+            .expect("a reply");
+        assert_eq!(reply["done"], false);
+        assert_eq!(reply["results"].as_array().map(Vec::len), Some(1));
+        assert_eq!(reply["pending"], json!([2]));
+    }
+
+    #[test]
+    fn never_sent_and_evicted_ids_are_missing_with_a_reason_and_do_not_block() {
+        let mut queue = queue_with_commands(3);
+        queue.clear_and_release_all();
+        let status = DriverStatus::default();
+        let request = wait_request(json!({"ids": [2, 9]}));
+        let reply = wait_reply(&request, &status, &queue, false)
+            .expect("ok")
+            .expect("done");
+        assert_eq!(reply["done"], true);
+        assert_eq!(
+            reply["missing"],
+            json!([
+                {"id": 2, "reason": EVICTED_REASON},
+                {"id": 9, "reason": NEVER_SENT_REASON}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_wait_without_ids_waits_for_an_idle_driver() {
+        let request = wait_request(json!({}));
+        let status = DriverStatus::default();
+        let busy = queue_with_commands(1);
+        assert_eq!(
+            wait_reply(&request, &status, &busy, false).expect("ok"),
+            None
+        );
+        let timed_out = wait_reply(&request, &status, &busy, true)
+            .expect("ok")
+            .expect("a reply");
+        assert_eq!(timed_out["done"], false);
+        assert_eq!(timed_out["results"], json!([]));
+        let idle = wait_reply(&request, &status, &DriverQueue::default(), false)
+            .expect("ok")
+            .expect("a reply");
+        assert_eq!(idle["done"], true);
+    }
+
+    #[test]
+    fn bad_wait_parameters_are_errors_that_name_the_problem() {
+        for (parameters, expected) in [
+            (json!({"idz": [1]}), "unknown key \"idz\""),
+            (json!({"ids": 3}), "ids must be an array"),
+            (
+                json!({"ids": [1, 0]}),
+                "ids[1] must be a positive whole number",
+            ),
+            (json!({"ids": [-2]}), "ids[0]"),
+            (
+                json!({"timeout_seconds": 0}),
+                "timeout_seconds must be a positive",
+            ),
+            (
+                json!({"timeout_seconds": "ten"}),
+                "timeout_seconds must be a positive",
+            ),
+            (json!({"timeout_seconds": 1e300}), "too large"),
+            (json!(5), "params must be an object"),
+        ] {
+            let error = parse_wait_parameters(Some(&parameters)).expect_err("should be refused");
+            assert_eq!(error.code, error_codes::INVALID_PARAMS);
+            assert!(error.message.contains(expected), "{}", error.message);
+        }
+        let defaults = parse_wait_parameters(None).expect("no params is fine");
+        assert_eq!(defaults.timeout, Duration::from_secs(30));
+        assert!(defaults.ids.is_empty());
+    }
+
+    #[test]
+    fn the_wait_method_reports_bad_parameters_as_an_error() {
+        let mut world = World::new();
+        world.init_resource::<DriverQueue>();
+        world.init_resource::<DriverStatus>();
+        let result = world
+            .run_system_cached_with::<In<Option<Value>>, BrpResult<Option<Value>>, _, _>(
+                wait_method,
+                Some(json!({"timeout_seconds": -1})),
+            )
+            .expect("the wait method should run");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_wait_timer_starts_at_the_first_poll_and_ends_with_the_reply() {
+        let mut tracker = WaitTracker::default();
+        let first = Instant::now();
+        let later = first + Duration::from_secs(5);
+        assert_eq!(tracker.started_at("a", 10, first), first);
+        assert_eq!(tracker.started_at("a", 11, later), first);
+        // A second client with other params keeps its own start.
+        assert_eq!(tracker.started_at("b", 11, later), later);
+        tracker.finish("a");
+        // A request that finds a finished entry restarts its start time, in any frame.
+        assert_eq!(tracker.started_at("a", 11, later), later);
+        tracker.finish("a");
+        let much_later = later + Duration::from_secs(9);
+        assert_eq!(tracker.started_at("a", 12, much_later), much_later);
+        // An entry nobody polled for more than one frame is forgotten.
+        assert_eq!(tracker.started_at("b", 20, much_later), much_later);
+    }
+
+    #[test]
+    fn clearing_writes_skipped_results_for_the_dropped_commands() {
+        let mut world = World::new();
+        world.insert_resource(queue_with_commands(2));
+        world.init_resource::<DriverStatus>();
+        world.init_resource::<RealInputBlocking>();
+        world
+            .run_system_cached_with(clear_method, None)
+            .expect("the clear method should run")
+            .expect("clear should reply");
+        let status = world.resource::<DriverStatus>();
+        let ids: Vec<u64> = status.results.iter().map(|result| result.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert!(status.results.iter().all(|result| {
+            result.outcome == crate::status::CommandOutcome::Skipped
+                && result.message.as_deref() == Some("dropped by drive/clear")
+        }));
+        assert_eq!(status.commands_skipped, 0);
     }
 
     #[test]

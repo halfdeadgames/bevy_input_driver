@@ -99,7 +99,27 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 - A timeout records one failed check naming the last value or error, stops the run like any failure (or continues, after `on_failure continue`), and `quit` exits with code 1.
 - The default is 10 seconds, while `wait_until_drawn` defaults to 60: shader compiles can take long, but game logic should not.
 
-Frame counts (`hold_frames`, `frames`, and `wait_frames`) are capped at 100000 per command; larger values are rejected. `click`, `drag`, `touch`, `touch_drag`, and `scroll` end with an extra frame so `bevy_picking`, which reads window events a frame late, has finished before the next command (such as a screenshot) runs. `drive/clear` also cancels touches the driver started, and pauses time again if a `step_frames` was running.
+Frame counts (`hold_frames`, `frames`, and `wait_frames`) are capped at 100000 per command; larger values are rejected. `click`, `drag`, `touch`, `touch_drag`, and `scroll` end with an extra frame so `bevy_picking`, which reads window events a frame late, has finished before the next command (such as a screenshot) runs. `drive/clear` also cancels touches the driver started, and pauses time again if a `step_frames` was running. Each command it drops gets a result with the outcome `skipped` and the message `dropped by drive/clear`. So does the command that was running, unless it had already failed. These results are not counted in `commands_skipped`, which counts only commands dropped after a failure.
+
+### drive/wait
+
+`drive/wait` answers once, when your commands have finished. You do not need to poll `drive/status`. Params, both optional:
+
+- `ids`: command ids from `drive/send`, such as `[3, 4]`. Each must be a positive whole number. Without `ids`, it waits for the driver to be idle, the same as `idle` in `drive/status`.
+- `timeout_seconds`: a positive number, default 30. It counts real time from when the request first reaches the game.
+
+Reply:
+
+```json
+{"done": true, "results": [], "pending": [], "missing": []}
+```
+
+- `results`: the `drive/status` results of the asked ids, in id order. It is empty without `ids`.
+- `pending`: asked ids still queued or running when the time ran out.
+- `missing`: asked ids that are not queued, not running, and not in the kept results, as `{"id": 4, "reason": "..."}`. The reason is either `no command with this id was sent yet` or `its result is no longer kept (drive/status keeps the latest 200)`. A missing id does not block the wait.
+- `done` is `false` when the time ran out. That is a normal reply, not an error. A bad param is an error that names the problem.
+
+Call it as `drive/wait`, not `drive/wait+watch`, because the `+watch` form would keep streaming replies. Two clients that wait at the same time with identical params share one start time. `tools/drive.py send --wait` and `send-file --wait` use `drive/wait` with the sent ids. For finished `save_state` and `load_state` commands, they print `ok saved <path>` or `ok loaded <path>`.
 
 Every command is visible to game systems for at least one frame of its own. `key_tap` is down, wait `hold_frames`, up, wait one frame, because a press and release in one frame are invisible to `pressed()`. `drag` moves to `from`, presses, makes `frames` evenly spaced moves ending exactly at `to`, or at `from` plus `by`, and releases.
 

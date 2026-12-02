@@ -4,19 +4,25 @@
 import argparse
 import json
 import re
+import socket
 import sys
-import time
 import urllib.error
 import urllib.request
 
 EXIT_TIMEOUT = 1
 EXIT_UNREACHABLE = 2
 EXIT_BRP_ERROR = 3
-POLL_SECONDS = 0.1
 
 
 class DriverUnreachable(Exception):
     """Raised when the game does not answer on the chosen port."""
+
+
+class DriverTimeout(Exception):
+    """Raised when the game accepted the connection but did not reply in time."""
+
+    def __init__(self, seconds):
+        super().__init__(f"no reply from the game within {seconds} seconds")
 
 
 def report_script_line(error, origin):
@@ -28,11 +34,11 @@ def report_script_line(error, origin):
         print(f"{path} line {line}: {found.group(2)}", file=sys.stderr)
 
 
-def call(port, method, parameters=None, origin=None):
+def call(port, method, parameters=None, origin=None, timeout=10):
     """Sends one JSON-RPC 2.0 request and returns the `result`, or exits 3 on a BRP error.
 
     `origin` is an optional (path, source_lines) pair that lets a "command N: ..." error name the
-    file line it came from.
+    file line it came from. `timeout` is how many seconds to wait for the game's reply.
     """
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
     if parameters is not None:
@@ -44,9 +50,13 @@ def call(port, method, parameters=None, origin=None):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             reply = json.load(response)
-    except (urllib.error.URLError, ConnectionError, TimeoutError) as problem:
+    except (TimeoutError, socket.timeout) as problem:
+        raise DriverTimeout(timeout) from problem
+    except (urllib.error.URLError, ConnectionError) as problem:
+        if isinstance(getattr(problem, "reason", None), (TimeoutError, socket.timeout)):
+            raise DriverTimeout(timeout) from problem
         raise DriverUnreachable(
             f"cannot reach the game on 127.0.0.1:{port} ({problem}). "
             "Is it running with the input driver active (launch it with --drive-port "
@@ -87,32 +97,6 @@ def read_commands_from_file(path):
     return commands, source_lines
 
 
-def wait_until_idle(port, timeout, game_was_reachable=False):
-    """Polls drive/status until idle. Returns the final status, or None on timeout.
-
-    Once the game has answered at least once (here or in the call that sent the commands), a
-    later loss of the connection means it exited, for example after a quit command. That prints
-    {"game_exited": true} and exits 0.
-    """
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            status = call(port, "drive/status")
-        except DriverUnreachable:
-            if not game_was_reachable:
-                raise
-            print(json.dumps({"game_exited": True}))
-            sys.exit(0)
-        game_was_reachable = True
-        if status.get("idle"):
-            return status
-        if time.monotonic() >= deadline:
-            print(json.dumps(status, indent=2))
-            print(f"timed out after {timeout} seconds before the driver went idle", file=sys.stderr)
-            return None
-        time.sleep(POLL_SECONDS)
-
-
 def send_commands(arguments, commands, origin=None):
     """Sends commands as one array, then optionally waits."""
     reply = call(arguments.port, "drive/send", commands, origin)
@@ -122,17 +106,14 @@ def send_commands(arguments, commands, origin=None):
         finish_wait(arguments, game_was_reachable=True, sent_ids=sent_ids)
 
 
-def print_read_results(status, sent_ids):
-    """Prints one line for each sent command that read a value or could not read one.
+def print_read_results(results):
+    """Prints one line for each finished command that read a value or could not read one.
 
     A result with a `value` prints `<text> = <compact JSON value>`. A result with a
     `message` that is a read (its text starts with `read ` or is JSON with "command":"read") and
     is still ok prints `<text>: <message>`, the case of a check that returned an error.
     """
-    wanted = set(sent_ids)
-    for result in status.get("results", []):
-        if result.get("id") not in wanted:
-            continue
+    for result in results:
         text = result.get("text", "")
         if "value" in result:
             value = json.dumps(result["value"], separators=(",", ":"), ensure_ascii=False)
@@ -154,13 +135,103 @@ def is_read_text(text):
     return isinstance(parsed, dict) and parsed.get("command") == "read"
 
 
+def strip_text_comment(line):
+    """Cuts a trailing `# comment` that is outside double quotes, like the game's parser."""
+    in_string = False
+    escaped = False
+    for index, character in enumerate(line):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+        elif character == '"':
+            in_string = True
+        elif character == "#":
+            return line[:index]
+    return line
+
+
+def state_command_path(text):
+    """Returns ("save" or "load", path) for a `save_state` or `load_state` command text, else None.
+
+    The text is a .drive line such as `save_state saves/ledge.sav` (a path may be in double
+    quotes), or JSON with "command" and "path".
+    """
+    stripped = text.strip()
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        words = stripped.split(None, 2 if stripped.split()[:1] == ["always"] else 1)
+        if words[:1] == ["always"]:
+            words = words[1:]
+        if len(words) == 2 and words[0] in ("save_state", "load_state"):
+            path = strip_text_comment(words[1]).strip()
+            if path.startswith("path="):
+                path = path[len("path="):].strip()
+            if path.startswith('"'):
+                try:
+                    path = json.loads(path)
+                except ValueError:
+                    pass
+            return words[0].split("_")[0], path
+        return None
+    if isinstance(parsed, dict) and parsed.get("command") in ("save_state", "load_state"):
+        return parsed["command"].split("_")[0], str(parsed.get("path", ""))
+    return None
+
+
+PAST_TENSE = {"save": "saved", "load": "loaded"}
+
+
+def print_state_results(results):
+    """Prints `ok saved PATH` or `ok loaded PATH` for each finished save or load.
+
+    A failed one prints `failed to save PATH: <message>` to standard error.
+    """
+    for result in results:
+        found = state_command_path(result.get("text", ""))
+        if found is None:
+            continue
+        verb, path = found
+        if result.get("outcome") == "ok":
+            print(f"ok {PAST_TENSE[verb]} {path}")
+        elif result.get("outcome") == "failed":
+            print(f"failed to {verb} {path}: {result.get('message')}", file=sys.stderr)
+
+
 def finish_wait(arguments, game_was_reachable=False, sent_ids=()):
-    """Waits for idle and exits 1 on timeout, then prints what the sent reads found."""
-    status = wait_until_idle(arguments.port, arguments.timeout, game_was_reachable)
-    if status is None:
+    """Calls drive/wait, prints its reply, and exits 1 when it timed out.
+
+    With ids it waits for those commands, otherwise for an idle driver. Once the game has
+    answered at least once (in the call that sent the commands), a later loss of the connection
+    means it exited, for example after a quit command. That prints {"game_exited": true} and
+    exits 0.
+    """
+    parameters = {"timeout_seconds": arguments.timeout}
+    if sent_ids:
+        parameters["ids"] = list(sent_ids)
+    try:
+        # The game holds the reply until the wait ends, so the connection must outlast it.
+        reply = call(arguments.port, "drive/wait", parameters, timeout=arguments.timeout + 5)
+    except DriverUnreachable:
+        if not game_was_reachable:
+            raise
+        print(json.dumps({"game_exited": True}))
+        sys.exit(0)
+    print(json.dumps(reply, indent=2))
+    results = reply.get("results", [])
+    print_read_results(results)
+    print_state_results(results)
+    for missing in reply.get("missing", []):
+        print(f"command {missing.get('id')}: {missing.get('reason')}", file=sys.stderr)
+    if not reply.get("done"):
+        pending = reply.get("pending", [])
+        what = f"commands still pending: {pending}" if pending else "the driver was not idle"
+        print(f"timed out after {arguments.timeout} seconds; {what}", file=sys.stderr)
         sys.exit(EXIT_TIMEOUT)
-    print(json.dumps(status, indent=2))
-    print_read_results(status, sent_ids)
 
 
 def build_parser():
@@ -186,18 +257,22 @@ def build_parser():
         help="a JSON command object or array (starts with { or [), or one .drive text line "
         "such as 'key_tap Space'",
     )
-    send.add_argument("--wait", action="store_true", help="wait until idle afterward")
+    send.add_argument(
+        "--wait", action="store_true", help="wait until the sent commands finish (drive/wait)"
+    )
     send.add_argument("--timeout", type=float, default=30.0)
 
     send_file = commands.add_parser("send-file", help="send a .jsonl or .drive file")
     send_file.add_argument("path")
-    send_file.add_argument("--wait", action="store_true", help="wait until idle afterward")
+    send_file.add_argument(
+        "--wait", action="store_true", help="wait until the sent commands finish (drive/wait)"
+    )
     send_file.add_argument("--timeout", type=float, default=30.0)
 
     commands.add_parser("status", help="print driver status")
     commands.add_parser("clear", help="empty the queue and release held input")
 
-    wait = commands.add_parser("wait", help="wait until the driver is idle")
+    wait = commands.add_parser("wait", help="wait until the driver is idle (drive/wait)")
     wait.add_argument("--timeout", type=float, default=30.0)
     return parser
 
@@ -242,6 +317,9 @@ def main():
     arguments = build_parser().parse_args()
     try:
         run(arguments)
+    except DriverTimeout as problem:
+        print(str(problem), file=sys.stderr)
+        sys.exit(EXIT_TIMEOUT)
     except DriverUnreachable as problem:
         print(str(problem), file=sys.stderr)
         sys.exit(EXIT_UNREACHABLE)

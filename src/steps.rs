@@ -929,6 +929,22 @@ impl DriverQueue {
         ids
     }
 
+    /// The id of the latest command ever queued, or 0 when none was.
+    pub(crate) fn last_command_id(&self) -> u64 {
+        self.last_command_id
+    }
+
+    /// Every queued command that has not started, in queue order.
+    pub(crate) fn queued_command_origins(&self) -> Vec<Arc<CommandOrigin>> {
+        self.steps
+            .iter()
+            .filter_map(|step| match step {
+                DriverStep::BeginCommand(origin) => Some(Arc::clone(origin)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Drops every queued command that is not marked `always`, including what is left of the
     /// failed command, and returns the dropped commands in order. Everything the driver holds is
     /// released first, as `clear_and_release_all` does, and the commands marked `always` run after
