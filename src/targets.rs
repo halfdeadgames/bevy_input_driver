@@ -33,6 +33,7 @@ use crate::{
     entity_names::{EntityNameError, find_entity_named, index_names, resolve_entity_names},
     status::DriverStatus,
     steps::{DriverQueue, expand_command},
+    text_script::{closest, did_you_mean},
 };
 
 /// One-shot system id of a target that receives the script's arguments and returns a logical
@@ -652,8 +653,20 @@ type NamedEntityData = (
     UiPart,
 );
 
-type NamedEntities<'world, 'state> =
-    Query<'world, 'state, (Entity, &'static Name, Has<Disabled>), Allow<Disabled>>;
+type NamedEntities<'world, 'state> = Query<
+    'world,
+    'state,
+    (
+        Entity,
+        &'static Name,
+        Has<Disabled>,
+        Option<&'static ChildOf>,
+    ),
+    Allow<Disabled>,
+>;
+
+/// How many matching entities a several-matches message lists before saying "and N more".
+const MAXIMUM_LISTED_MATCHES: usize = 5;
 
 /// The one entity with this `Name`. Disabled entities count only when every match is disabled,
 /// so the caller can say so.
@@ -665,34 +678,81 @@ fn single_entity_named(
     let enabled = index_names(
         names
             .iter()
-            .filter(|(_, _, is_disabled)| !is_disabled)
-            .map(|(entity, entity_name, _)| (entity, entity_name)),
+            .filter(|(_, _, is_disabled, _)| !is_disabled)
+            .map(|(entity, entity_name, _, _)| (entity, entity_name)),
     );
     match find_entity_named(&enabled, name) {
         Ok(entity) => Ok(entity),
-        Err(EntityNameError::SeveralMatches { name, count }) => {
-            let ids: Vec<String> = enabled[&name].iter().map(ToString::to_string).collect();
-            Err(format!(
-                "{count} entities are named {name:?} ({}); give each a unique Name",
-                ids.join(", ")
-            ))
-        }
+        Err(EntityNameError::SeveralMatches { name, count }) => Err(several_matches_message(
+            names,
+            &enabled[&name],
+            &name,
+            count,
+        )),
         Err(problem) => {
             let first_disabled = names
                 .iter()
-                .find(|(_, entity_name, _)| entity_name.as_str() == name)
-                .map(|(entity, _, _)| entity);
+                .find(|(_, entity_name, _, _)| entity_name.as_str() == name)
+                .map(|(entity, _, _, _)| entity);
             if let Some(entity) = first_disabled {
                 return Ok(entity);
             }
+            let suggestion = did_you_mean(closest(name, distinct_names(names).into_iter()));
             let hint = if targets.is_some_and(|targets| targets.get(name).is_some()) {
                 format!("; to use the target {name:?}, write {{\"target\":{name:?}, ...}}")
             } else {
                 String::new()
             };
-            Err(format!("{problem}{hint}"))
+            Err(format!("{problem}{suggestion}{hint}"))
         }
     }
+}
+
+/// Every distinct `Name` in the world, enabled or disabled, in sorted order.
+fn distinct_names<'world>(names: &'world NamedEntities) -> BTreeSet<&'world str> {
+    names
+        .iter()
+        .map(|(_, entity_name, _, _)| entity_name.as_str())
+        .collect()
+}
+
+/// Names each matching entity with its parent, so the script writer can tell them apart.
+fn several_matches_message(
+    names: &NamedEntities,
+    matches: &[Entity],
+    name: &str,
+    count: usize,
+) -> String {
+    let listed: Vec<String> = matches
+        .iter()
+        .take(MAXIMUM_LISTED_MATCHES)
+        .map(|entity| format!("{entity} ({})", parent_label(names, *entity)))
+        .collect();
+    let hidden = count.saturating_sub(MAXIMUM_LISTED_MATCHES);
+    let more = if hidden > 0 {
+        format!(", and {hidden} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "{count} entities named {name:?}: {}{more}; give each a unique Name",
+        listed.join(", ")
+    )
+}
+
+/// `under Inventory` for a named parent, `under 7v0` for an unnamed one, else `no parent`.
+fn parent_label(names: &NamedEntities, entity: Entity) -> String {
+    let Ok((_, _, _, child_of)) = names.get(entity) else {
+        return "no parent".to_owned();
+    };
+    let Some(child_of) = child_of else {
+        return "no parent".to_owned();
+    };
+    let parent = child_of.parent();
+    names.get(parent).map_or_else(
+        |_| format!("under {parent}"),
+        |(_, parent_name, _, _)| format!("under {parent_name}"),
+    )
 }
 
 /// `[x, y, width, height]` in logical pixels of the axis-aligned box around a node's four
@@ -1507,12 +1567,78 @@ mod tests {
         let first = app.world_mut().spawn(Name::new("Twin")).id();
         let second = app.world_mut().spawn(Name::new("Twin")).id();
         let problem = name_failure(&mut app, serde_json::json!({"name": "Twin"}));
+        assert_eq!(
+            problem,
+            format!(
+                r#"2 entities named "Twin": {first} (no parent), {second} (no parent); give each a unique Name"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_match_names_its_parent_by_name_or_by_id() {
+        let mut app = name_app();
+        let inventory = app.world_mut().spawn(Name::new("Inventory")).id();
+        let unnamed = app.world_mut().spawn_empty().id();
+        let first = app
+            .world_mut()
+            .spawn((Name::new("Slot 0"), ChildOf(inventory)))
+            .id();
+        let second = app
+            .world_mut()
+            .spawn((Name::new("Slot 0"), ChildOf(unnamed)))
+            .id();
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Slot 0"}));
+        assert_eq!(
+            problem,
+            format!(
+                r#"2 entities named "Slot 0": {first} (under Inventory), {second} (under {unnamed}); give each a unique Name"#
+            )
+        );
+    }
+
+    #[test]
+    fn at_most_five_matches_are_listed() {
+        let mut app = name_app();
+        for _ in 0..7 {
+            app.world_mut().spawn(Name::new("Slot"));
+        }
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Slot"}));
         assert!(
-            problem.starts_with(r#"2 entities are named "Twin" ("#),
+            problem.starts_with(r#"7 entities named "Slot": "#),
             "{problem}"
         );
-        assert!(problem.contains(&first.to_string()), "{problem}");
-        assert!(problem.contains(&second.to_string()), "{problem}");
+        assert_eq!(problem.matches("(no parent)").count(), 5, "{problem}");
+        assert!(
+            problem.ends_with(", and 2 more; give each a unique Name"),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn a_close_name_is_suggested() {
+        let mut app = name_app();
+        app.world_mut().spawn(Name::new("Start"));
+        app.world_mut().spawn(Name::new("Start"));
+        app.world_mut().spawn(Name::new("Options"));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Strat"}));
+        assert_eq!(problem, r#"no entity named "Strat"; did you mean "Start"?"#);
+    }
+
+    #[test]
+    fn no_suggestion_is_made_when_nothing_is_close() {
+        let mut app = name_app();
+        app.world_mut().spawn(Name::new("Options"));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Zzzzzz"}));
+        assert_eq!(problem, r#"no entity named "Zzzzzz""#);
+    }
+
+    #[test]
+    fn a_disabled_entity_can_be_suggested() {
+        let mut app = name_app();
+        app.world_mut().spawn((Name::new("Start"), Disabled));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Strat"}));
+        assert_eq!(problem, r#"no entity named "Strat"; did you mean "Start"?"#);
     }
 
     #[test]
