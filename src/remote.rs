@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     commands::{DriverCommand, parse_marked_command_value},
-    discovery::list_method,
+    discovery::{Described, DescribedMarker, list_method},
     plugin::DriverIdle,
     real_input::RealInputBlocking,
     status::DriverStatus,
@@ -48,6 +48,97 @@ pub struct PendingRemoteMethods {
     methods: Vec<(String, RemoteMethodSystem)>,
 }
 
+/// The game methods `drive/list` shows, with their descriptions. Refused names are not in it.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct DriverRemoteMethods {
+    /// Name and description; a repeated name replaces the earlier row, as it does in
+    /// `RemoteMethods`.
+    methods: Vec<(String, Option<String>)>,
+}
+
+impl DriverRemoteMethods {
+    fn record(&mut self, name: &str, description: Option<String>) {
+        match self.methods.iter_mut().find(|(known, _)| known == name) {
+            Some(row) => row.1 = description,
+            None => self.methods.push((name.to_owned(), description)),
+        }
+    }
+
+    /// The rows sorted by name.
+    pub(crate) fn listed(&self) -> Vec<(&str, Option<&str>)> {
+        let mut rows: Vec<(&str, Option<&str>)> = self
+            .methods
+            .iter()
+            .map(|(name, description)| (name.as_str(), description.as_deref()))
+            .collect();
+        rows.sort_unstable_by_key(|(name, _)| *name);
+        rows
+    }
+}
+
+/// Marker for remote methods written as plain systems.
+#[doc(hidden)]
+pub struct RemoteFromSystem;
+
+/// A system [`DriverAppExt::add_remote_method`] accepts as a BRP method handler.
+///
+/// Either a plain function or closure that takes `In<Option<Value>>` first, may take any ordinary
+/// system parameters after it, and returns `BrpResult`; or such a system with a description, made
+/// with [`DriverDescribe::described`]:
+///
+/// ```ignore
+/// app.add_remote_method("game/score", score.described("Returns the current score"));
+/// app.add_remote_method("game/reset", reset);
+/// ```
+///
+/// The description appears in the `methods` section of `drive/list`. The `Marker` type parameter
+/// only tells the shapes apart; callers never name it.
+///
+/// [`DriverAppExt::add_remote_method`]: crate::DriverAppExt::add_remote_method
+/// [`DriverDescribe::described`]: crate::DriverDescribe::described
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be registered as a BRP method handler",
+    label = "not a system the driver can serve as a method",
+    note = "use a system `fn(In<Option<Value>>, ..params) -> BrpResult`",
+    note = "add a description with `.described(\"...\")`"
+)]
+pub trait IntoDriverRemoteMethod<Marker>: Sized + 'static {
+    /// Registers the handler as a one-shot system in `world`.
+    fn register_method_system(self, world: &mut World) -> RemoteMethodSystem;
+
+    /// The text `drive/list` shows for this method; set with [`DriverDescribe::described`].
+    ///
+    /// [`DriverDescribe::described`]: crate::DriverDescribe::described
+    fn description(&self) -> Option<String> {
+        None
+    }
+}
+
+// The output type is pinned to `BrpResult` so that inference does not see several ways to turn
+// the function into a system.
+impl<S, SystemMarker> IntoDriverRemoteMethod<(RemoteFromSystem, SystemMarker)> for S
+where
+    S: IntoSystem<In<Option<Value>>, BrpResult, SystemMarker> + 'static,
+    SystemMarker: 'static,
+{
+    fn register_method_system(self, world: &mut World) -> RemoteMethodSystem {
+        world.register_system(self)
+    }
+}
+
+impl<S, Marker> IntoDriverRemoteMethod<(DescribedMarker, Marker)> for Described<S>
+where
+    S: IntoDriverRemoteMethod<Marker>,
+{
+    fn register_method_system(self, world: &mut World) -> RemoteMethodSystem {
+        self.into_inner().register_method_system(world)
+    }
+
+    fn description(&self) -> Option<String> {
+        Some(self.description_text().to_owned())
+    }
+}
+
 /// Registers the handler as the BRP method `name`, now if `RemoteMethods` exists, else when
 /// [`DriverRemotePlugin`] builds or, at the latest, in `Startup`.
 ///
@@ -56,7 +147,7 @@ pub struct PendingRemoteMethods {
 pub fn register_remote_method<Marker>(
     app: &mut App,
     name: String,
-    handler: impl IntoSystem<In<Option<Value>>, BrpResult, Marker> + 'static,
+    handler: impl IntoDriverRemoteMethod<Marker>,
 ) {
     if name.starts_with(RESERVED_PREFIX) {
         error!(
@@ -65,7 +156,10 @@ pub fn register_remote_method<Marker>(
         );
         return;
     }
-    let system = app.register_system(handler);
+    app.world_mut()
+        .get_resource_or_insert_with(DriverRemoteMethods::default)
+        .record(&name, handler.description());
+    let system = handler.register_method_system(app.world_mut());
     if let Some(mut methods) = app.world_mut().get_resource_mut::<RemoteMethods>() {
         insert_game_method(&mut methods, name, system);
         return;

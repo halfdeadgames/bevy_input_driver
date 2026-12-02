@@ -142,13 +142,16 @@ Start the game with `--drive-port <port>` first, such as `cargo run --example dr
 
 ### Asking the game what it offers
 
-`drive/list` tells you what the game registered, so you do not have to read its source. It takes no params, or `{"only": "checks"}`, `"targets"`, `"states"`, or `"named_entities"` to get one section. Any other key or value is an error that names the allowed ones. The reply holds these keys:
+`drive/list` tells you what the game registered, so you do not have to read its source. It takes no params, or `{"only": "checks"}`, `"targets"`, `"states"`, `"named_entities"`, `"commands"`, or `"methods"` to get one section. Any other key or value is an error that names the allowed ones. The reply holds these keys:
 
 - `checks` and `targets`: one entry per name, sorted, as `{"name","source","takes_arguments","takes","description"}`. `source` is `built_in`, `game`, or `state`. A game check that replaces a built-in shows `game`. `takes_arguments` is true when the system takes an `In` input; rely on it. `takes` is only a hint: the short type name of the `In<T>` input (`Value` for `In<Value>`), or null. Its text may change, and it cuts generic arguments, so `In<Vec<Cell>>` shows `Vec`. The built-in checks and targets (`resource`, `component`, `exists`, `hovered_entities`, and `name`) report `takes` null with `takes_arguments` true where they take arguments; their description lists the arguments. `description` is null unless the game gave one.
 - `states`: one entry per `add_driver_state` type, as `{"name","current","values"}`. `current` is the `Debug` text of the state (the same text the state check returns), or null while it does not exist. `values` lists the variant names, so a data variant shows as `Level(3)` in `current` but as `Level` in `values`. `values` is null unless the state type has `#[derive(Reflect)]` and is registered in Bevy's type registry.
 - `named_entities`: every entity with a `Name`, disabled ones included, as `{"name","entity","parent","disabled"}`, sorted by name. It holds at most 500 entries; `named_entities_omitted` counts the rest. `named_entities_omitted` always sits next to `named_entities`, even when you ask for `only` `named_entities`.
+- `commands`: one entry per script command, in table order, as `{"name","fields","example"}`. `fields` lists `{"name","required","positional"}`; a positional field may be written without its name, in order. `example` is one `.drive` line that parses into that command. An agent that never saw the game can learn every command from this section.
+- `methods`: the game's own BRP methods from `add_remote_method`, sorted by name, as `{"name","description"}`. `description` is null unless the game gave one. The `drive/*` methods and Bevy's own methods are not listed.
+- `save_hooks`: true when the game called `add_save_hooks`, so `save_state` and `load_state` work. It sits next to the sections and is present even when you ask for `only` one section.
 
-Every key above is always present, and holds null when there is no value. The sections and the `source` values may grow later, so a client should ignore keys and values it does not know.
+Every key above is present in the full reply, and holds null when there is no value. With `only`, the reply holds just that section plus `save_hooks`, and `named_entities_omitted` next to `named_entities`. The sections and the `source` values may grow later, so a client should ignore keys and values it does not know.
 
 A game adds a description with `.described`:
 
@@ -158,9 +161,12 @@ use bevy_input_driver::{DriverAppExt, DriverDescribe};
 app.add_check("score", score.described("Player score"))
     .add_target("cell", cell.described("Center of a board cell (column, row)"))
     .add_check("player_health", player_health); // no description is fine
+
+app.add_remote_method("game/score", score_method.described("Returns the current score"))
+    .add_remote_method("game/reset", reset_method); // no description is fine
 ```
 
-The helper prints the lists as tables: `python tools/drive.py list`, `python tools/drive.py list checks`, or `python tools/drive.py list entities --json` for the raw reply (`entities` and `named_entities` both work; with a section word, `--json` prints only that section). In the TAKES column the helper shows the `takes` hint, or `yes` when only `takes_arguments` is true.
+The helper prints the lists as tables: `python tools/drive.py list`, `python tools/drive.py list checks`, `python tools/drive.py list commands`, `python tools/drive.py list methods`, or `python tools/drive.py list entities --json` for the raw reply (`entities` and `named_entities` both work; with a section word, `--json` prints only that section). In the TAKES column the helper shows the `takes` hint, or `yes` when only `takes_arguments` is true.
 
 ## Launcher
 

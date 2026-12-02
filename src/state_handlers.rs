@@ -10,9 +10,7 @@ use std::{
 use bevy::{
     ecs::system::{IsFunctionSystem, SystemId, SystemParamFunction},
     prelude::*,
-    remote::BrpResult,
 };
-use serde_json::Value;
 
 use crate::{
     checks::{
@@ -20,7 +18,7 @@ use crate::{
     },
     discovery::DriverDescribe,
     reflect_read::{current_state, current_state_text, short_type_name},
-    remote::register_remote_method,
+    remote::{IntoDriverRemoteMethod, register_remote_method},
     status::DriverStatus,
     targets::{IntoDriverTarget, register_driver_target},
 };
@@ -393,7 +391,8 @@ pub trait DriverAppExt {
 
     /// Registers a BRP method served next to the `drive/*` methods, such as `game/score`.
     ///
-    /// The handler receives the request params. Works before or after adding
+    /// The handler receives the request params. Add `.described("...")` to the system to show a
+    /// description in the `methods` section of `drive/list`. Works before or after adding
     /// [`InputDriverPlugin`]. The methods are served only while a `RemotePlugin` exists: the
     /// driver's, once a `--drive-script` or `--drive-port` argument or a plugin field activates
     /// it, or one the game adds itself. An idle driver serves nothing and does not warn.
@@ -409,7 +408,7 @@ pub trait DriverAppExt {
     fn add_remote_method<Marker>(
         &mut self,
         name: impl Into<String>,
-        handler: impl IntoSystem<In<Option<Value>>, BrpResult, Marker> + 'static,
+        handler: impl IntoDriverRemoteMethod<Marker>,
     ) -> &mut Self;
 }
 
@@ -463,7 +462,7 @@ impl DriverAppExt for App {
     fn add_remote_method<Marker>(
         &mut self,
         name: impl Into<String>,
-        handler: impl IntoSystem<In<Option<Value>>, BrpResult, Marker> + 'static,
+        handler: impl IntoDriverRemoteMethod<Marker>,
     ) -> &mut Self {
         register_remote_method(self, name.into(), handler);
         self
@@ -493,6 +492,8 @@ impl DriverAppExt for App {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
     use crate::checks::{CheckError, DriverChecks, run_check};
 

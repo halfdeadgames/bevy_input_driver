@@ -19,8 +19,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     checks::DriverChecks,
-    state_handlers::{RegisteredState, RegisteredStateChecks},
+    remote::DriverRemoteMethods,
+    state_handlers::{DriverStateHandlers, RegisteredState, RegisteredStateChecks},
     targets::DriverTargets,
+    text_script::command_listings,
 };
 
 /// Marker that keeps the [`Described`] impls of `IntoDriverCheck` and `IntoDriverTarget` apart
@@ -153,7 +155,8 @@ pub(crate) fn listed_names<'name>(
 /// The most named entities one `drive/list` reply holds.
 const MAXIMUM_NAMED_ENTITIES: usize = 500;
 
-const ALLOWED_SECTIONS: &str = "\"checks\", \"targets\", \"states\", or \"named_entities\"";
+const ALLOWED_SECTIONS: &str = "\"checks\", \"targets\", \"states\", \"named_entities\", \
+                                \"commands\", or \"methods\"";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -161,6 +164,8 @@ enum Section {
     Targets,
     States,
     NamedEntities,
+    Commands,
+    Methods,
 }
 
 impl Section {
@@ -170,6 +175,8 @@ impl Section {
             "targets" => Some(Self::Targets),
             "states" => Some(Self::States),
             "named_entities" => Some(Self::NamedEntities),
+            "commands" => Some(Self::Commands),
+            "methods" => Some(Self::Methods),
             _ => None,
         }
     }
@@ -215,6 +222,42 @@ fn listed_json(rows: Vec<ListedName>) -> Value {
                     "description": row.description,
                 })
             })
+            .collect(),
+    )
+}
+
+fn commands_json() -> Value {
+    Value::Array(
+        command_listings()
+            .into_iter()
+            .map(|command| {
+                let fields: Vec<Value> = command
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, required))| {
+                        json!({
+                            "name": name,
+                            "required": required,
+                            "positional": index < command.positional,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "name": command.name,
+                    "fields": fields,
+                    "example": command.example,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn methods_json(methods: Option<&DriverRemoteMethods>) -> Value {
+    let rows = methods.map(DriverRemoteMethods::listed).unwrap_or_default();
+    Value::Array(
+        rows.into_iter()
+            .map(|(name, description)| json!({"name": name, "description": description}))
             .collect(),
     )
 }
@@ -312,13 +355,20 @@ fn named_rows(named: &NamedQuery) -> Vec<NamedRow> {
         .collect()
 }
 
-/// The `drive/list` method: what checks, targets, states, and named entities the game offers.
-/// An absent registry resource counts as an empty list.
+/// The `drive/list` method: what checks, targets, states, named entities, script commands, and
+/// game methods the game offers, and whether it added save hooks. An absent registry resource
+/// counts as an empty list.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes one parameter per resource it reads"
+)]
 pub(crate) fn list_method(
     In(parameters): In<Option<Value>>,
     checks: Option<Res<DriverChecks>>,
     targets: Option<Res<DriverTargets>>,
     states: Option<Res<RegisteredStateChecks>>,
+    methods: Option<Res<DriverRemoteMethods>>,
+    handlers: Option<Res<DriverStateHandlers>>,
     registry: Option<Res<AppTypeRegistry>>,
     named: NamedQuery,
     world: &World,
@@ -350,6 +400,16 @@ pub(crate) fn list_method(
         reply.insert("named_entities".to_owned(), entries);
         reply.insert("named_entities_omitted".to_owned(), json!(omitted));
     }
+    if wants(Section::Commands) {
+        reply.insert("commands".to_owned(), commands_json());
+    }
+    if wants(Section::Methods) {
+        reply.insert("methods".to_owned(), methods_json(methods.as_deref()));
+    }
+    let save_hooks = handlers
+        .as_deref()
+        .is_some_and(|handlers| handlers.save.is_some() || handlers.load.is_some());
+    reply.insert("save_hooks".to_owned(), json!(save_hooks));
     Ok(Value::Object(reply))
 }
 
@@ -361,7 +421,8 @@ mod tests {
     use crate::{
         checks::{register_built_in_check_in_world, register_driver_check_in_world},
         reflect_read::register_reflect_checks,
-        state_handlers::register_driver_state_in_world,
+        remote::register_remote_method,
+        state_handlers::{DriverAppExt, register_driver_state_in_world},
         targets::register_driver_target_in_world,
     };
 
@@ -512,12 +573,87 @@ mod tests {
         let mut world = world_with_everything();
         let reply = list(&mut world, Some(json!({"only": "targets"}))).expect("list works");
         let keys: Vec<&String> = reply.as_object().expect("an object").keys().collect();
-        assert_eq!(keys, vec!["targets"]);
+        assert_eq!(keys, vec!["save_hooks", "targets"]);
         let reply = list(&mut world, Some(json!({"only": "named_entities"}))).expect("list works");
         assert!(reply.get("named_entities").is_some());
         assert!(reply.get("checks").is_none());
         let empty = list(&mut world, Some(json!({}))).expect("an empty object lists everything");
         assert!(empty.get("checks").is_some());
+    }
+
+    fn echo_method(In(parameters): In<Option<Value>>) -> BrpResult {
+        Ok(parameters.unwrap_or(Value::Null))
+    }
+
+    fn accept_path(In(_path): In<std::path::PathBuf>) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[test]
+    fn the_commands_section_lists_every_script_command_with_an_example() {
+        let mut world = world_with_everything();
+        let reply = list(&mut world, Some(json!({"only": "commands"}))).expect("list works");
+        let commands = reply["commands"].as_array().expect("commands is an array");
+        assert_eq!(commands.len(), command_listings().len());
+        assert_eq!(commands[0]["name"], "key_down");
+        assert_eq!(
+            entry(&reply["commands"], "drag"),
+            &json!({
+                "name": "drag",
+                "fields": [
+                    {"name": "from", "required": true, "positional": true},
+                    {"name": "to", "required": false, "positional": true},
+                    {"name": "by", "required": false, "positional": false},
+                    {"name": "button", "required": false, "positional": false},
+                    {"name": "frames", "required": false, "positional": false},
+                ],
+                "example": "drag [10, 20] [200, 20] frames=30 button=Right",
+            })
+        );
+        assert_eq!(entry(&reply["commands"], "quit")["fields"], json!([]));
+    }
+
+    #[test]
+    fn the_methods_section_lists_game_methods_sorted_with_descriptions() {
+        let mut app = App::new();
+        register_remote_method(&mut app, "game/score".to_owned(), echo_method.described("Score"));
+        register_remote_method(&mut app, "game/reset".to_owned(), echo_method);
+        register_remote_method(&mut app, "drive/mine".to_owned(), echo_method.described("No"));
+        let piped = echo_method.pipe(|In(result): In<BrpResult>| result);
+        register_remote_method(&mut app, "game/piped".to_owned(), piped);
+        let reply = list(app.world_mut(), Some(json!({"only": "methods"}))).expect("list works");
+        assert_eq!(
+            reply["methods"],
+            json!([
+                {"name": "game/piped", "description": null},
+                {"name": "game/reset", "description": null},
+                {"name": "game/score", "description": "Score"},
+            ])
+        );
+        let mut empty = World::new();
+        let reply = list(&mut empty, Some(json!({"only": "methods"}))).expect("list works");
+        assert_eq!(reply["methods"], json!([]));
+    }
+
+    #[test]
+    fn save_hooks_is_always_present_and_true_after_add_save_hooks() {
+        let mut app = App::new();
+        let reply = list(app.world_mut(), Some(json!({"only": "checks"}))).expect("list works");
+        assert_eq!(reply["save_hooks"], json!(false));
+        app.add_save_hooks(accept_path, accept_path);
+        let reply = list(app.world_mut(), None).expect("list works");
+        assert_eq!(reply["save_hooks"], json!(true));
+        let reply = list(app.world_mut(), Some(json!({"only": "states"}))).expect("list works");
+        assert_eq!(reply["save_hooks"], json!(true));
+    }
+
+    #[test]
+    fn the_full_reply_has_the_new_sections() {
+        let mut world = world_with_everything();
+        let reply = list(&mut world, None).expect("list works");
+        for key in ["commands", "methods", "save_hooks"] {
+            assert!(reply.get(key).is_some(), "missing {key}");
+        }
     }
 
     #[test]

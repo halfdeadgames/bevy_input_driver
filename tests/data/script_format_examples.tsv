@@ -6,6 +6,7 @@ mouse_move [10, 20]	{"command":"mouse_move","x":10,"y":20}
 mouse_down button=Right	{"command":"mouse_down","button":"Right"}
 mouse_up	{"command":"mouse_up"}
 click cell(column=3, row=5)	{"command":"click","at":{"target":"cell","column":3,"row":5}}
+click "Start"	{"command":"click","at":"Start"}
 click name(name="Start", fraction=[0.9, 0.5])	{"command":"click","at":{"target":"name","name":"Start","fraction":[0.9,0.5]}}
 click ui_text(text="New Game")	{"command":"click","at":{"target":"ui_text","text":"New Game"}}
 screenshot shots/menu.png region={"target":"ui_text","text":"Options"}	{"command":"screenshot","path":"shots/menu.png","region":{"target":"ui_text","text":"Options"}}

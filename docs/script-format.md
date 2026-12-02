@@ -189,6 +189,7 @@ Rules for every table:
 | `mouse_down` | | `button` (default `Left`) | `mouse_down button=Right` | `{"command":"mouse_down","button":"Right"}` |
 | `mouse_up` | | `button` | `mouse_up` | `{"command":"mouse_up"}` |
 | `click` | position (optional) | `button` | `click cell(column=3, row=5)` | `{"command":"click","at":{"target":"cell","column":3,"row":5}}` |
+| `click` | position (optional) | `button` | `click "Start"` | `{"command":"click","at":"Start"}` |
 | `drag` | `from`, and one of `to` or `by` | `button`, `frames` (default 10) | `drag [10, 20] [200, 20] frames=30 button=Right`, or `drag "Volume Handle" by=[100, 0]` | `{"command":"drag","from":[10,20],"to":[200,20],"button":"Right","frames":30}`, or `{"command":"drag","from":"Volume Handle","by":[100,0]}` |
 | `scroll` | `x`, `y` (both optional, default 0) | `unit` (default `line`) | `scroll 0 -3 unit=pixel` | `{"command":"scroll","x":0,"y":-3,"unit":"pixel"}` |
 

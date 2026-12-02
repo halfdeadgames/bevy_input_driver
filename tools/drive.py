@@ -29,6 +29,8 @@ LIST_SECTIONS = {
     "targets": "targets",
     "states": "states",
     "entities": "named_entities",
+    "commands": "commands",
+    "methods": "methods",
 }
 # Other spellings of a section word.
 LIST_ALIASES = {
@@ -300,7 +302,9 @@ def build_parser():
     commands.add_parser("clear", help="empty the queue and release held input")
 
     listing = commands.add_parser(
-        "list", help="list the checks, targets, states, and named entities the game offers"
+        "list",
+        help="list the checks, targets, states, named entities, script commands, and game "
+        "methods the game offers",
     )
     listing.add_argument(
         "section",
@@ -355,6 +359,15 @@ def dash_if_empty(value):
     return "-" if value is None or value == "" else str(value)
 
 
+def format_command_fields(fields: list) -> str:
+    """Shows a command's fields as one text: positional ones first, optional ones in brackets."""
+    ordered = sorted(fields, key=lambda field: not field.get("positional"))
+    texts = [
+        field["name"] if field.get("required") else f"[{field['name']}]" for field in ordered
+    ]
+    return " ".join(texts) if texts else "-"
+
+
 def print_list_section(name, reply):
     """Prints one section of a drive/list reply as a table."""
     entries = reply.get(LIST_SECTIONS[name], [])
@@ -378,6 +391,17 @@ def print_list_section(name, reply):
                 dash_if_empty(", ".join(entry["values"]) if entry.get("values") else None),
             ]
             for entry in entries
+        ]
+    elif name == "commands":
+        header = ["NAME", "FIELDS", "EXAMPLE"]
+        rows = [
+            [entry["name"], format_command_fields(entry.get("fields", [])), entry["example"]]
+            for entry in entries
+        ]
+    elif name == "methods":
+        header = ["NAME", "DESCRIPTION"]
+        rows = [
+            [entry["name"], dash_if_empty(entry.get("description"))] for entry in entries
         ]
     else:
         header = ["NAME", "ENTITY", "PARENT", "DISABLED"]
@@ -404,13 +428,17 @@ def list_offerings(arguments):
     if arguments.json:
         print(json.dumps(reply, indent=2))
         return
-    names = [section] if section else list(LIST_SECTIONS)
+    names = [section] if section else [name for name in LIST_SECTIONS if name != "commands"]
     for position, name in enumerate(names):
         if position > 0:
             print()
         if len(names) > 1:
             print(name.upper())
         print_list_section(name, reply)
+    if not section:
+        count = len(reply.get("commands") or [])
+        print()
+        print(f'{count} script commands: run "drive.py list commands" to see them')
 
 
 class LaunchError(Exception):

@@ -126,6 +126,7 @@ impl FieldSpec {
 #[derive(Debug)]
 struct CommandSpec {
     name: &'static str,
+    example: &'static str,
     fields: &'static [FieldSpec],
     positional: usize,
 }
@@ -156,6 +157,7 @@ const SLOT_HINT: &str = "a gamepad slot such as 0";
 static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "key_down",
+        example: "key_down ShiftLeft",
         fields: &[
             required("key", Kind::Text).hinted(KEY_HINT),
             optional("text", Kind::Text),
@@ -164,11 +166,13 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "key_up",
+        example: "key_up ShiftLeft",
         fields: &[required("key", Kind::Text).hinted(KEY_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "key_tap",
+        example: "key_tap Space hold_frames=3",
         fields: &[
             required("key", Kind::Text).hinted(KEY_HINT),
             optional("text", Kind::Text),
@@ -178,26 +182,31 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "type_text",
+        example: "type_text \"Hero 1\"",
         fields: &[required("text", Kind::Text).hinted(TEXT_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "mouse_move",
+        example: "mouse_move [10, 20]",
         fields: &[required(POSITION_FIELD, Kind::Position).hinted(POSITION_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "mouse_down",
+        example: "mouse_down button=Right",
         fields: &[optional("button", Kind::Text)],
         positional: 0,
     },
     CommandSpec {
         name: "mouse_up",
+        example: "mouse_up",
         fields: &[optional("button", Kind::Text)],
         positional: 0,
     },
     CommandSpec {
         name: "click",
+        example: "click \"Start\"",
         fields: &[
             optional(POSITION_FIELD, Kind::Position),
             optional("button", Kind::Text),
@@ -206,6 +215,7 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "drag",
+        example: "drag [10, 20] [200, 20] frames=30 button=Right",
         fields: &[
             required("from", Kind::Position).hinted(POSITION_HINT),
             optional("to", Kind::Position),
@@ -217,6 +227,7 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "scroll",
+        example: "scroll 0 -3 unit=pixel",
         fields: &[
             optional("x", Kind::Number),
             optional("y", Kind::Number),
@@ -226,6 +237,7 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "touch",
+        example: "touch started [5, 6] id=1",
         fields: &[
             required("phase", Kind::Text).hinted("a phase such as started, moved, or ended"),
             required(POSITION_FIELD, Kind::Position).hinted(POSITION_HINT),
@@ -235,6 +247,7 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "touch_drag",
+        example: "touch_drag [0, 0] [90, 90] frames=20",
         fields: &[
             required("from", Kind::Position).hinted(POSITION_HINT),
             optional("to", Kind::Position),
@@ -246,16 +259,19 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "pinch",
+        example: "pinch 0.5",
         fields: &[required("delta", Kind::Number).hinted("an amount such as 0.5")],
         positional: 1,
     },
     CommandSpec {
         name: "rotate",
+        example: "rotate -0.25",
         fields: &[required("delta", Kind::Number).hinted("an amount such as 0.5")],
         positional: 1,
     },
     CommandSpec {
         name: "pan",
+        example: "pan 10 -4",
         fields: &[
             required("x", Kind::Number).hinted("x and y amounts such as 10 -4"),
             required("y", Kind::Number).hinted("x and y amounts such as 10 -4"),
@@ -264,21 +280,25 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "double_tap",
+        example: "double_tap",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "gamepad_connect",
+        example: "gamepad_connect 0",
         fields: &[required("gamepad", Kind::Number).hinted(SLOT_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "gamepad_disconnect",
+        example: "gamepad_disconnect 0",
         fields: &[required("gamepad", Kind::Number).hinted(SLOT_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "gamepad_button",
+        example: "gamepad_button 0 south 1.0",
         fields: &[
             required("gamepad", Kind::Number).hinted(SLOT_HINT),
             required("button", Kind::Text).hinted("a button such as south"),
@@ -288,6 +308,7 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "gamepad_axis",
+        example: "gamepad_axis 0 left_stick_x -0.5",
         fields: &[
             required("gamepad", Kind::Number).hinted(SLOT_HINT),
             required("axis", Kind::Text).hinted("an axis such as left_stick_x"),
@@ -297,16 +318,19 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "wait_frames",
+        example: "wait_frames 120",
         fields: &[required("frames", Kind::Number).hinted(FRAMES_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "wait_seconds",
+        example: "wait_seconds 250ms",
         fields: &[required("seconds", Kind::Seconds).hinted("a time such as 2 or 250ms")],
         positional: 1,
     },
     CommandSpec {
         name: "wait_until_drawn",
+        example: "wait_until_drawn timeout_seconds=30s",
         fields: &[
             optional("timeout_seconds", Kind::Seconds),
             optional("settle_frames", Kind::Number),
@@ -315,11 +339,13 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "wait_until",
+        example: "wait_until GameState == Playing timeout_seconds=5s",
         fields: &[optional("timeout_seconds", Kind::Seconds)],
         positional: 0,
     },
     CommandSpec {
         name: "screenshot",
+        example: "screenshot shots/menu.png",
         fields: &[
             required("path", Kind::Text).hinted(PATH_HINT),
             optional("region", Kind::Any),
@@ -329,21 +355,25 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "window_minimize",
+        example: "window_minimize",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "window_restore",
+        example: "window_restore",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "focus",
+        example: "focus false",
         fields: &[required("focused", Kind::Boolean).hinted("true or false")],
         positional: 1,
     },
     CommandSpec {
         name: "resize",
+        example: "resize 800 600",
         fields: &[
             required("width", Kind::Number).hinted("a width and a height such as 800 600"),
             required("height", Kind::Number).hinted("a width and a height such as 800 600"),
@@ -352,26 +382,31 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "file_hover",
+        example: "file_hover \"my save.json\"",
         fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "file_drop",
+        example: "file_drop saves/a.json",
         fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "file_hover_cancel",
+        example: "file_hover_cancel",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "ime_enable",
+        example: "ime_enable",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "ime_preedit",
+        example: "ime_preedit \"ni\" cursor=[0, 2]",
         fields: &[
             required("text", Kind::Text).hinted(TEXT_HINT),
             optional("cursor", Kind::Any),
@@ -380,106 +415,127 @@ static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "ime_commit",
+        example: "ime_commit \"你\"",
         fields: &[required("text", Kind::Text).hinted(TEXT_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "ime_disable",
+        example: "ime_disable",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "clipboard_set",
+        example: "clipboard_set \"pasted text\"",
         fields: &[required("text", Kind::Text).hinted(TEXT_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "clipboard_restore",
+        example: "clipboard_restore",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "real_input",
+        example: "real_input true",
         fields: &[required("blocked", Kind::Boolean).hinted("true or false")],
         positional: 1,
     },
     CommandSpec {
         name: "release_all",
+        example: "release_all",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "quit",
+        example: "quit",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "on_failure",
+        example: "on_failure continue",
         fields: &[required("action", Kind::Text).hinted("stop or continue")],
         positional: 1,
     },
     CommandSpec {
         name: "set_seed",
+        example: "set_seed 42",
         fields: &[required("seed", Kind::Number).hinted("a seed such as 42")],
         positional: 1,
     },
     CommandSpec {
         name: "time_pause",
+        example: "time_pause",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "time_resume",
+        example: "time_resume",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "time_speed",
+        example: "time_speed 2.0",
         fields: &[required("factor", Kind::Number).hinted("a factor such as 2.0")],
         positional: 1,
     },
     CommandSpec {
         name: "time_fixed_step",
+        example: "time_fixed_step 16ms",
         fields: &[required("milliseconds", Kind::Milliseconds).hinted("a step such as 16ms")],
         positional: 1,
     },
     CommandSpec {
         name: "time_real",
+        example: "time_real",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "step_frames",
+        example: "step_frames 120",
         fields: &[required("frames", Kind::Number).hinted(FRAMES_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "save_state",
+        example: "save_state saves/before_bug.ron",
         fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "load_state",
+        example: "load_state saves/before_bug.ron",
         fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "expect",
+        example: "expect item_count(kind=Sword) == 2",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "log",
+        example: "log \"player ended at {player_position}\"",
         fields: &[required("text", Kind::Text).hinted(TEXT_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: READ_COMMAND,
+        example: "read GameState",
         fields: &[],
         positional: 0,
     },
     CommandSpec {
         name: "remote",
+        example: "remote world.mutate_resources params={\"resource\": \"game::Score\", \"path\": \".points\", \"value\": 7}",
         fields: &[
             required("method", Kind::Text).hinted("a method name such as world.mutate_resources"),
             optional("params", Kind::Any),
@@ -1586,6 +1642,33 @@ fn read_command_spec(cursor: &mut Cursor) -> ParseResult<&'static CommandSpec> {
         })
 }
 
+/// One script command as `drive/list` shows it.
+pub(crate) struct CommandListing {
+    pub(crate) name: &'static str,
+    pub(crate) example: &'static str,
+    /// Field name and whether it is required, in table order.
+    pub(crate) fields: Vec<(&'static str, bool)>,
+    /// How many leading fields may be written without their name.
+    pub(crate) positional: usize,
+}
+
+/// Every script command in table order, for `drive/list`.
+pub(crate) fn command_listings() -> Vec<CommandListing> {
+    COMMANDS
+        .iter()
+        .map(|spec| CommandListing {
+            name: spec.name,
+            example: spec.example,
+            fields: spec
+                .fields
+                .iter()
+                .map(|field| (field.name, field.required))
+                .collect(),
+            positional: spec.positional,
+        })
+        .collect()
+}
+
 /// Cuts a trailing `#` comment off a line. A `#` inside a quoted string does not start one.
 #[must_use]
 pub fn strip_text_comment(line: &str) -> &str {
@@ -1720,6 +1803,41 @@ mod tests {
             count += 1;
         }
         assert!(count >= 50, "only {count} examples");
+    }
+
+    #[test]
+    fn every_command_example_parses_into_its_own_command() {
+        // `every_documented_example_equals_its_json` checks that each row's text and JSON parse
+        // to the same command, so the JSON's `command` names the command the example parses to.
+        for spec in COMMANDS {
+            parse(spec.example);
+            let json = EXAMPLES
+                .lines()
+                .find_map(|row| {
+                    row.split_once('\t')
+                        .filter(|(text, _)| *text == spec.example)
+                        .map(|(_, json)| json)
+                })
+                .unwrap_or_else(|| panic!("no tsv row for {}", spec.example));
+            let json: serde_json::Value = serde_json::from_str(json).expect("tsv JSON should parse");
+            assert_eq!(json["command"], spec.name, "{}", spec.example);
+        }
+    }
+
+    #[test]
+    fn every_command_example_is_a_documented_example() {
+        let documented: Vec<&str> = EXAMPLES
+            .lines()
+            .filter_map(|row| row.split_once('\t').map(|(text, _)| text))
+            .collect();
+        for spec in COMMANDS {
+            assert!(
+                documented.contains(&spec.example),
+                "the example for {} is not a row in script_format_examples.tsv: {}",
+                spec.name,
+                spec.example
+            );
+        }
     }
 
     #[test]

@@ -111,7 +111,10 @@ fn main() -> AppExit {
         )
         .add_check("entity_name", entity_name)
         .add_target("entity_center", entity_center)
-        .add_remote_method("demo/typed_text", typed_text_method)
+        .add_remote_method(
+            "demo/typed_text",
+            typed_text_method.described("Returns the text typed into the demo so far"),
+        )
         .insert_resource(ClearColor(Color::srgb(0.15, 0.15, 0.15)))
         .init_resource::<TypedText>()
         .init_resource::<InputTotals>()
