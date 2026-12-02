@@ -9,8 +9,7 @@ use std::{
 use bevy::{
     ecs::{
         component::ComponentInfo, entity_disabling::Disabled, query::Allow,
-        reflect::AppTypeRegistry,
-        system::SystemParamFunction,
+        reflect::AppTypeRegistry, system::SystemParamFunction,
     },
     prelude::*,
     reflect::TypeInfo,
@@ -834,7 +833,10 @@ mod tests {
             ("game::b".to_owned(), "b".to_owned()),
             ("game::a".to_owned(), "a".to_owned()),
         ];
-        assert_eq!(limited_component_names(few), (vec!["a".to_owned(), "b".to_owned()], 0));
+        assert_eq!(
+            limited_component_names(few),
+            (vec!["a".to_owned(), "b".to_owned()], 0)
+        );
         assert_eq!(limited_component_names(Vec::new()), (Vec::new(), 0));
     }
 
@@ -890,7 +892,11 @@ mod tests {
             (Vec::new(), 0)
         });
         assert_eq!(omitted, 1);
-        assert_eq!(summarized.get(), 3, "components are read for the kept rows only");
+        assert_eq!(
+            summarized.get(),
+            3,
+            "components are read for the kept rows only"
+        );
         let names: Vec<&str> = entries
             .as_array()
             .expect("an array")

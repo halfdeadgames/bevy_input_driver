@@ -331,18 +331,13 @@ type VisibleEntities<'world, 'state> = Query<
 /// The UI nodes, which `visible` reads for `Display::None`. Without the `ui` feature this is `()`
 /// and only `InheritedVisibility` counts.
 #[cfg(feature = "ui")]
-type DisplayNodes<'world, 'state> =
-    Query<'world, 'state, &'static bevy::ui::Node, Allow<Disabled>>;
+type DisplayNodes<'world, 'state> = Query<'world, 'state, &'static bevy::ui::Node, Allow<Disabled>>;
 #[cfg(not(feature = "ui"))]
 type DisplayNodes<'world, 'state> = ();
 
 /// True when the entity or an ancestor is a node with `Display::None`, the rule a click uses.
 #[cfg(feature = "ui")]
-fn inside_display_none(
-    nodes: &DisplayNodes,
-    entities: &VisibleEntities,
-    entity: Entity,
-) -> bool {
+fn inside_display_none(nodes: &DisplayNodes, entities: &VisibleEntities, entity: Entity) -> bool {
     let mut current = Some(entity);
     while let Some(next) = current {
         if nodes
@@ -597,7 +592,10 @@ fn existing_names_text(existing: &[String], total: usize) -> String {
     if existing.is_empty() {
         return "none".to_owned();
     }
-    let listed: Vec<String> = existing.iter().map(|name| shortened_for_list(name)).collect();
+    let listed: Vec<String> = existing
+        .iter()
+        .map(|name| shortened_for_list(name))
+        .collect();
     let hidden = total.saturating_sub(existing.len());
     if hidden > 0 {
         format!("{}, and {hidden} more", listed.join(", "))
@@ -743,9 +741,7 @@ mod tests {
 
     #[test]
     fn a_missing_name_lists_up_to_ten_sorted_names_then_how_many_more() {
-        let names = [
-            "k", "j", "i", "h", "g", "f", "e", "d", "c", "b", "a", "a",
-        ];
+        let names = ["k", "j", "i", "h", "g", "f", "e", "d", "c", "b", "a", "a"];
         let (mut world, _) = world_with_names(&names);
         let mut value = json!({"entity_named": "zzzzzz"});
         let error = resolve_entity_names(&mut world, &mut value).expect_err("no such name");
@@ -757,9 +753,7 @@ mod tests {
 
     #[test]
     fn a_missing_name_keeps_the_ten_smallest_names_and_the_total() {
-        let names = [
-            "k", "j", "i", "h", "g", "f", "e", "d", "c", "b", "a", "a",
-        ];
+        let names = ["k", "j", "i", "h", "g", "f", "e", "d", "c", "b", "a", "a"];
         let (mut world, _) = world_with_names(&names);
         let mut value = json!({"entity_named": "zzzzzz"});
         let error = resolve_entity_names(&mut world, &mut value).expect_err("no such name");
@@ -1211,7 +1205,11 @@ mod tests {
             InheritedVisibility::VISIBLE,
         ));
         let parent = world
-            .spawn((Name::new("Panel"), hidden_node, InheritedVisibility::VISIBLE))
+            .spawn((
+                Name::new("Panel"),
+                hidden_node,
+                InheritedVisibility::VISIBLE,
+            ))
             .id();
         world.spawn((
             Name::new("Inside"),
@@ -1232,11 +1230,7 @@ mod tests {
     #[test]
     fn visible_is_false_for_a_disabled_entity() {
         let mut world = exists_world(&[]);
-        world.spawn((
-            Name::new("Off"),
-            InheritedVisibility::VISIBLE,
-            Disabled,
-        ));
+        world.spawn((Name::new("Off"), InheritedVisibility::VISIBLE, Disabled));
         assert_eq!(visible(&mut world, "Off"), Ok(json!(false)));
     }
 

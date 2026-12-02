@@ -1889,7 +1889,8 @@ mod tests {
         assert_eq!(status.targets_failed, 1);
         assert_eq!(status.errors.len(), 1);
         assert!(
-            status.errors[0].starts_with(r#"click: target "entity_cell": no entity named "missing" ("#),
+            status.errors[0]
+                .starts_with(r#"click: target "entity_cell": no entity named "missing" ("#),
             "{}",
             status.errors[0]
         );

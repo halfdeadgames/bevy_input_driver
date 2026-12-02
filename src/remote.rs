@@ -871,7 +871,9 @@ mod tests {
         world.init_resource::<RealInputBlocking>();
         let error = send_rejected(&mut world, json!({"command": "read", "check": "score"}));
         assert!(
-            error.message.starts_with("command 0: no check named \"score\""),
+            error
+                .message
+                .starts_with("command 0: no check named \"score\""),
             "{}",
             error.message
         );
