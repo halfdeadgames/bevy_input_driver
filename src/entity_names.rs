@@ -3,7 +3,7 @@
 //! a call runs.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
 };
 
@@ -27,13 +27,26 @@ const MARKER_KEY: &str = "entity_named";
 #[non_exhaustive]
 pub enum EntityNameError {
     /// No entity has this name.
-    NotFound(String),
+    NotFound {
+        /// The requested name.
+        name: String,
+        /// The names that exist: sorted, without repeats, at most ten. The message cuts each to
+        /// 40 characters.
+        existing: Vec<String>,
+        /// How many different names exist, so the message can say how many it left out.
+        existing_total: usize,
+    },
     /// No entity has this name, but another name is close to it.
     NotFoundSimilar {
         /// The requested name.
         name: String,
         /// The closest name (or path) that exists.
         suggestion: String,
+        /// The names that exist: sorted, without repeats, at most ten. The message cuts each to
+        /// 40 characters.
+        existing: Vec<String>,
+        /// How many different names exist, so the message can say how many it left out.
+        existing_total: usize,
     },
     /// A path (a name with `/`) matched nothing. The text says which part failed and what exists.
     PathNotFound(String),
@@ -56,7 +69,7 @@ impl EntityNameError {
     pub(crate) fn is_not_found(&self) -> bool {
         matches!(
             self,
-            Self::NotFound(_) | Self::NotFoundSimilar { .. } | Self::PathNotFound(_)
+            Self::NotFound { .. } | Self::NotFoundSimilar { .. } | Self::PathNotFound(_)
         )
     }
 }
@@ -64,10 +77,24 @@ impl EntityNameError {
 impl fmt::Display for EntityNameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound(name) => write!(formatter, "no entity named {name:?}"),
-            Self::NotFoundSimilar { name, suggestion } => write!(
+            Self::NotFound {
+                name,
+                existing,
+                existing_total,
+            } => write!(
                 formatter,
-                "no entity named {name:?}; did you mean {suggestion:?}?"
+                "no entity named {name:?} (named entities now: {})",
+                existing_names_text(existing, *existing_total)
+            ),
+            Self::NotFoundSimilar {
+                name,
+                suggestion,
+                existing,
+                existing_total,
+            } => write!(
+                formatter,
+                "no entity named {name:?}; did you mean {suggestion:?}? (named entities now: {})",
+                existing_names_text(existing, *existing_total)
             ),
             Self::PathNotFound(message) | Self::BadPath(message) => formatter.write_str(message),
             Self::SeveralMatches { name, count } => write!(
@@ -277,6 +304,128 @@ fn exists_text(_texts: &UiTexts, _text: &str) -> Result<Value, String> {
     ))
 }
 
+/// Name of the built-in check that tells whether the entity with a given `Name` is visible.
+pub(crate) const VISIBLE_CHECK: &str = "visible";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VisibleArguments {
+    name: String,
+}
+
+/// Every entity, named or not, with what the `visible` check reads. `Disabled` entities are
+/// included so a disabled match answers false instead of looking absent.
+type VisibleEntities<'world, 'state> = Query<
+    'world,
+    'state,
+    (
+        Entity,
+        Option<&'static Name>,
+        Option<&'static ChildOf>,
+        Option<&'static InheritedVisibility>,
+        Has<Disabled>,
+    ),
+    Allow<Disabled>,
+>;
+
+/// The UI nodes, which `visible` reads for `Display::None`. Without the `ui` feature this is `()`
+/// and only `InheritedVisibility` counts.
+#[cfg(feature = "ui")]
+type DisplayNodes<'world, 'state> =
+    Query<'world, 'state, &'static bevy::ui::Node, Allow<Disabled>>;
+#[cfg(not(feature = "ui"))]
+type DisplayNodes<'world, 'state> = ();
+
+/// True when the entity or an ancestor is a node with `Display::None`, the rule a click uses.
+#[cfg(feature = "ui")]
+fn inside_display_none(
+    nodes: &DisplayNodes,
+    entities: &VisibleEntities,
+    entity: Entity,
+) -> bool {
+    let mut current = Some(entity);
+    while let Some(next) = current {
+        if nodes
+            .get(next)
+            .is_ok_and(|node| node.display == bevy::ui::Display::None)
+        {
+            return true;
+        }
+        current = entities
+            .get(next)
+            .ok()
+            .and_then(|(_, _, child_of, _, _)| child_of.map(ChildOf::parent));
+    }
+    false
+}
+
+#[cfg(not(feature = "ui"))]
+fn inside_display_none(
+    _nodes: &DisplayNodes,
+    _entities: &VisibleEntities,
+    _entity: Entity,
+) -> bool {
+    false
+}
+
+/// The built-in `visible` check: true when the one entity with this `Name` (or path, as in
+/// `exists`) is visible in the hierarchy, which is what `InheritedVisibility` says, and neither it
+/// nor an ancestor is a UI node with `Display::None` (the `ui` feature). A disabled entity is not
+/// visible. Visibility is worked out each frame, so it is right only after the first drawn frame.
+///
+/// A name nothing has, or several entities have, is an error that lists the names that exist. An
+/// entity without `InheritedVisibility` is an error too, since it has no visibility to report.
+pub(crate) fn check_visible(
+    In(arguments): In<Value>,
+    entities: VisibleEntities,
+    nodes: DisplayNodes,
+) -> Result<Value, String> {
+    let VisibleArguments { name } = serde_json::from_value(arguments)
+        .map_err(|problem| format!("check {VISIBLE_CHECK} has bad arguments: {problem}"))?;
+    let entries: Vec<(Entity, &str)> = entities
+        .iter()
+        .filter_map(|(entity, entity_name, _, _, _)| {
+            entity_name.map(|found| (entity, found.as_str()))
+        })
+        .collect();
+    let matches = find_matches(
+        &entries,
+        &|entity| {
+            entities
+                .get(entity)
+                .ok()
+                .and_then(|(_, _, child_of, _, _)| child_of.map(ChildOf::parent))
+        },
+        &|entity| {
+            entities
+                .get(entity)
+                .ok()
+                .and_then(|(_, entity_name, _, _, _)| {
+                    entity_name.map(|found| found.as_str().to_owned())
+                })
+        },
+        &name,
+    )
+    .map_err(|problem| problem.to_string())?;
+    let [entity] = matches.as_slice() else {
+        return Err(EntityNameError::SeveralMatches {
+            name,
+            count: matches.len(),
+        }
+        .to_string());
+    };
+    let (_, _, _, visibility, disabled) = entities
+        .get(*entity)
+        .map_err(|problem| format!("entity {name:?} disappeared while it was read: {problem}"))?;
+    if disabled || inside_display_none(&nodes, &entities, *entity) {
+        return Ok(Value::Bool(false));
+    }
+    let visibility = visibility.ok_or_else(|| {
+        format!("entity {name:?} has no visibility (no InheritedVisibility component)")
+    })?;
+    Ok(Value::Bool(visibility.get()))
+}
+
 fn find_entity_named(index: &NameSnapshot, name: &str) -> Result<Entity, EntityNameError> {
     match index.find(name)?.as_slice() {
         [entity] => Ok(*entity),
@@ -407,14 +556,83 @@ fn list_entities(entities: &[Entity], parent_of: ParentOf, name_of: NameOf) -> S
     }
 }
 
+/// How many names a not-found message lists before it says "and N more".
+pub(crate) const MAXIMUM_LISTED_NAMES: usize = 10;
+
+/// The longest name a not-found list shows whole.
+const MAXIMUM_LISTED_NAME_CHARACTERS: usize = 40;
+
+/// The text on one line, cut to its first 40 characters plus `...` when longer, so one long text
+/// cannot fill a not-found message.
+pub(crate) fn shortened_for_list(text: &str) -> String {
+    let one_line = text.replace(['\r', '\n'], " ");
+    match one_line.char_indices().nth(MAXIMUM_LISTED_NAME_CHARACTERS) {
+        None => one_line,
+        Some((cut, _)) => format!("{}...", &one_line[..cut]),
+    }
+}
+
+/// The names sorted, without repeats, cut to [`MAXIMUM_LISTED_NAMES`], and joined for a one-line
+/// message: `A, B, and 3 more`, or `none` when there are no names.
+#[cfg(feature = "ui")]
+pub(crate) fn listed_names_text(mut names: Vec<String>) -> String {
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        return "none".to_owned();
+    }
+    let hidden = names.len().saturating_sub(MAXIMUM_LISTED_NAMES);
+    names.truncate(MAXIMUM_LISTED_NAMES);
+    let listed = names.join(", ");
+    if hidden > 0 {
+        format!("{listed}, and {hidden} more")
+    } else {
+        listed
+    }
+}
+
+/// The names formatted for a not-found message: each cut to 40 characters, then `and N more` for
+/// the `total` names that are not in the list, or `none` when no name exists.
+fn existing_names_text(existing: &[String], total: usize) -> String {
+    if existing.is_empty() {
+        return "none".to_owned();
+    }
+    let listed: Vec<String> = existing.iter().map(|name| shortened_for_list(name)).collect();
+    let hidden = total.saturating_sub(existing.len());
+    if hidden > 0 {
+        format!("{}, and {hidden} more", listed.join(", "))
+    } else {
+        listed.join(", ")
+    }
+}
+
+// A wait_until can fail on every frame, so this keeps only the ten smallest names while it counts
+// the different ones, instead of sorting them all.
 fn not_found_by_name(entries: &[(Entity, &str)], query: &str) -> EntityNameError {
-    let names: BTreeSet<&str> = entries.iter().map(|(_, name)| *name).collect();
-    match closest(query, names.into_iter()) {
+    let mut different: HashSet<&str> = HashSet::new();
+    let mut smallest: BTreeSet<&str> = BTreeSet::new();
+    for (_, name) in entries {
+        if different.insert(*name) {
+            smallest.insert(*name);
+            if smallest.len() > MAXIMUM_LISTED_NAMES {
+                smallest.pop_last();
+            }
+        }
+    }
+    let existing: Vec<String> = smallest.iter().map(|name| (*name).to_owned()).collect();
+    let existing_total = different.len();
+    match closest(query, entries.iter().map(|(_, name)| *name)) {
         Some(suggestion) => EntityNameError::NotFoundSimilar {
             name: query.to_owned(),
             suggestion: suggestion.to_owned(),
+            existing,
+            existing_total,
         },
-        None => EntityNameError::NotFound(query.to_owned()),
+        None => EntityNameError::NotFound {
+            name: query.to_owned(),
+            existing,
+            existing_total,
+        },
     }
 }
 
@@ -517,7 +735,74 @@ mod tests {
         let mut value = json!({"entity_named": "missing"});
         let error =
             resolve_entity_names(&mut world, &mut value).expect_err("no entity has that name");
-        assert_eq!(error.to_string(), r#"no entity named "missing""#);
+        assert_eq!(
+            error.to_string(),
+            r#"no entity named "missing" (named entities now: Square)"#
+        );
+    }
+
+    #[test]
+    fn a_missing_name_lists_up_to_ten_sorted_names_then_how_many_more() {
+        let names = [
+            "k", "j", "i", "h", "g", "f", "e", "d", "c", "b", "a", "a",
+        ];
+        let (mut world, _) = world_with_names(&names);
+        let mut value = json!({"entity_named": "zzzzzz"});
+        let error = resolve_entity_names(&mut world, &mut value).expect_err("no such name");
+        assert_eq!(
+            error.to_string(),
+            r#"no entity named "zzzzzz" (named entities now: a, b, c, d, e, f, g, h, i, j, and 1 more)"#
+        );
+    }
+
+    #[test]
+    fn a_missing_name_keeps_the_ten_smallest_names_and_the_total() {
+        let names = [
+            "k", "j", "i", "h", "g", "f", "e", "d", "c", "b", "a", "a",
+        ];
+        let (mut world, _) = world_with_names(&names);
+        let mut value = json!({"entity_named": "zzzzzz"});
+        let error = resolve_entity_names(&mut world, &mut value).expect_err("no such name");
+        assert_eq!(
+            error,
+            EntityNameError::NotFound {
+                name: "zzzzzz".to_owned(),
+                existing: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                existing_total: 11,
+            }
+        );
+    }
+
+    #[test]
+    fn a_long_text_in_a_list_is_cut_to_forty_characters() {
+        let long = "x".repeat(150);
+        assert_eq!(shortened_for_list(&long), format!("{}...", "x".repeat(40)));
+        let exact = "y".repeat(40);
+        assert_eq!(shortened_for_list(&exact), exact);
+        assert_eq!(shortened_for_list("a\nb"), "a b");
+        let (mut world, _) = world_with_names(&[]);
+        world.spawn(Name::new(long));
+        let mut value = json!({"entity_named": "zzzzzz"});
+        let error = resolve_entity_names(&mut world, &mut value).expect_err("no such name");
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("(named entities now: {}...)", "x".repeat(40))),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_missing_name_with_no_entities_says_none() {
+        let (mut world, _) = world_with_names(&[]);
+        let mut value = json!({"entity_named": "x"});
+        let error = resolve_entity_names(&mut world, &mut value).expect_err("no such name");
+        assert_eq!(
+            error.to_string(),
+            r#"no entity named "x" (named entities now: none)"#
+        );
     }
 
     #[test]
@@ -569,12 +854,14 @@ mod tests {
             error,
             EntityNameError::NotFoundSimilar {
                 name: "square".to_owned(),
-                suggestion: "Square".to_owned()
+                suggestion: "Square".to_owned(),
+                existing: vec!["Square".to_owned()],
+                existing_total: 1
             }
         );
         assert_eq!(
             error.to_string(),
-            r#"no entity named "square"; did you mean "Square"?"#
+            r#"no entity named "square"; did you mean "Square"? (named entities now: Square)"#
         );
     }
 
@@ -846,7 +1133,7 @@ mod tests {
         let error = resolve(&mut world, "Strat").expect_err("typo");
         assert_eq!(
             error.to_string(),
-            r#"no entity named "Strat"; did you mean "Start"?"#
+            r#"no entity named "Strat"; did you mean "Start"? (named entities now: Start)"#
         );
     }
 
@@ -885,7 +1172,122 @@ mod tests {
 
     #[test]
     fn a_name_with_a_newline_cannot_break_the_message() {
-        let error = EntityNameError::NotFound("a\nb".to_owned());
-        assert_eq!(error.to_string(), r#"no entity named "a\nb""#);
+        let error = EntityNameError::NotFound {
+            name: "a\nb".to_owned(),
+            existing: Vec::new(),
+            existing_total: 0,
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"no entity named "a\nb" (named entities now: none)"#
+        );
+    }
+
+    fn visible(world: &mut World, name: &str) -> Result<Value, CheckError> {
+        run_check(world, VISIBLE_CHECK, json!({"name": name}))
+    }
+
+    #[test]
+    fn visible_reads_the_inherited_visibility_of_the_named_entity() {
+        let mut world = exists_world(&[]);
+        world.spawn((Name::new("Shown"), InheritedVisibility::VISIBLE));
+        world.spawn((Name::new("Covered"), InheritedVisibility::HIDDEN));
+        assert_eq!(visible(&mut world, "Shown"), Ok(json!(true)));
+        assert_eq!(visible(&mut world, "Covered"), Ok(json!(false)));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn visible_is_false_for_a_node_with_display_none_or_inside_one() {
+        use bevy::ui::{Display, Node};
+        let mut world = exists_world(&[]);
+        let hidden_node = Node {
+            display: Display::None,
+            ..default()
+        };
+        world.spawn((
+            Name::new("Collapsed"),
+            hidden_node.clone(),
+            InheritedVisibility::VISIBLE,
+        ));
+        let parent = world
+            .spawn((Name::new("Panel"), hidden_node, InheritedVisibility::VISIBLE))
+            .id();
+        world.spawn((
+            Name::new("Inside"),
+            Node::default(),
+            InheritedVisibility::VISIBLE,
+            ChildOf(parent),
+        ));
+        world.spawn((
+            Name::new("Shown"),
+            Node::default(),
+            InheritedVisibility::VISIBLE,
+        ));
+        assert_eq!(visible(&mut world, "Collapsed"), Ok(json!(false)));
+        assert_eq!(visible(&mut world, "Inside"), Ok(json!(false)));
+        assert_eq!(visible(&mut world, "Shown"), Ok(json!(true)));
+    }
+
+    #[test]
+    fn visible_is_false_for_a_disabled_entity() {
+        let mut world = exists_world(&[]);
+        world.spawn((
+            Name::new("Off"),
+            InheritedVisibility::VISIBLE,
+            Disabled,
+        ));
+        assert_eq!(visible(&mut world, "Off"), Ok(json!(false)));
+    }
+
+    #[test]
+    fn visible_follows_paths() {
+        let mut world = exists_world(&[]);
+        let menu = spawn_named(&mut world, "Menu", None);
+        let button = spawn_named(&mut world, "Play", Some(menu));
+        world
+            .entity_mut(button)
+            .insert(InheritedVisibility::VISIBLE);
+        assert_eq!(visible(&mut world, "Menu/Play"), Ok(json!(true)));
+    }
+
+    #[test]
+    fn visible_fails_plainly_for_an_entity_without_visibility() {
+        let mut world = exists_world(&["Bare"]);
+        assert_eq!(
+            visible(&mut world, "Bare"),
+            Err(CheckError::Failed(
+                r#"entity "Bare" has no visibility (no InheritedVisibility component)"#.to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn visible_names_a_missing_entity_and_lists_what_exists() {
+        let mut world = exists_world(&["PlayButton", "Title"]);
+        assert_eq!(
+            visible(&mut world, "PlayButon"),
+            Err(CheckError::Failed(
+                r#"no entity named "PlayButon"; did you mean "PlayButton"? (named entities now: PlayButton, Title)"#
+                    .to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn visible_rejects_several_matches_and_bad_arguments() {
+        let mut world = exists_world(&["Twin", "Twin"]);
+        assert_eq!(
+            visible(&mut world, "Twin"),
+            Err(CheckError::Failed(
+                r#"2 entities are named "Twin"; give each a unique Name"#.to_owned()
+            ))
+        );
+        let result = run_check(&mut world, VISIBLE_CHECK, json!({}));
+        assert!(
+            matches!(&result, Err(CheckError::Failed(message))
+                if message.contains("check visible has bad arguments")),
+            "unexpected result {result:?}"
+        );
     }
 }

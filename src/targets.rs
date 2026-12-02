@@ -896,7 +896,7 @@ fn entity_named_or_text(
         return Ok(entity);
     }
     let message = match error {
-        EntityNameError::NotFound(_) | EntityNameError::NotFoundSimilar { .. } => {
+        EntityNameError::NotFound { .. } | EntityNameError::NotFoundSimilar { .. } => {
             let shown = texts.shown_texts();
             let suggestion = closest(
                 name,
@@ -906,8 +906,9 @@ fn entity_named_or_text(
                     .chain(shown.iter().map(String::as_str)),
             );
             format!(
-                "no entity named {name:?} and no UI text {name:?}{}",
-                did_you_mean(suggestion)
+                "no entity named {name:?} and no UI text {name:?}{} (UI texts now: {})",
+                did_you_mean(suggestion),
+                quoted_listed_texts(&shown)
             )
         }
         other => other.to_string(),
@@ -1361,7 +1362,22 @@ fn entity_with_text(
     }
     let shown = texts.shown_texts();
     let suggestion = closest(wanted, shown.iter().map(String::as_str));
-    Err(format!("no UI text {wanted:?}{}", did_you_mean(suggestion)))
+    Err(format!(
+        "no UI text {wanted:?}{} (UI texts now: {})",
+        did_you_mean(suggestion),
+        quoted_listed_texts(&shown)
+    ))
+}
+
+/// The visible texts quoted, sorted, and cut for a one-line not-found message.
+#[cfg(feature = "ui")]
+fn quoted_listed_texts(shown: &[String]) -> String {
+    crate::entity_names::listed_names_text(
+        shown
+            .iter()
+            .map(|text| format!("{:?}", crate::entity_names::shortened_for_list(text)))
+            .collect(),
+    )
 }
 
 fn camera_position(
@@ -1871,9 +1887,11 @@ mod tests {
         );
         let status = app.world().resource::<DriverStatus>();
         assert_eq!(status.targets_failed, 1);
-        assert_eq!(
-            status.errors,
-            vec![r#"click: target "entity_cell": no entity named "missing""#.to_owned()]
+        assert_eq!(status.errors.len(), 1);
+        assert!(
+            status.errors[0].starts_with(r#"click: target "entity_cell": no entity named "missing" ("#),
+            "{}",
+            status.errors[0]
         );
         assert_eq!(status.cursor_position, None);
     }
@@ -2201,10 +2219,11 @@ mod tests {
     fn a_missing_name_is_reported_in_plain_words() {
         let mut app = name_app();
         let problem = name_failure(&mut app, serde_json::json!({"name": "Nothing"}));
-        assert_eq!(problem, not_found("Nothing", ""));
+        assert_eq!(without_listing(&problem), not_found("Nothing", ""));
     }
 
-    /// The not-found message: with the `ui` feature it also says that no UI text matched.
+    /// The not-found message, without the list of what exists: with the `ui` feature it also says
+    /// that no UI text matched. Compare it with [`without_listing`] applied to the real message.
     fn not_found(name: &str, suggestion: &str) -> String {
         let both = if cfg!(feature = "ui") {
             format!("no entity named {name:?} and no UI text {name:?}")
@@ -2216,6 +2235,14 @@ mod tests {
         } else {
             format!("{both}; did you mean {suggestion:?}?")
         }
+    }
+
+    /// The message cut before the trailing "(UI texts now: ...)" or "(named entities now: ...)".
+    fn without_listing(problem: &str) -> &str {
+        problem
+            .rfind(" (UI texts now: ")
+            .or_else(|| problem.rfind(" (named entities now: "))
+            .map_or(problem, |cut| &problem[..cut])
     }
 
     #[test]
@@ -2279,7 +2306,7 @@ mod tests {
         app.world_mut().spawn(Name::new("Start"));
         app.world_mut().spawn(Name::new("Options"));
         let problem = name_failure(&mut app, serde_json::json!({"name": "Strat"}));
-        assert_eq!(problem, not_found("Strat", "Start"));
+        assert_eq!(without_listing(&problem), not_found("Strat", "Start"));
     }
 
     #[test]
@@ -2368,7 +2395,7 @@ mod tests {
         let mut app = name_app();
         app.world_mut().spawn(Name::new("Options"));
         let problem = name_failure(&mut app, serde_json::json!({"name": "Zzzzzz"}));
-        assert_eq!(problem, not_found("Zzzzzz", ""));
+        assert_eq!(without_listing(&problem), not_found("Zzzzzz", ""));
     }
 
     #[test]
@@ -2376,7 +2403,7 @@ mod tests {
         let mut app = name_app();
         app.world_mut().spawn((Name::new("Start"), Disabled));
         let problem = name_failure(&mut app, serde_json::json!({"name": "Strat"}));
-        assert_eq!(problem, not_found("Strat", "Start"));
+        assert_eq!(without_listing(&problem), not_found("Strat", "Start"));
     }
 
     #[test]
@@ -2514,7 +2541,7 @@ mod tests {
         );
         let missing = region_failure(&mut app, r#""Nothing""#);
         assert_eq!(
-            missing,
+            without_listing(&missing),
             format!(r#"region of "shots/a.png": {}"#, not_found("Nothing", ""))
         );
         let fraction = region_failure(
@@ -2877,7 +2904,7 @@ mod tests {
         let problem = name_failure(&mut app, serde_json::json!({"name": "Nwe Game"}));
         assert_eq!(
             problem,
-            r#"no entity named "Nwe Game" and no UI text "Nwe Game"; did you mean "New Game"?"#
+            r#"no entity named "Nwe Game" and no UI text "Nwe Game"; did you mean "New Game"? (UI texts now: "New Game")"#
         );
         let target = target_named(UI_TEXT_TARGET, serde_json::json!({"text": "Nwe Game"}));
         let TargetError::Failed { problem, .. } =
@@ -2887,7 +2914,33 @@ mod tests {
         };
         assert_eq!(
             problem,
-            r#"no UI text "Nwe Game"; did you mean "New Game"?"#
+            r#"no UI text "Nwe Game"; did you mean "New Game"? (UI texts now: "New Game")"#
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_long_visible_text_is_cut_in_the_list() {
+        let mut app = text_app();
+        spawn_loose_text(&mut app, &"w".repeat(150), Vec2::ZERO);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Sell"}));
+        assert!(
+            problem.ends_with(&format!(r#"(UI texts now: "{}...")"#, "w".repeat(40))),
+            "{problem}"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_missing_text_lists_the_visible_texts_sorted() {
+        let mut app = text_app();
+        spawn_loose_text(&mut app, "Buy Item", Vec2::ZERO);
+        spawn_loose_text(&mut app, "Back", Vec2::ZERO);
+        spawn_loose_text(&mut app, "Iron Sword", Vec2::ZERO);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Sell"}));
+        assert_eq!(
+            problem,
+            r#"no entity named "Sell" and no UI text "Sell" (UI texts now: "Back", "Buy Item", "Iron Sword")"#
         );
     }
 

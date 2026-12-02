@@ -298,7 +298,8 @@ def build_parser():
     )
     send_file.add_argument("--timeout", type=float, default=30.0)
 
-    commands.add_parser("status", help="print driver status")
+    status = commands.add_parser("status", help="print driver status as short text")
+    status.add_argument("--json", action="store_true", help="print the raw drive/status JSON")
     commands.add_parser("clear", help="empty the queue and release held input")
 
     listing = commands.add_parser(
@@ -404,13 +405,14 @@ def print_list_section(name, reply):
             [entry["name"], dash_if_empty(entry.get("description"))] for entry in entries
         ]
     else:
-        header = ["NAME", "ENTITY", "PARENT", "DISABLED"]
+        header = ["NAME", "ENTITY", "PARENT", "DISABLED", "COMPONENTS"]
         rows = [
             [
                 entry["name"],
                 str(entry["entity"]),
                 dash_if_empty(entry.get("parent")),
                 "yes" if entry.get("disabled") else "no",
+                format_components(entry),
             ]
             for entry in entries
         ]
@@ -439,6 +441,149 @@ def list_offerings(arguments):
         count = len(reply.get("commands") or [])
         print()
         print(f'{count} script commands: run "drive.py list commands" to see them')
+
+
+STATUS_KEY_WIDTH = 12
+
+
+def status_line(key: str, value) -> str:
+    """Returns one `key  value` line of the status text, with the value column aligned."""
+    return f"{key:<{STATUS_KEY_WIDTH}}{value}"
+
+
+def format_waiting(waiting: dict) -> str:
+    """Shows the active wait as one text: the command as written, or its name, and what is left."""
+    text = waiting.get("text") or waiting.get("command", "wait")
+    if waiting.get("seconds_left") is not None:
+        text += f" ({waiting['seconds_left']:.1f}s left)"
+    elif waiting.get("frames_left") is not None:
+        text += f" ({waiting['frames_left']} frames left)"
+    return text
+
+
+def format_status_lines(status: dict, states: list | None) -> list[str]:
+    """Turns a drive/status reply into the short text lines `drive.py status` prints.
+
+    `states` is the `states` list of drive/list, or None when it could not be read, which leaves
+    the states line out. A field the reply lacks leaves its line out too.
+    """
+    lines = []
+    if "frame_count" in status:
+        lines.append(status_line("frame", status["frame_count"]))
+    size = status.get("window_size")
+    window = "none" if not size else f"{size[0]}x{size[1]}"
+    window += f" minimized={str(bool(status.get('window_minimized'))).lower()}"
+    if status.get("window_os_focused") is not None:
+        window += f" focused={str(status['window_os_focused']).lower()}"
+    lines.append(status_line("window", window))
+    fixed_step = status.get("fixed_step_milliseconds")
+    fixed_step_text = "none" if fixed_step is None else f"{fixed_step}ms"
+    lines.append(
+        status_line(
+            "time",
+            f"paused={str(bool(status.get('paused'))).lower()} speed={status.get('speed', 0)} "
+            f"fixed_step={fixed_step_text}",
+        )
+    )
+    seed = status.get("seed")
+    lines.append(status_line("seed", "none" if seed is None else seed))
+    queued = status.get("queue_length", 0)
+    queue = f"{'idle' if status.get('idle') else 'busy'} ({queued} queued)"
+    if status.get("script_loaded"):
+        queue += f" script={status['script_loaded']}"
+    lines.append(status_line("queue", queue))
+    if status.get("waiting"):
+        lines.append(status_line("waiting", format_waiting(status["waiting"])))
+    if status.get("render_ready"):
+        lines.append(status_line("ready", "yes"))
+    else:
+        pending = status.get("pipelines_pending", 0)
+        lines.append(status_line("ready", f"no ({pending} pipelines pending)"))
+    if states is not None:
+        shown = ", ".join(
+            f"{entry['name']}={dash_if_none(entry.get('current'))}" for entry in states
+        )
+        lines.append(status_line("states", shown or "none"))
+    failed = {
+        key: value
+        for key, value in status.items()
+        if (key.endswith("_failed") or key == "commands_skipped")
+        and isinstance(value, int)
+        and value > 0
+    }
+    errors = status.get("errors") or []
+    if not failed and not errors:
+        lines.append(status_line("failures", "none"))
+    if failed:
+        counts = " ".join(f"{key}={value}" for key, value in failed.items())
+        lines.append(status_line("failures", counts))
+    for position, message in enumerate(errors):
+        lines.append(status_line("errors" if position == 0 else "", message))
+    for position, pipeline in enumerate(status.get("failed_pipelines") or []):
+        label = pipeline.get("label") or "unnamed pipeline"
+        first_line = (pipeline.get("error") or "").strip().splitlines()[:1]
+        detail = f": {first_line[0][:80]}" if first_line else ""
+        lines.append(status_line("pipelines" if position == 0 else "", f"failed {label}{detail}"))
+    if status.get("real_input_blocked"):
+        lines.append(status_line("input", "real input blocked"))
+    saved = len(status.get("screenshots_saved") or [])
+    pending_screenshots = len(status.get("pending_screenshots") or [])
+    if saved or pending_screenshots:
+        lines.append(
+            status_line("screenshots", f"{saved} saved, {pending_screenshots} pending")
+        )
+    return lines
+
+
+def format_components(entry: dict) -> str:
+    """Shows a named entity's components as one text, ending in `+N more` when some were left out."""
+    names = list(entry.get("components") or [])
+    omitted = entry.get("components_omitted") or 0
+    if omitted > 0:
+        names.append(f"+{omitted} more")
+    return dash_if_empty(", ".join(names))
+
+
+def dash_if_none(value) -> str:
+    """Shows a null value as the word none."""
+    return "none" if value is None else str(value)
+
+
+def print_status_text(status: dict, states: list | None) -> None:
+    """Prints the short status text."""
+    print("\n".join(format_status_lines(status, states)))
+
+
+def read_states(port, timeout: float = 10) -> list | None:
+    """Returns the states list of drive/list, or None on any failure.
+
+    It does not use call(): that prints an error reply and exits, and the status text is still
+    useful without the optional states line.
+    """
+    body = {"jsonrpc": "2.0", "id": 1, "method": "drive/list", "params": {"only": "states"}}
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            reply = json.load(response)
+    except (OSError, ValueError):
+        return None
+    result = reply.get("result") if isinstance(reply, dict) else None
+    states = result.get("states") if isinstance(result, dict) else None
+    return states if isinstance(states, list) else None
+
+
+def show_status(arguments) -> None:
+    """Prints drive/status as short text, or as raw JSON with --json."""
+    status = call(arguments.port, "drive/status")
+    if arguments.json:
+        print(json.dumps(status, indent=2))
+        return
+    print_status_text(status, read_states(arguments.port))
 
 
 class LaunchError(Exception):
@@ -1054,7 +1199,7 @@ def run(arguments):
         commands, source_lines = read_commands_from_file(arguments.path)
         send_commands(arguments, commands, (arguments.path, source_lines))
     elif arguments.action == "status":
-        print(json.dumps(call(arguments.port, "drive/status"), indent=2))
+        show_status(arguments)
     elif arguments.action == "clear":
         print(json.dumps(call(arguments.port, "drive/clear"), indent=2))
     elif arguments.action == "list":

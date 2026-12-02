@@ -8,7 +8,8 @@ use std::{
 
 use bevy::{
     ecs::{
-        entity_disabling::Disabled, query::Allow, reflect::AppTypeRegistry,
+        component::ComponentInfo, entity_disabling::Disabled, query::Allow,
+        reflect::AppTypeRegistry,
         system::SystemParamFunction,
     },
     prelude::*,
@@ -306,8 +307,79 @@ pub(crate) struct NamedRow {
     pub(crate) disabled: bool,
 }
 
-/// The first `maximum` rows sorted by name then entity, and how many were left out.
-pub(crate) fn named_entities_json(mut rows: Vec<NamedRow>, maximum: usize) -> (Value, usize) {
+/// How many component names one named entity row lists.
+const MAXIMUM_COMPONENT_NAMES: usize = 8;
+
+/// What Bevy's `ComponentInfo::name` starts with when the `debug` feature is off.
+const MISSING_DEBUG_NAME_START: &str = "<Enable the debug feature";
+
+/// A component's full type path and its short name.
+pub(crate) type ComponentLabel = (String, String);
+
+/// Whether a type path belongs to a Bevy crate (`bevy_ecs::...` or `bevy::...`).
+fn is_bevy_path(full_path: &str) -> bool {
+    full_path.starts_with("bevy_") || full_path.starts_with("bevy::")
+}
+
+/// The short names of an entity's components, and how many more were left out.
+pub(crate) type ComponentSummary = (Vec<String>, usize);
+
+/// The short names with the game's own components first and Bevy's after them, alphabetical within
+/// each group, cut to the first eight, and how many were left out.
+pub(crate) fn limited_component_names(mut labels: Vec<ComponentLabel>) -> ComponentSummary {
+    labels.sort_unstable_by(|(left_path, left_short), (right_path, right_short)| {
+        is_bevy_path(left_path)
+            .cmp(&is_bevy_path(right_path))
+            .then_with(|| left_short.cmp(right_short))
+    });
+    let hidden = labels.len().saturating_sub(MAXIMUM_COMPONENT_NAMES);
+    labels.truncate(MAXIMUM_COMPONENT_NAMES);
+    let names = labels.into_iter().map(|(_, short)| short).collect();
+    (names, hidden)
+}
+
+/// The component's path and short name from Bevy's debug name, or, when Bevy was built without
+/// its `debug` feature, from the type registry. None when neither knows it.
+fn component_label(
+    info: &ComponentInfo,
+    registry: Option<&AppTypeRegistry>,
+) -> Option<ComponentLabel> {
+    let name = info.name();
+    let full_path: &str = &name;
+    if !full_path.starts_with(MISSING_DEBUG_NAME_START) {
+        return Some((full_path.to_owned(), name.shortname().to_string()));
+    }
+    let guard = registry?.read();
+    let table = guard.get(info.type_id()?)?.type_info().type_path_table();
+    Some((table.path().to_owned(), table.short_path().to_owned()))
+}
+
+/// The short type names of the entity's components, `Name` left out, ordered and cut by
+/// [`limited_component_names`]. A component with no known name is left out and not counted. An
+/// entity that no longer exists has none.
+fn component_names(
+    world: &World,
+    entity: Entity,
+    registry: Option<&AppTypeRegistry>,
+) -> ComponentSummary {
+    let Ok(components) = world.inspect_entity(entity) else {
+        return (Vec::new(), 0);
+    };
+    limited_component_names(
+        components
+            .filter(|(_, info)| info.type_id() != Some(TypeId::of::<Name>()))
+            .filter_map(|(_, info)| component_label(info, registry))
+            .collect(),
+    )
+}
+
+/// The first `maximum` rows sorted by name then entity, and how many were left out. `summarize`
+/// gives each kept row's components, so it runs for the kept rows only.
+pub(crate) fn named_entities_json(
+    mut rows: Vec<NamedRow>,
+    maximum: usize,
+    summarize: impl Fn(Entity) -> ComponentSummary,
+) -> (Value, usize) {
     rows.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
@@ -318,11 +390,14 @@ pub(crate) fn named_entities_json(mut rows: Vec<NamedRow>, maximum: usize) -> (V
     let entries = rows
         .into_iter()
         .map(|row| {
+            let (components, components_omitted) = summarize(row.entity);
             json!({
                 "name": row.name,
                 "entity": row.entity.to_bits(),
                 "parent": row.parent,
                 "disabled": row.disabled,
+                "components": components,
+                "components_omitted": components_omitted,
             })
         })
         .collect();
@@ -396,7 +471,10 @@ pub(crate) fn list_method(
         reply.insert("states".to_owned(), entries);
     }
     if wants(Section::NamedEntities) {
-        let (entries, omitted) = named_entities_json(named_rows(&named), MAXIMUM_NAMED_ENTITIES);
+        let rows = named_rows(&named);
+        let (entries, omitted) = named_entities_json(rows, MAXIMUM_NAMED_ENTITIES, |entity| {
+            component_names(world, entity, registry.as_deref())
+        });
         reply.insert("named_entities".to_owned(), entries);
         reply.insert("named_entities_omitted".to_owned(), json!(omitted));
     }
@@ -712,12 +790,86 @@ mod tests {
         assert_eq!(reply["named_entities_omitted"], 0);
         assert_eq!(
             entry(&reply["named_entities"], "Start"),
-            &json!({"name":"Start","entity":child.to_bits(),"parent":"Menu Root","disabled":false})
+            &json!({"name":"Start","entity":child.to_bits(),"parent":"Menu Root","disabled":false,
+                    "components":["ChildOf"],"components_omitted":0})
         );
         assert_eq!(
             entry(&reply["named_entities"], "Hidden"),
-            &json!({"name":"Hidden","entity":hidden.to_bits(),"parent":null,"disabled":true})
+            &json!({"name":"Hidden","entity":hidden.to_bits(),"parent":null,"disabled":true,
+                    "components":["Disabled"],"components_omitted":0})
         );
+    }
+
+    #[derive(Component)]
+    struct Zebra;
+
+    #[derive(Component)]
+    struct Apple;
+
+    #[test]
+    fn a_named_entity_row_lists_its_components_sorted_without_name() {
+        let mut world = World::new();
+        world.spawn((Name::new("Fruit"), Zebra, Apple));
+        let reply = list(&mut world, Some(json!({"only": "named_entities"}))).expect("list works");
+        assert_eq!(
+            entry(&reply["named_entities"], "Fruit")["components"],
+            json!(["Apple", "Zebra"])
+        );
+        assert_eq!(
+            entry(&reply["named_entities"], "Fruit")["components_omitted"],
+            json!(0)
+        );
+    }
+
+    #[test]
+    fn component_names_are_cut_at_eight_with_a_count_of_the_rest() {
+        let labels: Vec<ComponentLabel> = ["k", "b", "a", "j", "c", "i", "d", "h", "e", "g", "f"]
+            .into_iter()
+            .map(|short| (format!("game::{short}"), short.to_owned()))
+            .collect();
+        let (names, omitted) = limited_component_names(labels);
+        assert_eq!(names, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+        assert_eq!(omitted, 3);
+        let few = vec![
+            ("game::b".to_owned(), "b".to_owned()),
+            ("game::a".to_owned(), "a".to_owned()),
+        ];
+        assert_eq!(limited_component_names(few), (vec!["a".to_owned(), "b".to_owned()], 0));
+        assert_eq!(limited_component_names(Vec::new()), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn the_games_own_components_come_before_bevys() {
+        let label = |path: &str, short: &str| (path.to_owned(), short.to_owned());
+        let mut labels = vec![
+            label("bevy_ui::BackgroundColor", "BackgroundColor"),
+            label("bevy::ui::Node", "Node"),
+            label("my_game::ToggleButton", "ToggleButton"),
+            label("bevy_ecs::ChildOf", "ChildOf"),
+            label("my_game::DraggableSquare", "DraggableSquare"),
+        ];
+        assert_eq!(
+            limited_component_names(labels.clone()).0,
+            [
+                "DraggableSquare",
+                "ToggleButton",
+                "BackgroundColor",
+                "ChildOf",
+                "Node"
+            ]
+        );
+        for number in 0..8 {
+            labels.push(label("bevy_ui::Filler", &format!("Filler{number}")));
+        }
+        let (shown, omitted) = limited_component_names(labels);
+        assert_eq!(shown.len(), 8);
+        assert_eq!(shown[..2], ["DraggableSquare", "ToggleButton"]);
+        assert_eq!(omitted, 5);
+    }
+
+    #[test]
+    fn a_missing_debug_name_is_recognized() {
+        assert!("<Enable the debug feature to see the name>".starts_with(MISSING_DEBUG_NAME_START));
     }
 
     #[test]
@@ -732,8 +884,13 @@ mod tests {
                 disabled: false,
             })
             .collect();
-        let (entries, omitted) = named_entities_json(rows, 3);
+        let summarized = std::cell::Cell::new(0);
+        let (entries, omitted) = named_entities_json(rows, 3, |_| {
+            summarized.set(summarized.get() + 1);
+            (Vec::new(), 0)
+        });
         assert_eq!(omitted, 1);
+        assert_eq!(summarized.get(), 3, "components are read for the kept rows only");
         let names: Vec<&str> = entries
             .as_array()
             .expect("an array")

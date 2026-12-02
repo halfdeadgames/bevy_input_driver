@@ -397,9 +397,11 @@ mod tests {
         );
         let status = app.world().resource::<DriverStatus>();
         assert_eq!(status.remote_calls_failed, 1);
-        assert_eq!(
-            status.errors,
-            vec![r#"remote test/echo: no entity named "missing""#.to_owned()]
+        assert_eq!(status.errors.len(), 1);
+        assert!(
+            status.errors[0].starts_with(r#"remote test/echo: no entity named "missing" ("#),
+            "{}",
+            status.errors[0]
         );
     }
 

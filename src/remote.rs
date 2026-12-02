@@ -16,13 +16,14 @@ use bevy::{
 use serde_json::{Value, json};
 
 use crate::{
+    checks::DriverChecks,
     commands::{DriverCommand, parse_marked_command_value},
     discovery::{Described, DescribedMarker, list_method},
     plugin::DriverIdle,
     real_input::RealInputBlocking,
     status::DriverStatus,
     steps::{DriverQueue, SourcedCommand},
-    text_script::{parse_marked_text_line, strip_text_comment},
+    text_script::{closest, did_you_mean, parse_marked_text_line, strip_text_comment},
 };
 
 /// BRP method that queues one command or an array of commands.
@@ -362,12 +363,41 @@ fn status_json(status: &DriverStatus) -> BrpResult {
     serde_json::to_value(status).map_err(BrpError::internal)
 }
 
+/// Rejects the batch when a command names a check nothing is registered under, the same rule a
+/// launch script follows at load. Target and entity names are not checked here: they can appear
+/// by the time the command runs. A game with no check registered counts as an empty list.
+fn reject_unknown_checks(
+    commands: &[SourcedCommand],
+    checks: Option<&DriverChecks>,
+) -> Result<(), BrpError> {
+    let registered = checks.map(DriverChecks::names).unwrap_or_default();
+    for (index, sourced) in commands.iter().enumerate() {
+        let unknown = sourced
+            .command
+            .referenced_names()
+            .checks
+            .into_iter()
+            .find(|name| !registered.contains(name));
+        if let Some(name) = unknown {
+            let suggestion = closest(&name, registered.iter().map(String::as_str));
+            return Err(invalid_parameters_error(format!(
+                "command {index}: no check named \"{name}\"{} (python tools/drive.py list checks \
+                 lists them)",
+                did_you_mean(suggestion)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn send_commands_method(
     In(parameters): In<Option<Value>>,
     mut queue: ResMut<DriverQueue>,
     mut blocking: ResMut<RealInputBlocking>,
+    checks: Option<Res<DriverChecks>>,
 ) -> BrpResult {
     let commands = parse_send_commands(parameters)?;
+    reject_unknown_checks(&commands, checks.as_deref())?;
     let ids = queue.enqueue_sourced_commands(commands);
     if !ids.is_empty() {
         blocking.block_for_first_command();
@@ -770,6 +800,81 @@ mod tests {
         world.init_resource::<RealInputBlocking>();
         send_through_a_world(&mut world, json!([]));
         assert!(!world.resource::<RealInputBlocking>().is_blocked());
+    }
+
+    fn score() -> u32 {
+        5
+    }
+
+    fn world_with_score_check() -> World {
+        let mut world = World::new();
+        world.init_resource::<DriverQueue>();
+        world.init_resource::<RealInputBlocking>();
+        crate::checks::register_driver_check_in_world(&mut world, "score".to_owned(), score);
+        world
+    }
+
+    fn send_rejected(world: &mut World, parameters: Value) -> BrpError {
+        world
+            .run_system_cached_with::<In<Option<Value>>, BrpResult, _, _>(
+                send_commands_method,
+                Some(parameters),
+            )
+            .expect("the send method should run")
+            .expect_err("the batch should be rejected")
+    }
+
+    #[test]
+    fn an_unknown_check_rejects_the_whole_batch_and_suggests_the_close_name() {
+        let mut world = world_with_score_check();
+        let error = send_rejected(
+            &mut world,
+            json!([
+                {"command": "quit"},
+                {"command": "expect", "check": "scor", "equals": 5}
+            ]),
+        );
+        assert_eq!(error.code, error_codes::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            "command 1: no check named \"scor\"; did you mean \"score\"? (python tools/drive.py \
+             list checks lists them)"
+        );
+        assert_eq!(world.resource::<DriverQueue>().step_count(), 0);
+    }
+
+    #[test]
+    fn a_read_of_an_unknown_check_is_rejected_without_a_suggestion_when_nothing_is_close() {
+        let mut world = world_with_score_check();
+        let error = send_rejected(&mut world, json!({"command": "read", "check": "zzzzzzzz"}));
+        assert_eq!(
+            error.message,
+            "command 0: no check named \"zzzzzzzz\" (python tools/drive.py list checks lists \
+             them)"
+        );
+    }
+
+    #[test]
+    fn a_registered_check_is_accepted() {
+        let mut world = world_with_score_check();
+        let reply = send(
+            &mut world,
+            json!({"command": "expect", "check": "score", "equals": 5}),
+        );
+        assert_eq!(reply["queued"], 1);
+    }
+
+    #[test]
+    fn a_game_without_checks_rejects_any_check_name() {
+        let mut world = World::new();
+        world.init_resource::<DriverQueue>();
+        world.init_resource::<RealInputBlocking>();
+        let error = send_rejected(&mut world, json!({"command": "read", "check": "score"}));
+        assert!(
+            error.message.starts_with("command 0: no check named \"score\""),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

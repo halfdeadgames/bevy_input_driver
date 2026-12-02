@@ -138,6 +138,21 @@ python tools/drive.py wait --timeout 30
 python tools/drive.py clear
 ```
 
+`drive.py status` prints short text. `drive.py status --json` prints the raw `drive/status` JSON. The text shows the frame, window, time, seed, queue, and render readiness. It also shows the current value of each registered state, the failure counters above 0 (including `commands_skipped`), and the latest errors. Counters at 0 are left out:
+
+```text
+frame       212
+window      1280x720 minimized=false
+time        paused=false speed=1.0 fixed_step=none
+seed        7
+queue       idle (0 queued)
+ready       yes
+states      GameState=MainMenu
+failures    none
+```
+
+A `waiting` line appears while a wait holds the queue. Lines for failed render pipelines, blocked real input, and screenshots appear only when they have something to report. The `states` line is left out when `drive/list` cannot be read.
+
 Start the game with `--drive-port <port>` first, such as `cargo run --example driver_demo -- --drive-port 15702`; a plainly launched game is idle and answers nothing. Use `--port N` before the action for a non-default port. Exit codes: 0 on success, 1 on a timeout or bad input, 2 with a plain message when the game is not reachable at the start, and 3 when the game answers with a BRP error. If the game stops answering while `--wait` or `wait` is polling after it had answered before (for example after a `quit` command), the helper prints `{"game_exited": true}` and exits 0.
 
 ### Asking the game what it offers
@@ -146,7 +161,7 @@ Start the game with `--drive-port <port>` first, such as `cargo run --example dr
 
 - `checks` and `targets`: one entry per name, sorted, as `{"name","source","takes_arguments","takes","description"}`. `source` is `built_in`, `game`, or `state`. A game check that replaces a built-in shows `game`. `takes_arguments` is true when the system takes an `In` input; rely on it. `takes` is only a hint: the short type name of the `In<T>` input (`Value` for `In<Value>`), or null. Its text may change, and it cuts generic arguments, so `In<Vec<Cell>>` shows `Vec`. The built-in checks and targets (`resource`, `component`, `exists`, `hovered_entities`, and `name`) report `takes` null with `takes_arguments` true where they take arguments; their description lists the arguments. `description` is null unless the game gave one.
 - `states`: one entry per `add_driver_state` type, as `{"name","current","values"}`. `current` is the `Debug` text of the state (the same text the state check returns), or null while it does not exist. `values` lists the variant names, so a data variant shows as `Level(3)` in `current` but as `Level` in `values`. `values` is null unless the state type has `#[derive(Reflect)]` and is registered in Bevy's type registry.
-- `named_entities`: every entity with a `Name`, disabled ones included, as `{"name","entity","parent","disabled"}`, sorted by name. It holds at most 500 entries; `named_entities_omitted` counts the rest. `named_entities_omitted` always sits next to `named_entities`, even when you ask for `only` `named_entities`.
+- `named_entities`: every entity with a `Name`, disabled ones included, as `{"name","entity","parent","disabled","components","components_omitted"}`, sorted by name. `components` lists the short type names of the entity's components, without `Name`: the game's own components first, then Bevy's (types from a `bevy_` or `bevy::` path), alphabetical within each group, at most 8. Every entry is a real type name. `components_omitted` is how many more there were, 0 when none. A component whose name cannot be found is left out and not counted. It holds at most 500 entries; `named_entities_omitted` counts the rest. `named_entities_omitted` always sits next to `named_entities`, even when you ask for `only` `named_entities`.
 - `commands`: one entry per script command, in table order, as `{"name","fields","example"}`. `fields` lists `{"name","required","positional"}`; a positional field may be written without its name, in order. `example` is one `.drive` line that parses into that command. An agent that never saw the game can learn every command from this section.
 - `methods`: the game's own BRP methods from `add_remote_method`, sorted by name, as `{"name","description"}`. `description` is null unless the game gave one. The `drive/*` methods and Bevy's own methods are not listed.
 - `save_hooks`: true when the game called `add_save_hooks`, so `save_state` and `load_state` work. It sits next to the sections and is present even when you ask for `only` one section.
@@ -166,7 +181,13 @@ app.add_remote_method("game/score", score_method.described("Returns the current 
     .add_remote_method("game/reset", reset_method); // no description is fine
 ```
 
-The helper prints the lists as tables: `python tools/drive.py list`, `python tools/drive.py list checks`, `python tools/drive.py list commands`, `python tools/drive.py list methods`, or `python tools/drive.py list entities --json` for the raw reply (`entities` and `named_entities` both work; with a section word, `--json` prints only that section). In the TAKES column the helper shows the `takes` hint, or `yes` when only `takes_arguments` is true.
+The helper prints the lists as tables: `python tools/drive.py list`, `python tools/drive.py list checks`, `python tools/drive.py list commands`, `python tools/drive.py list methods`, or `python tools/drive.py list entities --json` for the raw reply (`entities` and `named_entities` both work; with a section word, `--json` prints only that section). In the TAKES column the helper shows the `takes` hint, or `yes` when only `takes_arguments` is true. The entities table has a COMPONENTS column.
+
+When a name is wrong, the error tells you the right ones:
+
+- `drive/send` rejects the whole batch when a command names a check that is not registered, with the usual invalid-params error: `command 1: no check named "scor"; did you mean "score"? (python tools/drive.py list checks lists them)`. Target and entity names are still checked when the command runs.
+- A missing entity name lists the names that exist, sorted, at most 10, each cut to its first 40 characters plus `...`: `no entity named "Player" (named entities now: MainCamera, PlayButton, Title)`. More than 10 end with `and N more`.
+- Clicking visible UI text that is not there lists the UI texts shown now: `no entity named "Buy" and no UI text "Buy" (UI texts now: "Back", "Buy Item", "Iron Sword")`.
 
 ## Launcher
 
@@ -526,7 +547,12 @@ A third built-in check, `exists`, tells whether an entity with a `Name` exists:
 - `exists` with `{"name":"Menu Root"}` is `true` when one or more entities have exactly that `Name`, and `false` otherwise. Matching is exact and case-sensitive. Entities with the `Disabled` component do not count. A missing or non-string `name`, or any other argument, is a check error. Text form: `expect exists(name="Menu Root") == false`, or `wait_until exists(name="Menu Root") == true timeout_seconds=5s`.
 - `exists` with `{"text":"New Game"}` is `true` when a visible UI text matches (see [Text on screen](#text-on-screen)). Give exactly one of `name` and `text`. Text form: `expect exists(text="New Game") == true`.
 
-A check you register yourself under the name `resource`, `component`, or `exists` replaces the built-in one and logs an info line naming it, whether you register it before or after adding the driver plugin.
+A fourth built-in check, `visible`, tells whether the entity with a `Name` is visible:
+
+- `visible` with `{"name":"PlayButton"}` is `true` when the one entity with that `Name` (or path, as for `exists`) is visible in the hierarchy, as its `InheritedVisibility` says. It is `false` when the entity is hidden or has the `Disabled` component. With the `ui` feature it is also `false` when the entity or any ancestor is a UI node with `Display::None`, the same rule a click uses. Bevy works out visibility each frame, so the answer is right only after the first drawn frame: send `wait_until_drawn` first. Text form: `expect visible(name=PlayButton) == true`.
+- It fails, instead of returning `false`, when no entity has the name (the message lists the names that exist), when several do, and when the entity has no `InheritedVisibility`: `entity "X" has no visibility (no InheritedVisibility component)`.
+
+A check you register yourself under the name `resource`, `component`, `exists`, or `visible` replaces the built-in one and logs an info line naming it, whether you register it before or after adding the driver plugin.
 
 ### Built-in check: hovered_entities
 
@@ -635,7 +661,7 @@ The driver replaces it with the ID of the entity whose `Name` is exactly that te
 - Matching is exact and case-sensitive: `"Button"` does not match an entity named `button`.
 - Only an object with no other keys is replaced. `{"entity_named":"button","note":1}` reaches the method, check, or target unchanged. Markers do not nest: `{"entity_named":{"entity_named":"button"}}` fails because the outer value is not a string.
 - Disabled entities are found too, so a script can look up an entity with Bevy's `Disabled` component to enable it again. A disabled entity and an enabled entity with the same name count as several matches.
-- Failures: no entity has that name (`no entity named "button"`), several entities have it (`3 entities are named "button"; give each a unique Name`), or the value is not a string (`entity_named must be a string, got 5`). The command does not run. The failure is counted the same way as other failures of that command: in `remote_calls_failed` for `remote`, as a failed check in `checks_failed` for `expect`, and in `targets_failed` for a target, so `quit` exits with code 1.
+- Failures: no entity has that name (`no entity named "button" (named entities now: ...)`, listing the names that exist), several entities have it (`3 entities are named "button"; give each a unique Name`), or the value is not a string (`entity_named must be a string, got 5`). The command does not run. The failure is counted the same way as other failures of that command: in `remote_calls_failed` for `remote`, as a failed check in `checks_failed` for `expect`, and in `targets_failed` for a target, so `quit` exits with code 1.
 
 Give each entity that your scripts look up by name a unique `Name`. Try `cargo run --example driver_demo -- --drive-script scripts/demo_entity_named.jsonl` (exits 0) and `scripts/demo_entity_named_fail.jsonl` (exits 1).
 

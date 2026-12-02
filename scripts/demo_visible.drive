@@ -1,0 +1,15 @@
+# Self-checking test of the built-in visible check for examples/driver_demo.rs. Run from the crate
+# folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_visible.drive --seed 42
+# expected exit code: 0
+# Expected: every check passes. The demo shows the entity named "button" and has a hidden entity
+# named "Secret Panel", plus a node named "Collapsed Panel" with Display::None and a child named
+# "Collapsed Child". Visibility is worked out after the first drawn frame, so the script waits
+# for it first.
+wait_until_drawn
+expect visible(name=button) == true
+expect visible(name="Secret Panel") == false
+expect visible(name="Collapsed Panel") == false
+expect visible(name="Collapsed Child") == false
+expect visible(name="Inventory/Slot 0") == true
+quit

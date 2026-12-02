@@ -1132,11 +1132,11 @@ mod tests {
         assert_eq!(status.checks_failed, 1);
         assert_eq!(
             status.checks[0].message.as_deref(),
-            Some(r#"no entity named "missing""#)
+            Some(r#"no entity named "missing" (named entities now: none)"#)
         );
         assert_eq!(
             status.errors,
-            vec![r#"expect echo: no entity named "missing""#.to_owned()]
+            vec![r#"expect echo: no entity named "missing" (named entities now: none)"#.to_owned()]
         );
     }
 

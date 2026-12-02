@@ -1,0 +1,9 @@
+# The visible check reports a hidden entity as not visible, so this expectation fails. Run from the
+# crate folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_visible_fail.drive --seed 42
+# expected exit code: 1
+# Expected: the check reports `expected true, got false` for "Secret Panel" and the process exits
+# with code 1.
+wait_until_drawn
+expect visible(name="Secret Panel") == true
+quit

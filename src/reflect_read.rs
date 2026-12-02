@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 
 use crate::{
     checks::register_built_in_value_check,
-    entity_names::{EXISTS_CHECK, check_exists, resolve_entity_names},
+    entity_names::{
+        EXISTS_CHECK, VISIBLE_CHECK, check_exists, check_visible, resolve_entity_names,
+    },
 };
 
 /// Name of the built-in check that reads a reflected resource.
@@ -73,6 +75,15 @@ pub(crate) fn register_reflect_checks(world: &mut World) {
         "With name: true when an enabled entity has this Name (or path). With text: true when \
          visible UI text matches. Give exactly one. Arguments: name or text",
         check_exists,
+    );
+    register_built_in_value_check(
+        world,
+        VISIBLE_CHECK,
+        "True when the entity with this Name (or path) is visible in the hierarchy (its \
+         InheritedVisibility); false when it is hidden, disabled, or a UI node with Display::None \
+         or inside one. Worked out after the first drawn frame, so wait_until_drawn first. Fails \
+         when no entity has the name or the entity has no InheritedVisibility. Arguments: name",
+        check_visible,
     );
 }
 
@@ -533,7 +544,10 @@ mod tests {
             "component",
             json!({"entity": "Nobody", "type": "Health"}),
         );
-        assert_eq!(message, "no entity named \"Nobody\"");
+        assert!(
+            message.starts_with("no entity named \"Nobody\" (named entities now: "),
+            "{message}"
+        );
     }
 
     #[test]

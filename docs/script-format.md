@@ -117,7 +117,7 @@ A button needs no `Name` to be clicked. `click "New Game"` looks for a `Name` fi
 - Hidden nodes are skipped (`InheritedVisibility` false, or `Display::None` on the text or an ancestor). If only hidden nodes match, the lookup fails and says the text is hidden.
 - The position is the center of the nearest ancestor of the text, the text entity itself included, that is a button: a node with the accessibility role Button (every Bevy button has it), `Hovered`, or the older `Interaction`. With no such ancestor, it is the center of the text node. Disabled and hidden checks apply to that node.
 - If several different nodes show the text, the lookup fails and lists them. Several texts inside one button are fine, because they all lead to that button.
-- A `Name` always wins. If nothing matches by `Name` or by text, the error says so and suggests the closest `Name` or text: `no entity named "Nwe Game" and no UI text "Nwe Game"; did you mean "New Game"?`.
+- A `Name` always wins. If nothing matches by `Name` or by text, the error says so and suggests the closest `Name` or text. It also lists the visible UI texts, sorted, at most 10, each cut to its first 40 characters plus `...`: `no entity named "Nwe Game" and no UI text "Nwe Game"; did you mean "New Game"? (UI texts now: "New Game", "Options")`.
 - `ui_text` takes only `text`, a non-empty string. Any other argument is an error that names `text`.
 - All of this needs the `ui` feature. Without it, the fallback and `ui_text` are absent.
 
@@ -405,15 +405,16 @@ The failing line is shown in its original text form. A JSON Lines script shows t
 
 Every queued command also gets one entry in the `results` list of `drive/status`: `{"id":17,"source":"scripts/menu.drive","line":9,"text":"expect GameState == Playing","outcome":"failed","message":"..."}`. The outcome is `ok`, `failed`, or `skipped`; `message` is null when the outcome is `ok` (except for a `read` whose check returned an error, which is `ok` with the message `error: <problem>`), and `line` is null for `drive/send`. A `read` also adds `"value"` with what it read; no other command has that key. The list keeps the latest 200 results, oldest first.
 
-### Built-in checks: state, resource, component, and exists
+### Built-in checks: state, resource, component, exists, and visible
 
-The driver offers four ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
+The driver offers five ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
 
 - A `States` type registered with `app.add_driver_state::<GameState>()` is a check named after the type's short name. It returns the `Debug` text of the current state. The state also shows in the `states` list of `drive/list`, which lists every check, target, state, and named entity the game offers.
 - `resource(type=NAME, path=PATH)` reads a reflected resource. `path` is optional.
 - `component(entity=NAME, type=NAME, path=PATH)` reads a reflected component on the entity with that `Name`. `path` is optional.
 - `exists(name=NAME)` is `true` when one or more entities have exactly that `Name` (case-sensitive), and `false` otherwise. Entities with the `Disabled` component do not count, unlike the `Name` lookup used by `component(entity=...)`, which finds them. A missing or non-string `name`, or any other argument, is a check error.
 - `exists(text=TEXT)` is `true` when a visible UI text matches, by the rules in [Text on screen](#text-on-screen). Give exactly one of `name` and `text`; giving both or neither is a check error naming both.
+- `visible(name=NAME)` is `true` when the one entity with that `Name` (or path) is visible in the hierarchy, as its `InheritedVisibility` says, and `false` when it is hidden or has the `Disabled` component. With the `ui` feature it is also `false` when the entity or any ancestor is a UI node with `Display::None`, as for a click. Visibility is worked out each frame, so script a `wait_until_drawn` first. It fails, rather than returning `false`, when no entity has the name (the message lists the names that exist), when several do, and when the entity has no `InheritedVisibility`.
 
 | Text | JSON |
 | --- | --- |
@@ -423,6 +424,7 @@ The driver offers four ways to read game data without a check system written by 
 | `expect exists(name="Menu Root") == false` | `{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}` |
 | `expect exists(name="Inventory/Slot 0") == true` | `{"command":"expect","check":"exists","arguments":{"name":"Inventory/Slot 0"},"equals":true}` |
 | `expect exists(text="New Game") == true` | `{"command":"expect","check":"exists","arguments":{"text":"New Game"},"equals":true}` |
+| `expect visible(name=PlayButton) == true` | `{"command":"expect","check":"visible","arguments":{"name":"PlayButton"},"equals":true}` |
 | `expect last_message contains "Bought"` | `{"command":"expect","check":"last_message","contains":"Bought"}` |
 
 `component` takes the entity as a plain `Name` string, so no `entity_named` object is needed. The type must derive `Reflect` and have `#[reflect(Resource)]` or `#[reflect(Component)]`.

@@ -129,6 +129,8 @@ fn main() -> AppExit {
                 spawn_toggle_button,
                 spawn_draggable_square,
                 spawn_slot_panels,
+                spawn_hidden_panel,
+                spawn_collapsed_panel,
                 spawn_typed_text_line,
                 spawn_status_text_line,
             ),
@@ -240,6 +242,31 @@ fn spawn_slot_panels(mut commands: Commands) {
                     .observe(toggle_slot_color);
             });
     }
+}
+
+/// A named panel that is never shown, so a script can check `visible(name="Secret Panel")`.
+fn spawn_hidden_panel(mut commands: Commands) {
+    commands.spawn((
+        absolute_node(40.0, 300.0, 100.0, 50.0),
+        Visibility::Hidden,
+        Name::new("Secret Panel"),
+    ));
+}
+
+/// A named panel with `Display::None` that holds a named child, so a script can check that both
+/// count as not visible.
+fn spawn_collapsed_panel(mut commands: Commands) {
+    commands
+        .spawn((
+            Node {
+                display: Display::None,
+                ..absolute_node(40.0, 360.0, 100.0, 50.0)
+            },
+            Name::new("Collapsed Panel"),
+        ))
+        .with_children(|panel| {
+            panel.spawn((Node::default(), Name::new("Collapsed Child")));
+        });
 }
 
 fn toggle_slot_color(
