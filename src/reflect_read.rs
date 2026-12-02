@@ -70,7 +70,8 @@ pub(crate) fn register_reflect_checks(world: &mut World) {
     register_built_in_value_check(
         world,
         EXISTS_CHECK,
-        "True when an enabled entity has this Name. Argument: name",
+        "With name: true when an enabled entity has this Name (or path). With text: true when \
+         visible UI text matches. Give exactly one. Arguments: name or text",
         check_exists,
     );
 }

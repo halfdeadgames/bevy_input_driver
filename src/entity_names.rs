@@ -11,7 +11,10 @@ use bevy::{ecs::entity_disabling::Disabled, ecs::query::Allow, prelude::*};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::text_script::{closest, did_you_mean};
+use crate::{
+    targets::UiTexts,
+    text_script::{closest, did_you_mean},
+};
 
 /// The only key of a marker object.
 const MARKER_KEY: &str = "entity_named";
@@ -198,7 +201,10 @@ pub(crate) const EXISTS_CHECK: &str = "exists";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExistsArguments {
-    name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 /// The built-in `exists` check: true when at least one entity has exactly this `Name`, or, for a
@@ -206,14 +212,32 @@ struct ExistsArguments {
 /// unlike the marker lookup, which allows them. Ancestors are walked whether or not they are
 /// disabled or named.
 ///
+/// With `text` instead of `name`, it is true when a visible UI text matches (the `ui` feature).
+/// Exactly one of `name` and `text` must be given.
+///
 /// A malformed path, or one that reads two ways, is an error rather than false.
 pub(crate) fn check_exists(
     In(arguments): In<Value>,
     names: Query<(Entity, &Name)>,
     graph: Query<(Option<&Name>, Option<&ChildOf>), Allow<Disabled>>,
+    texts: UiTexts,
 ) -> Result<Value, String> {
-    let ExistsArguments { name } = serde_json::from_value(arguments)
+    let ExistsArguments { name, text } = serde_json::from_value(arguments)
         .map_err(|problem| format!("check {EXISTS_CHECK} has bad arguments: {problem}"))?;
+    let name = match (name, text) {
+        (Some(name), None) => name,
+        (None, Some(text)) => return exists_text(&texts, &text),
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "check {EXISTS_CHECK} has bad arguments: give exactly one of name or text, not both"
+            ));
+        }
+        (None, None) => {
+            return Err(format!(
+                "check {EXISTS_CHECK} has bad arguments: give exactly one of name or text"
+            ));
+        }
+    };
     let entries: Vec<(Entity, &str)> = names
         .iter()
         .map(|(entity, entity_name)| (entity, entity_name.as_str()))
@@ -239,6 +263,18 @@ pub(crate) fn check_exists(
         Err(problem) if problem.is_not_found() => Ok(Value::Bool(false)),
         Err(problem) => Err(problem.to_string()),
     }
+}
+
+#[cfg(feature = "ui")]
+fn exists_text(texts: &UiTexts, text: &str) -> Result<Value, String> {
+    Ok(Value::Bool(texts.is_shown(text)))
+}
+
+#[cfg(not(feature = "ui"))]
+fn exists_text(_texts: &UiTexts, _text: &str) -> Result<Value, String> {
+    Err(format!(
+        "check {EXISTS_CHECK} cannot look at text: the `ui` feature of bevy_input_driver is off"
+    ))
 }
 
 fn find_entity_named(index: &NameSnapshot, name: &str) -> Result<Entity, EntityNameError> {
@@ -609,6 +645,43 @@ mod tests {
             exists(&mut world, json!({"name": "Hidden"})),
             Ok(json!(false))
         );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn exists_text_is_true_for_visible_text_and_false_otherwise() {
+        use bevy::{text::TextSpan, ui::widget::Text};
+        let mut world = exists_world(&[]);
+        let text = world
+            .spawn((Text::new("New "), InheritedVisibility::VISIBLE))
+            .id();
+        world.spawn((TextSpan::new("Game "), ChildOf(text)));
+        world.spawn((Text::new("Secret"), InheritedVisibility::HIDDEN));
+        assert_eq!(
+            exists(&mut world, json!({"text": "New Game"})),
+            Ok(json!(true))
+        );
+        assert_eq!(
+            exists(&mut world, json!({"text": "new game"})),
+            Ok(json!(false))
+        );
+        assert_eq!(
+            exists(&mut world, json!({"text": "Secret"})),
+            Ok(json!(false))
+        );
+    }
+
+    #[test]
+    fn exists_needs_exactly_one_of_name_and_text() {
+        let mut world = exists_world(&["Menu Root"]);
+        for arguments in [json!({}), json!({"name": "Menu Root", "text": "Menu Root"})] {
+            let result = exists(&mut world, arguments);
+            assert!(
+                matches!(&result, Err(CheckError::Failed(message))
+                    if message.contains("give exactly one of name or text")),
+                "unexpected result {result:?}"
+            );
+        }
     }
 
     #[test]

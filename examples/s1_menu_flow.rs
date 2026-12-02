@@ -81,7 +81,6 @@ fn spawn_main_menu(mut commands: Commands) {
                         ..default()
                     },
                     BackgroundColor(Color::srgb(0.2, 0.2, 0.5)),
-                    Name::new("New Game"),
                 ))
                 .observe(start_name_entry)
                 .with_child((Text::new("New Game"), TextFont::from_font_size(TEXT_SIZE)));

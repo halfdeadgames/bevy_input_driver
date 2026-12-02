@@ -5,7 +5,7 @@
 
 wait_until_drawn timeout_seconds=30s    # window is up and a real frame was drawn
 
-# Targets are found by Name, not pixels. The button needs a Name component.
+# Targets are found by Name, not pixels. The button has no Name, so its text "New Game" finds it.
 click "New Game"
 
 # The name field is shown after the click above; type like a person would.

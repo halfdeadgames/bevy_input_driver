@@ -102,10 +102,29 @@ Instead of `to`, `drag` and `touch_drag` can take `by`, an `[dx, dy]` offset in 
 | `[140, 80]` | Pixel position, logical pixels | `{"x":140,"y":80}` for `click`, `mouse_move`, `touch`; `[140,80]` for `from` and `to` |
 | `"Start"` | Entity with `Name` "Start", its center (built-in `name` target) | `"Start"` for an `at`, `from`, or `to` slot; the object form `{"target":"name","name":"Start","fraction":[0.9,0.5]}` adds options (see Settled question 2) |
 | `name(name="Start", fraction=[0.9, 0.5])` | A point inside the UI node named "Start": `fraction` is `[x, y]` from its top-left corner, 0.0 to 1.0, for UI nodes only (the built-in `name` target with options) | `{"target":"name","name":"Start","fraction":[0.9,0.5]}` |
+| `ui_text(text="New Game")` | The button or node that shows this visible UI text (built-in `ui_text` target) | `{"target":"ui_text","text":"New Game"}` |
 | `cell(column=3, row=5)` | Game-registered target `cell` with arguments | `{"target":"cell","column":3,"row":5}` |
 | `cell` | Target with no arguments (bare word in a position slot) | `{"target":"cell"}` |
 
 The `"Quoted text"` position form needs no game code: the driver registers the built-in `name` target. A game that registers its own target called `name` replaces it (registering any other name twice panics at startup).
+
+#### Text on screen
+
+A button needs no `Name` to be clicked. `click "New Game"` looks for a `Name` first, as before. Only when no `Name` matches does it look for visible UI text with the same string. `click ui_text(text="New Game")` looks at text only. A region takes the text too: `screenshot shots/menu.png region="Options"` (a `Name` first, then text), or the raw JSON object form below for text only. The call form `ui_text(...)` is not accepted for `region` in a text line.
+
+- The text of a `Text` entity is its own text followed by the text of all its `TextSpan` descendants, in hierarchy order.
+- The match is exact and case-sensitive, after spaces are trimmed at both ends of both sides.
+- Hidden nodes are skipped (`InheritedVisibility` false, or `Display::None` on the text or an ancestor). If only hidden nodes match, the lookup fails and says the text is hidden.
+- The position is the center of the nearest ancestor of the text, the text entity itself included, that is a button: a node with the accessibility role Button (every Bevy button has it), `Hovered`, or the older `Interaction`. With no such ancestor, it is the center of the text node. Disabled and hidden checks apply to that node.
+- If several different nodes show the text, the lookup fails and lists them. Several texts inside one button are fine, because they all lead to that button.
+- A `Name` always wins. If nothing matches by `Name` or by text, the error says so and suggests the closest `Name` or text: `no entity named "Nwe Game" and no UI text "Nwe Game"; did you mean "New Game"?`.
+- `ui_text` takes only `text`, a non-empty string. Any other argument is an error that names `text`.
+- All of this needs the `ui` feature. Without it, the fallback and `ui_text` are absent.
+
+| Text | JSON |
+| --- | --- |
+| `click ui_text(text="New Game")` | `{"command":"click","at":{"target":"ui_text","text":"New Game"}}` |
+| `screenshot shots/menu.png region={"target":"ui_text","text":"Options"}` | `{"command":"screenshot","path":"shots/menu.png","region":{"target":"ui_text","text":"Options"}}` |
 
 #### Name paths
 
@@ -223,7 +242,7 @@ A path with a space, `#`, or a character outside the bare-word set must be quote
 
 A screenshot `region` can be:
 
-- A UI node by `Name`: a bare string, or `{"target":"name","name":"Inventory Panel"}`. The region is the smallest box around the node's four transformed corners, in logical pixels, so a rotated node gets its bounding box. It is looked up when the command runs, not when the capture completes, so a node that moves in between is cropped where it was. Clipping by a parent node and scroll containers is ignored: only the window edge clips, and `clipped` means that. Both the `name` point target and regions give logical window pixels, with `UiScale` taken out.
+- A UI node by `Name`: a bare string (when no `Name` matches, visible UI text with that string is tried), `{"target":"name","name":"Inventory Panel"}`, or `{"target":"ui_text","text":"Options"}` for text only. The region is the smallest box around the node's four transformed corners, in logical pixels, so a rotated node gets its bounding box. It is looked up when the command runs, not when the capture completes, so a node that moves in between is cropped where it was. Clipping by a parent node and scroll containers is ignored: only the window edge clips, and `clipped` means that. Both the `name` point target and regions give logical window pixels, with `UiScale` taken out.
 - Pixels: `[x, y, width, height]` in logical pixels, origin top left, with width and height above 0 (text form: `screenshot shots/top.png region=[0, 0, 320, 120]`).
 
 A non-UI entity or a game-registered target only gives a point, so it fails with `region needs a UI node or [x, y, width, height]` and what was found; a failed Name lookup counts in `targets_failed`, so `quit` exits with code 1. Padding is added on every side, then the region is clipped to the window. A clipped region is reported with `clipped: true` in `screenshot_regions` of `drive/status`, next to the final `region` and the saved file's `image` size. `screenshot_regions` keeps the latest 50 entries; `screenshots_saved` keeps every path. A region fully outside the window, a window resized between the request and the capture, or a capture of 1 by 1 pixels or less (a minimized window) records an error and writes no file. Edges round outward to whole pixels after the scale factor is applied. Without the `ui` feature, a Name region fails with a message saying so, and pixel regions still work.
@@ -393,6 +412,7 @@ The driver offers four ways to read game data without a check system written by 
 - `resource(type=NAME, path=PATH)` reads a reflected resource. `path` is optional.
 - `component(entity=NAME, type=NAME, path=PATH)` reads a reflected component on the entity with that `Name`. `path` is optional.
 - `exists(name=NAME)` is `true` when one or more entities have exactly that `Name` (case-sensitive), and `false` otherwise. Entities with the `Disabled` component do not count, unlike the `Name` lookup used by `component(entity=...)`, which finds them. A missing or non-string `name`, or any other argument, is a check error.
+- `exists(text=TEXT)` is `true` when a visible UI text matches, by the rules in [Text on screen](#text-on-screen). Give exactly one of `name` and `text`; giving both or neither is a check error naming both.
 
 | Text | JSON |
 | --- | --- |
@@ -401,6 +421,7 @@ The driver offers four ways to read game data without a check system written by 
 | `expect component(entity=Player, type=Health, path=".current") >= 1` | `{"command":"expect","check":"component","arguments":{"entity":"Player","type":"Health","path":".current"},"at_least":1}` |
 | `expect exists(name="Menu Root") == false` | `{"command":"expect","check":"exists","arguments":{"name":"Menu Root"},"equals":false}` |
 | `expect exists(name="Inventory/Slot 0") == true` | `{"command":"expect","check":"exists","arguments":{"name":"Inventory/Slot 0"},"equals":true}` |
+| `expect exists(text="New Game") == true` | `{"command":"expect","check":"exists","arguments":{"text":"New Game"},"equals":true}` |
 | `expect last_message contains "Bought"` | `{"command":"expect","check":"last_message","contains":"Bought"}` |
 
 `component` takes the entity as a plain `Name` string, so no `entity_named` object is needed. The type must derive `Reflect` and have `#[reflect(Resource)]` or `#[reflect(Component)]`.

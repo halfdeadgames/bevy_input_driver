@@ -786,13 +786,18 @@ fn convert_value(item: &Item, kind: Kind, field: &str) -> ParseResult<Value> {
                 .map(|element| convert_value(element, Kind::Any, field))
                 .collect::<ParseResult<Vec<Value>>>()
                 .map(Value::Array),
-            ItemValue::Call { name, .. } => Err(fail(
-                item.column,
-                format!(
-                    "a call like {name}(...) is not accepted for \"{field}\"; write a raw JSON \
-                     object such as {{\"key\": value}}"
-                ),
-            )),
+            ItemValue::Call { name, .. } => {
+                let advice = if field == "region" {
+                    "write region=\"Options\" or the JSON form \
+                     region={\"target\":\"ui_text\",\"text\":\"Options\"}"
+                } else {
+                    "write a raw JSON object such as {\"key\": value}"
+                };
+                Err(fail(
+                    item.column,
+                    format!("a call like {name}(...) is not accepted for \"{field}\"; {advice}"),
+                ))
+            }
             ItemValue::Duration { .. } => Err(wrong()),
         },
     }

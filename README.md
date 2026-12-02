@@ -518,6 +518,7 @@ The value comes back as plain JSON through Bevy's reflection serializer: a unit 
 A third built-in check, `exists`, tells whether an entity with a `Name` exists:
 
 - `exists` with `{"name":"Menu Root"}` is `true` when one or more entities have exactly that `Name`, and `false` otherwise. Matching is exact and case-sensitive. Entities with the `Disabled` component do not count. A missing or non-string `name`, or any other argument, is a check error. Text form: `expect exists(name="Menu Root") == false`, or `wait_until exists(name="Menu Root") == true timeout_seconds=5s`.
+- `exists` with `{"text":"New Game"}` is `true` when a visible UI text matches (see [Text on screen](#text-on-screen)). Give exactly one of `name` and `text`. Text form: `expect exists(text="New Game") == true`.
 
 A check you register yourself under the name `resource`, `component`, or `exists` replaces the built-in one and logs an info line naming it, whether you register it before or after adding the driver plugin.
 
@@ -585,11 +586,15 @@ No game code is needed to point at an entity with a `Name`. A bare string in any
 {"command":"click","at":{"target":"name","name":"New Game","fraction":[0.9,0.5]}}
 ```
 
-The string is shorthand for the built-in target `{"target":"name","name":"New Game"}`. The object form also takes `fraction`, `[fx, fy]` with each from 0 to 1, default `[0.5, 0.5]`, measured from a UI node's top-left corner. The position is in logical window pixels. For a UI node it is the node's point; for any other entity with a `GlobalTransform` it is that position projected through the one active camera that renders to the primary window, and a `fraction` there is an error. The match is the exact `Name` only, not `Text` content. The Name target skips `Disabled` entities when an enabled entity has the name (it reports "disabled" only when every match is `Disabled`), while the `component` check may still find a `Disabled` one.
+The string is shorthand for the built-in target `{"target":"name","name":"New Game"}`. The object form also takes `fraction`, `[fx, fy]` with each from 0 to 1, default `[0.5, 0.5]`, measured from a UI node's top-left corner. The position is in logical window pixels. For a UI node it is the node's point; for any other entity with a `GlobalTransform` it is that position projected through the one active camera that renders to the primary window, and a `fraction` there is an error. The match is the exact `Name` first; see [Text on screen](#text-on-screen) for the fallback to visible text. The Name target skips `Disabled` entities when an enabled entity has the name (it reports "disabled" only when every match is `Disabled`), while the `component` check may still find a `Disabled` one.
 
 When several entities share a `Name`, write a path: `{"command":"click","at":"Inventory/Slot 0"}` clicks the `Slot 0` somewhere inside `Inventory`. Each part before the last must be the `Name` of an ancestor, nearest first. Unnamed ancestors and ancestors with other names in between are skipped. A string that is exactly an entity's `Name`, slash included, is tried first. If that and the path both match, the lookup fails and names both. The same rule applies to `region` names, the `exists` check, and `entity_named` markers. See [Name paths](docs/script-format.md#name-paths).
 
 It fails, with a message naming the `Name`, when no entity has it, several do (the message gives the count and entity IDs, or the full path of each match for a path), the entity is hidden (`InheritedVisibility` false) or `Disabled`, it has neither a UI node nor a `GlobalTransform`, `fraction` is outside 0 to 1, or zero or several active cameras render to the primary window. A game that registers its own target called `name` replaces the built-in one and logs an info line naming it.
+
+#### Text on screen
+
+A button needs no `Name`. When no `Name` matches, `click "New Game"` looks for visible UI text with the same string. `{"target":"ui_text","text":"New Game"}` (text form: `click ui_text(text="New Game")`) looks at text only. The text of a `Text` is its own text plus its `TextSpan` descendants, in order. The match is exact and case-sensitive after trimming spaces at both ends, and hidden nodes are skipped. The point is the center of the nearest ancestor that is a button (a node with the accessibility role Button, which every Bevy button has, `Hovered`, or the older `Interaction`), or the text node when there is none. It is an error when several different nodes have the text. Regions accept both forms. Details: [Text on screen](docs/script-format.md#text-on-screen). Both forms need the `ui` feature.
 
 The crate feature `ui` is on by default. It lets the Name target read UI nodes (`bevy_ui`) and use `fraction`. A game without UI can drop it with `bevy_input_driver = { git = "...", default-features = false }`: Name targets then work only for entities with a `GlobalTransform`, and `fraction` is an error saying it needs the `ui` feature.
 

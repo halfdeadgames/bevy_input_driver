@@ -8,7 +8,14 @@ use std::{
 };
 
 #[cfg(feature = "ui")]
-use bevy::ui::{ComputedNode, UiGlobalTransform};
+use accesskit::Role;
+#[cfg(feature = "ui")]
+use bevy::{
+    a11y::AccessibilityNode,
+    picking::hover::Hovered,
+    text::TextSpan,
+    ui::{ComputedNode, Display, UiGlobalTransform, widget::Text},
+};
 use bevy::{
     camera::RenderTarget,
     ecs::{
@@ -17,7 +24,7 @@ use bevy::{
         query::Allow,
         system::{
             Adapt, AdapterSystem, FunctionSystem, IsFunctionSystem, RunSystemError, System,
-            SystemId, SystemIn, SystemParamFunction,
+            SystemId, SystemIn, SystemParam, SystemParamFunction,
         },
     },
     log::info,
@@ -290,27 +297,65 @@ const REGION_NEEDS_RECTANGLE: &str = "region needs a UI node or [x, y, width, he
 /// The logical `[x, y, width, height]` of the UI node a region names. A game target only yields a
 /// point, so it is run to say what it found and then refused.
 fn resolve_region_target(world: &mut World, target: &DriverTarget) -> Result<[f32; 4], String> {
-    if target.target != NAME_TARGET {
+    let Some(selector) = region_selector(target) else {
         let position = resolve_target(world, target).map_err(|problem| problem.to_string())?;
         return Err(format!(
             "{REGION_NEEDS_RECTANGLE}; target {:?} only gives the point ({}, {})",
             target.target, position.x, position.y
         ));
-    }
-    if let Some(key) = target.arguments.keys().find(|key| key.as_str() != "name") {
-        return Err(format!("a Name region takes only a name, not {key:?}"));
-    }
-    let name = target
-        .arguments
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or("a Name region needs a name string")?;
+    };
     world
-        .run_system_cached_with::<In<String>, Result<[f32; 4], String>, _, _>(
+        .run_system_cached_with::<In<NodeSelector>, Result<[f32; 4], String>, _, _>(
             region_rectangle,
-            name.to_owned(),
+            selector?,
         )
         .map_err(|problem| problem.to_string())?
+}
+
+/// How a region picks its UI node: by `Name`, or (with the `ui` feature) by visible text.
+#[derive(Clone)]
+enum NodeSelector {
+    Name(String),
+    #[cfg(feature = "ui")]
+    Text(String),
+}
+
+/// None when the target is not one that can give a rectangle.
+fn region_selector(target: &DriverTarget) -> Option<Result<NodeSelector, String>> {
+    if target.target == NAME_TARGET {
+        return Some(
+            single_string_argument(target, "name", "a Name region", "a name")
+                .map(NodeSelector::Name),
+        );
+    }
+    #[cfg(feature = "ui")]
+    {
+        if target.target == UI_TEXT_TARGET {
+            return Some(
+                single_string_argument(target, "text", "a ui_text region", "text")
+                    .map(NodeSelector::Text),
+            );
+        }
+    }
+    None
+}
+
+/// The one string argument `key` of a region target, and an error when anything else is given.
+fn single_string_argument(
+    target: &DriverTarget,
+    key: &str,
+    kind: &str,
+    noun: &str,
+) -> Result<String, String> {
+    if let Some(other) = target.arguments.keys().find(|other| other.as_str() != key) {
+        return Err(format!("{kind} takes only {noun}, not {other:?}"));
+    }
+    target
+        .arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{kind} needs a {key} string"))
 }
 
 // A clear between queueing and running means the script was abandoned, so the command must not
@@ -682,9 +727,9 @@ type UiPart = ();
 // `ComputedNode::inverse_scale_factor` is 1 / (window scale factor * `UiScale`), so physical
 // pixels times it are UI units. Multiplying by `UiScale` again gives logical window pixels.
 #[cfg(feature = "ui")]
-type UiScaleParam<'world> = Option<Res<'world, bevy::ui::UiScale>>;
+type UiScaleParam<'w> = Option<Res<'w, bevy::ui::UiScale>>;
 #[cfg(not(feature = "ui"))]
-type UiScaleParam<'world> = ();
+type UiScaleParam<'w> = ();
 
 /// `UiScale`, or 1 when the app has no UI plugin and so no UI scaling.
 #[cfg(feature = "ui")]
@@ -743,9 +788,9 @@ type NamedEntityData = (
 
 /// Every entity, named or not: a path lookup walks unnamed ancestors too, and an unnamed entity
 /// has no `Name`.
-type NamedEntities<'world, 'state> = Query<
-    'world,
-    'state,
+type NamedEntities<'w, 's> = Query<
+    'w,
+    's,
     (
         Entity,
         Option<&'static Name>,
@@ -764,7 +809,7 @@ fn single_entity_named(
     names: &NamedEntities,
     targets: Option<&DriverTargets>,
     name: &str,
-) -> Result<Entity, String> {
+) -> Result<Entity, NamedLookupFailure> {
     let parent_of = |entity: Entity| {
         names
             .get(entity)
@@ -795,18 +840,295 @@ fn single_entity_named(
             match (enabled.as_slice(), matches.first()) {
                 ([entity], _) => Ok(*entity),
                 ([], Some(first_disabled)) => Ok(*first_disabled),
-                (several, _) => Err(several_matches_message(names, several, name, several.len())),
+                (several, _) => Err(NamedLookupFailure::Other(several_matches_message(
+                    names,
+                    several,
+                    name,
+                    several.len(),
+                ))),
             }
         }
-        Err(problem) if problem.is_not_found() => {
+        Err(error) if error.is_not_found() => {
             let hint = if targets.is_some_and(|targets| targets.get(name).is_some()) {
                 format!("; to use the target {name:?}, write {{\"target\":{name:?}, ...}}")
             } else {
                 String::new()
             };
-            Err(format!("{problem}{hint}"))
+            Err(NamedLookupFailure::NotFound { error, hint })
         }
-        Err(problem) => Err(problem.to_string()),
+        Err(problem) => Err(NamedLookupFailure::Other(problem.to_string())),
+    }
+}
+
+/// Why [`single_entity_named`] found no usable entity. Nothing found is told apart so a lookup
+/// can try visible UI text before it gives up.
+enum NamedLookupFailure {
+    NotFound {
+        error: EntityNameError,
+        hint: String,
+    },
+    Other(String),
+}
+
+impl fmt::Display for NamedLookupFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { error, hint } => write!(formatter, "{error}{hint}"),
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+/// The entity with this `Name`; only when nothing has it, the node showing this visible UI text.
+#[cfg(feature = "ui")]
+fn entity_named_or_text(
+    names: &NamedEntities,
+    targets: Option<&DriverTargets>,
+    texts: &UiTexts,
+    name: &str,
+) -> Result<Entity, String> {
+    let (error, hint) = match single_entity_named(names, targets, name) {
+        Ok(entity) => return Ok(entity),
+        Err(NamedLookupFailure::NotFound { error, hint }) => (error, hint),
+        Err(other) => return Err(other.to_string()),
+    };
+    if let Some(entity) = texts.find_one(names, name)? {
+        return Ok(entity);
+    }
+    let message = match error {
+        EntityNameError::NotFound(_) | EntityNameError::NotFoundSimilar { .. } => {
+            let shown = texts.shown_texts();
+            let suggestion = closest(
+                name,
+                names
+                    .iter()
+                    .filter_map(|(_, entity_name, _, _)| entity_name.map(Name::as_str))
+                    .chain(shown.iter().map(String::as_str)),
+            );
+            format!(
+                "no entity named {name:?} and no UI text {name:?}{}",
+                did_you_mean(suggestion)
+            )
+        }
+        other => other.to_string(),
+    };
+    Err(format!("{message}{hint}"))
+}
+
+#[cfg(not(feature = "ui"))]
+fn entity_named_or_text(
+    names: &NamedEntities,
+    targets: Option<&DriverTargets>,
+    _texts: &UiTexts,
+    name: &str,
+) -> Result<Entity, String> {
+    single_entity_named(names, targets, name).map_err(|failure| failure.to_string())
+}
+
+/// What the visible-text lookups read: every `Text` with its spans, and the hierarchy, `Node`s, and
+/// button markers that say which node a click on the text should land on. Without the `ui` feature
+/// this is `()` and no text is looked at.
+#[cfg(feature = "ui")]
+#[derive(SystemParam)]
+pub(crate) struct UiTexts<'w, 's> {
+    texts: Query<
+        'w,
+        's,
+        (Entity, &'static Text, Option<&'static InheritedVisibility>),
+        Allow<Disabled>,
+    >,
+    spans: Query<'w, 's, &'static TextSpan, Allow<Disabled>>,
+    children: Query<'w, 's, &'static Children, Allow<Disabled>>,
+    parents: Query<'w, 's, &'static ChildOf, Allow<Disabled>>,
+    nodes: Query<'w, 's, &'static Node, Allow<Disabled>>,
+    disabled: Query<'w, 's, Has<Disabled>, Allow<Disabled>>,
+    roles: Query<'w, 's, &'static AccessibilityNode, Allow<Disabled>>,
+    hoverable: Query<'w, 's, (), (With<Hovered>, Allow<Disabled>)>,
+    legacy_buttons: LegacyInteractionQuery<'w, 's>,
+}
+
+// Games that still use the old `Button` have `Interaction` and neither of the newer markers, so it
+// stays a way to find a button. The alias keeps the deprecation allowance in one place.
+#[cfg(feature = "ui")]
+#[allow(deprecated)]
+type LegacyInteractionQuery<'w, 's> =
+    Query<'w, 's, (), (With<Interaction>, Allow<Disabled>)>;
+#[cfg(not(feature = "ui"))]
+pub(crate) type UiTexts<'w, 's> = ();
+
+/// Where a visible-text search ended.
+#[cfg(feature = "ui")]
+enum TextMatch {
+    Missing,
+    /// Only hidden texts match; this is the first one.
+    Hidden(Entity),
+    One(Entity),
+    /// Several different nodes to click, sorted by entity.
+    Several(Vec<Entity>),
+}
+
+#[cfg(feature = "ui")]
+impl UiTexts<'_, '_> {
+    /// The text of `root` followed by the text of its `TextSpan` descendants, in hierarchy order.
+    /// Only the root and spans are walked, so a nested `Text` or a plain child node keeps its
+    /// own text out of the parent's.
+    fn joined_text(&self, root: Entity, own: &str) -> String {
+        let mut joined = own.to_owned();
+        let mut pending: Vec<Entity> = vec![root];
+        while let Some(entity) = pending.pop() {
+            let span = self.spans.get(entity).ok();
+            if let Some(span) = span {
+                joined.push_str(&span.0);
+            }
+            if (entity == root || span.is_some())
+                && let Ok(children) = self.children.get(entity)
+            {
+                let list: &[Entity] = children;
+                pending.extend(list.iter().rev().copied());
+            }
+        }
+        joined
+    }
+
+    /// Hidden by visibility, or inside a node whose `Display` is `None`.
+    fn is_hidden(&self, entity: Entity, visibility: Option<&InheritedVisibility>) -> bool {
+        if visibility.is_some_and(|visibility| !visibility.get()) {
+            return true;
+        }
+        let mut current = Some(entity);
+        while let Some(next) = current {
+            if self
+                .nodes
+                .get(next)
+                .is_ok_and(|node| node.display == Display::None)
+            {
+                return true;
+            }
+            current = self.parents.get(next).ok().map(ChildOf::parent);
+        }
+        false
+    }
+
+    /// A button: the accessibility role Button (every Bevy button has it), `Hovered`, or the
+    /// older `Interaction`.
+    fn is_button(&self, entity: Entity) -> bool {
+        self.roles
+            .get(entity)
+            .is_ok_and(|node| node.role() == Role::Button)
+            || self.hoverable.contains(entity)
+            || self.legacy_buttons.contains(entity)
+    }
+
+    /// The nearest ancestor of `text_entity`, itself included, that is a button; else itself. The
+    /// walk stops at the first ancestor that is not a UI node.
+    fn clickable(&self, text_entity: Entity) -> Entity {
+        let mut current = text_entity;
+        loop {
+            if self.is_button(current) {
+                return current;
+            }
+            match self.parents.get(current) {
+                Ok(parent) if self.nodes.contains(parent.parent()) => current = parent.parent(),
+                _ => return text_entity,
+            }
+        }
+    }
+
+    fn is_disabled(&self, entity: Entity) -> bool {
+        self.disabled.get(entity).unwrap_or(false)
+    }
+
+    /// The node a shown text leads to, and whether that node (or the text) is `Disabled`. A
+    /// disabled text counts as its own node, so the click fails with the disabled error.
+    fn target_of(&self, text_entity: Entity) -> (Entity, bool) {
+        if self.is_disabled(text_entity) {
+            return (text_entity, true);
+        }
+        let clickable = self.clickable(text_entity);
+        (clickable, self.is_disabled(clickable))
+    }
+
+    /// Whether some enabled, shown node has this text. Stops at the first one.
+    pub(crate) fn is_shown(&self, wanted: &str) -> bool {
+        let wanted = wanted.trim();
+        self.texts.iter().any(|(entity, text, visibility)| {
+            self.joined_text(entity, &text.0).trim() == wanted
+                && !self.is_hidden(entity, visibility)
+                && !self.target_of(entity).1
+        })
+    }
+
+    fn find(&self, wanted: &str) -> TextMatch {
+        let wanted = wanted.trim();
+        let mut enabled: Vec<Entity> = Vec::new();
+        let mut disabled: Vec<Entity> = Vec::new();
+        let mut hidden: Option<Entity> = None;
+        for (entity, text, visibility) in &self.texts {
+            if self.joined_text(entity, &text.0).trim() != wanted {
+                continue;
+            }
+            if self.is_hidden(entity, visibility) {
+                hidden.get_or_insert(entity);
+            } else {
+                let (target, is_disabled) = self.target_of(entity);
+                let list = if is_disabled {
+                    &mut disabled
+                } else {
+                    &mut enabled
+                };
+                if !list.contains(&target) {
+                    list.push(target);
+                }
+            }
+        }
+        // Like a `Name` lookup, disabled nodes count only when no enabled node matches.
+        let mut visible = if enabled.is_empty() { disabled } else { enabled };
+        visible.sort_by_key(|entity| (entity.index_u32(), entity.generation().to_bits()));
+        match (visible.as_slice(), hidden) {
+            ([], None) => TextMatch::Missing,
+            ([], Some(entity)) => TextMatch::Hidden(entity),
+            ([entity], _) => TextMatch::One(*entity),
+            _ => TextMatch::Several(visible),
+        }
+    }
+
+    /// The node to click for this text; `None` when no text matches. Hidden-only and several
+    /// matches are errors.
+    fn find_one(&self, names: &NamedEntities, wanted: &str) -> Result<Option<Entity>, String> {
+        match self.find(wanted) {
+            TextMatch::Missing => Ok(None),
+            TextMatch::One(entity) => Ok(Some(entity)),
+            TextMatch::Hidden(entity) => {
+                Err(format!("the UI text {wanted:?} ({entity}) is hidden"))
+            }
+            TextMatch::Several(entities) => {
+                let listed: Vec<String> = entities
+                    .iter()
+                    .take(MAXIMUM_LISTED_MATCHES)
+                    .map(|entity| format!("{entity} ({})", parent_label(names, *entity)))
+                    .collect();
+                let more = match entities.len().saturating_sub(MAXIMUM_LISTED_MATCHES) {
+                    0 => String::new(),
+                    hidden => format!(", and {hidden} more"),
+                };
+                Err(format!(
+                    "{} nodes show the UI text {wanted:?}: {}{more}; give one of them a Name and \
+                     click that Name",
+                    entities.len(),
+                    listed.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// Every visible text, trimmed, for suggestions.
+    fn shown_texts(&self) -> Vec<String> {
+        self.texts
+            .iter()
+            .filter(|(entity, _, visibility)| !self.is_hidden(*entity, *visibility))
+            .map(|(entity, text, _)| self.joined_text(entity, &text.0).trim().to_owned())
+            .filter(|joined| !joined.is_empty())
+            .collect()
     }
 }
 
@@ -979,39 +1301,64 @@ const UI_FEATURE_NOTE: &str =
     " (the `ui` feature of bevy_input_driver is off, so no entity counts as a UI node)";
 
 /// What [`region_rectangle`] reads from each named entity, disabled ones included.
-type RegionEntities<'world, 'state> = Query<
-    'world,
-    'state,
+type RegionEntities<'w, 's> = Query<
+    'w,
+    's,
     (Has<Disabled>, Option<&'static InheritedVisibility>, UiPart),
     Allow<Disabled>,
 >;
 
-/// The built-in region lookup: the logical rectangle of the one UI node with `Name` `name`.
+/// The built-in region lookup: the logical rectangle of the one UI node the selector names.
 fn region_rectangle(
-    In(name): In<String>,
+    In(selector): In<NodeSelector>,
     names: NamedEntities,
     entities: RegionEntities,
     targets: Option<Res<DriverTargets>>,
+    texts: UiTexts,
     ui_scale: UiScaleParam,
 ) -> Result<[f32; 4], String> {
-    if name.is_empty() {
-        return Err("a Name region needs a non-empty name".to_owned());
-    }
-    let entity = single_entity_named(&names, targets.as_deref(), &name)?;
-    let (is_disabled, visibility, ui) = entities.get(entity).map_err(|_| {
-        format!("the entity named {name:?} ({entity}) disappeared while looking it up")
-    })?;
+    let (entity, name, subject) = match &selector {
+        NodeSelector::Name(name) => {
+            if name.is_empty() {
+                return Err("a Name region needs a non-empty name".to_owned());
+            }
+            let entity = entity_named_or_text(&names, targets.as_deref(), &texts, name)?;
+            (entity, name, format!("the entity named {name:?}"))
+        }
+        #[cfg(feature = "ui")]
+        NodeSelector::Text(text) => {
+            if text.trim().is_empty() {
+                return Err("a ui_text region needs non-empty text".to_owned());
+            }
+            let entity = entity_with_text(&names, &texts, text)?;
+            (entity, text, format!("the UI text {text:?}"))
+        }
+    };
+    let (is_disabled, visibility, ui) = entities
+        .get(entity)
+        .map_err(|_| format!("{subject} ({entity}) disappeared while looking it up"))?;
     if is_disabled {
-        return Err(format!("the entity named {name:?} ({entity}) is disabled"));
+        return Err(format!("{subject} ({entity}) is disabled"));
     }
     if visibility.is_some_and(|visibility| !visibility.get()) {
-        return Err(format!("the entity named {name:?} ({entity}) is hidden"));
+        return Err(format!("{subject} ({entity}) is hidden"));
     }
-    ui_rectangle(ui, ui_scale_value(&ui_scale), &name).unwrap_or_else(|| {
+    ui_rectangle(ui, ui_scale_value(&ui_scale), name).unwrap_or_else(|| {
         Err(format!(
             "{REGION_NEEDS_RECTANGLE}; {name:?} ({entity}) is not a UI node{UI_FEATURE_NOTE}"
         ))
     })
+}
+
+/// The node to click for this visible UI text; an error when none, several, or only hidden ones.
+#[cfg(feature = "ui")]
+fn entity_with_text(names: &NamedEntities, texts: &UiTexts, wanted: &str) -> Result<Entity, String> {
+    if let Some(entity) = texts.find_one(names, wanted)? {
+        return Ok(entity);
+    }
+    let shown = texts.shown_texts();
+    let suggestion = closest(wanted, shown.iter().map(String::as_str));
+    Err(format!("no UI text {wanted:?}{}", did_you_mean(suggestion)))
 }
 
 fn camera_position(
@@ -1059,46 +1406,119 @@ fn camera_position(
 fn name_target(
     In(arguments): In<NameArguments>,
     names: NamedEntities,
-    entities: Query<NamedEntityData, Allow<Disabled>>,
-    cameras: Query<(&Camera, &GlobalTransform, &RenderTarget)>,
-    primary_window: Query<Entity, With<PrimaryWindow>>,
+    screen: ScreenLookup,
     targets: Option<Res<DriverTargets>>,
-    ui_scale: UiScaleParam,
+    texts: UiTexts,
 ) -> Result<Vec2> {
     let name = arguments.name.as_str();
     if name.is_empty() {
         return Err("a Name target needs a non-empty name".into());
     }
     let fraction = arguments.fraction.map(validate_fraction).transpose()?;
-    let entity = single_entity_named(&names, targets.as_deref(), name)?;
-    let (is_disabled, visibility, global_transform, ui) = entities.get(entity).map_err(|_| {
-        format!("the entity named {name:?} ({entity}) disappeared while looking it up")
-    })?;
-    if is_disabled {
-        return Err(format!("the entity named {name:?} ({entity}) is disabled").into());
-    }
-    if visibility.is_some_and(|visibility| !visibility.get()) {
-        return Err(format!("the entity named {name:?} ({entity}) is hidden").into());
-    }
-    let fraction_or_center = fraction.unwrap_or(Vec2::splat(0.5));
-    if let Some(position) = ui_position(ui, ui_scale_value(&ui_scale), fraction_or_center, name) {
-        return Ok(position?);
-    }
-    if fraction.is_some() {
-        return Err(format!("{FRACTION_ONLY_FOR_UI}: {name:?} ({entity}) is not a UI node").into());
-    }
-    let global_transform = global_transform.ok_or_else(|| {
-        format!("the entity named {name:?} ({entity}) has neither a UI node nor a GlobalTransform")
-    })?;
-    let primary_window = primary_window
-        .single()
-        .map_err(|_| format!("no single primary window to place {name:?} on"))?;
-    Ok(camera_position(
-        &cameras,
-        primary_window,
+    let entity = entity_named_or_text(&names, targets.as_deref(), &texts, name)?;
+    screen.position(
+        entity,
         name,
-        global_transform.translation(),
-    )?)
+        &format!("the entity named {name:?}"),
+        fraction,
+    )
+}
+
+/// Everything needed to turn an entity into a logical window position.
+#[derive(SystemParam)]
+struct ScreenLookup<'w, 's> {
+    entities: Query<'w, 's, NamedEntityData, Allow<Disabled>>,
+    cameras: Query<
+        'w,
+        's,
+        (&'static Camera, &'static GlobalTransform, &'static RenderTarget),
+    >,
+    primary_window: Query<'w, 's, Entity, With<PrimaryWindow>>,
+    ui_scale: UiScaleParam<'w>,
+}
+
+impl ScreenLookup<'_, '_> {
+    /// Where `entity` is on screen. `subject` says what was looked up, for messages. A UI node
+    /// gives the point at `fraction` (its center by default); anything else is projected through
+    /// the one camera that renders to the primary window.
+    fn position(
+        &self,
+        entity: Entity,
+        name: &str,
+        subject: &str,
+        fraction: Option<Vec2>,
+    ) -> Result<Vec2> {
+        let (is_disabled, visibility, global_transform, ui) = self
+            .entities
+            .get(entity)
+            .map_err(|_| format!("{subject} ({entity}) disappeared while looking it up"))?;
+        if is_disabled {
+            return Err(format!("{subject} ({entity}) is disabled").into());
+        }
+        if visibility.is_some_and(|visibility| !visibility.get()) {
+            return Err(format!("{subject} ({entity}) is hidden").into());
+        }
+        let fraction_or_center = fraction.unwrap_or(Vec2::splat(0.5));
+        if let Some(position) = ui_position(
+            ui,
+            ui_scale_value(&self.ui_scale),
+            fraction_or_center,
+            name,
+        ) {
+            return Ok(position?);
+        }
+        if fraction.is_some() {
+            return Err(
+                format!("{FRACTION_ONLY_FOR_UI}: {name:?} ({entity}) is not a UI node").into(),
+            );
+        }
+        let global_transform = global_transform.ok_or_else(|| {
+            format!("{subject} ({entity}) has neither a UI node nor a GlobalTransform")
+        })?;
+        let primary_window = self
+            .primary_window
+            .single()
+            .map_err(|_| format!("no single primary window to place {name:?} on"))?;
+        Ok(camera_position(
+            &self.cameras,
+            primary_window,
+            name,
+            global_transform.translation(),
+        )?)
+    }
+}
+
+/// Name of the built-in target that points at a node by the visible text on it.
+///
+/// `{"target":"ui_text","text":"New Game"}` clicks the center of the nearest button (a node with the
+/// accessibility role Button, `Hovered`, or the older `Interaction`) around the text, or the text node itself when it has no such ancestor. The
+/// text of a `Text` is its own text joined with the text of its `TextSpan` descendants. It matches
+/// exactly and case-sensitively, after spaces are trimmed at both ends, and hidden nodes are
+/// skipped. Needs the `ui` feature.
+#[cfg(feature = "ui")]
+pub const UI_TEXT_TARGET: &str = "ui_text";
+
+#[cfg(feature = "ui")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiTextArguments {
+    text: String,
+}
+
+/// The built-in target `ui_text`: where the node showing this visible text is on screen.
+#[cfg(feature = "ui")]
+fn ui_text_target(
+    In(arguments): In<UiTextArguments>,
+    names: NamedEntities,
+    screen: ScreenLookup,
+    texts: UiTexts,
+) -> Result<Vec2> {
+    let wanted = arguments.text.as_str();
+    if wanted.trim().is_empty() {
+        return Err("a ui_text target needs non-empty text".into());
+    }
+    let entity = entity_with_text(&names, &texts, wanted)?;
+    screen.position(entity, wanted, &format!("the UI text {wanted:?}"), None)
 }
 
 /// Creates [`DriverTargets`] when no target was registered before the plugin was added, and adds
@@ -1114,7 +1534,17 @@ impl Plugin for DriverTargetsPlugin {
             NAME_TARGET,
             name_target.described(
                 "Where the entity with this Name is on screen. Arguments: name, and an optional \
-                 fraction [x, y] from 0 to 1 inside a UI node",
+                 fraction [x, y] from 0 to 1 inside a UI node. When no Name matches, a visible UI \
+                 text with the same string counts",
+            ),
+        );
+        #[cfg(feature = "ui")]
+        register_built_in_target_in_world(
+            app.world_mut(),
+            UI_TEXT_TARGET,
+            ui_text_target.described(
+                "Where the button or node showing this visible UI text is on screen. Arguments: \
+                 text (exact, case-sensitive)",
             ),
         );
     }
@@ -1767,7 +2197,21 @@ mod tests {
     fn a_missing_name_is_reported_in_plain_words() {
         let mut app = name_app();
         let problem = name_failure(&mut app, serde_json::json!({"name": "Nothing"}));
-        assert_eq!(problem, r#"no entity named "Nothing""#);
+        assert_eq!(problem, not_found("Nothing", ""));
+    }
+
+    /// The not-found message: with the `ui` feature it also says that no UI text matched.
+    fn not_found(name: &str, suggestion: &str) -> String {
+        let both = if cfg!(feature = "ui") {
+            format!("no entity named {name:?} and no UI text {name:?}")
+        } else {
+            format!("no entity named {name:?}")
+        };
+        if suggestion.is_empty() {
+            both
+        } else {
+            format!("{both}; did you mean {suggestion:?}?")
+        }
     }
 
     #[test]
@@ -1831,7 +2275,7 @@ mod tests {
         app.world_mut().spawn(Name::new("Start"));
         app.world_mut().spawn(Name::new("Options"));
         let problem = name_failure(&mut app, serde_json::json!({"name": "Strat"}));
-        assert_eq!(problem, r#"no entity named "Strat"; did you mean "Start"?"#);
+        assert_eq!(problem, not_found("Strat", "Start"));
     }
 
     #[test]
@@ -1920,7 +2364,7 @@ mod tests {
         let mut app = name_app();
         app.world_mut().spawn(Name::new("Options"));
         let problem = name_failure(&mut app, serde_json::json!({"name": "Zzzzzz"}));
-        assert_eq!(problem, r#"no entity named "Zzzzzz""#);
+        assert_eq!(problem, not_found("Zzzzzz", ""));
     }
 
     #[test]
@@ -1928,7 +2372,7 @@ mod tests {
         let mut app = name_app();
         app.world_mut().spawn((Name::new("Start"), Disabled));
         let problem = name_failure(&mut app, serde_json::json!({"name": "Strat"}));
-        assert_eq!(problem, r#"no entity named "Strat"; did you mean "Start"?"#);
+        assert_eq!(problem, not_found("Strat", "Start"));
     }
 
     #[test]
@@ -2067,7 +2511,10 @@ mod tests {
         let missing = region_failure(&mut app, r#""Nothing""#);
         assert_eq!(
             missing,
-            r#"region of "shots/a.png": no entity named "Nothing""#
+            format!(
+                r#"region of "shots/a.png": {}"#,
+                not_found("Nothing", "")
+            )
         );
         let fraction = region_failure(
             &mut app,
@@ -2087,5 +2534,379 @@ mod tests {
         app.world_mut().spawn(Camera::default());
         let several = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
         assert!(several.contains("2 active cameras"), "{several}");
+    }
+
+    #[cfg(feature = "ui")]
+    fn text_app() -> App {
+        let mut app = name_app();
+        register_driver_target(&mut app, UI_TEXT_TARGET.to_owned(), ui_text_target);
+        app
+    }
+
+    /// A 100 by 40 node centered at `center`, laid out and visible.
+    #[cfg(feature = "ui")]
+    fn laid_out(center: Vec2) -> (Node, UiGlobalTransform, ComputedNode, InheritedVisibility) {
+        (
+            Node::default(),
+            UiGlobalTransform::from_translation(center),
+            ComputedNode {
+                size: Vec2::new(100.0, 40.0),
+                inverse_scale_factor: 1.0,
+                ..default()
+            },
+            InheritedVisibility::VISIBLE,
+        )
+    }
+
+    #[cfg(feature = "ui")]
+    fn spawn_button(app: &mut App, center: Vec2) -> Entity {
+        app.world_mut()
+            .spawn((
+                AccessibilityNode(accesskit::Node::new(Role::Button)),
+                laid_out(center),
+            ))
+            .id()
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn hovered_and_the_older_interaction_also_mark_a_button() {
+        #[expect(deprecated, reason = "older games still use Interaction")]
+        let legacy = Interaction::None;
+        let mut app = text_app();
+        let hovered = app
+            .world_mut()
+            .spawn((Hovered(false), laid_out(Vec2::new(11.0, 12.0))))
+            .id();
+        spawn_text(&mut app, "Hover", hovered, Vec2::ZERO);
+        let older = app
+            .world_mut()
+            .spawn((legacy, laid_out(Vec2::new(21.0, 22.0))))
+            .id();
+        spawn_text(&mut app, "Older", older, Vec2::ZERO);
+        let label = app
+            .world_mut()
+            .spawn((
+                AccessibilityNode(accesskit::Node::new(Role::Label)),
+                laid_out(Vec2::new(31.0, 32.0)),
+            ))
+            .id();
+        spawn_text(&mut app, "Label", label, Vec2::new(41.0, 42.0));
+        for (words, point) in [
+            ("Hover", Vec2::new(11.0, 12.0)),
+            ("Older", Vec2::new(21.0, 22.0)),
+            ("Label", Vec2::new(41.0, 42.0)),
+        ] {
+            assert_eq!(text_position(&mut app, UI_TEXT_TARGET, words), Ok(point));
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    fn spawn_text(app: &mut App, words: &str, parent: Entity, center: Vec2) -> Entity {
+        app.world_mut()
+            .spawn((Text::new(words), laid_out(center), ChildOf(parent)))
+            .id()
+    }
+
+    #[cfg(feature = "ui")]
+    fn spawn_loose_text(app: &mut App, words: &str, center: Vec2) -> Entity {
+        app.world_mut()
+            .spawn((Text::new(words), laid_out(center)))
+            .id()
+    }
+
+    #[cfg(feature = "ui")]
+    fn text_position(app: &mut App, target: &str, words: &str) -> Result<Vec2, TargetError> {
+        let key = if target == NAME_TARGET { "name" } else { "text" };
+        let target = target_named(target, serde_json::json!({ key: words }));
+        resolve_target(app.world_mut(), &target)
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_name_wins_over_text_with_the_same_string() {
+        let mut app = text_app();
+        app.world_mut().spawn((
+            Name::new("New Game"),
+            laid_out(Vec2::new(100.0, 100.0)),
+        ));
+        spawn_loose_text(&mut app, "New Game", Vec2::new(300.0, 300.0));
+        assert_eq!(
+            text_position(&mut app, NAME_TARGET, "New Game"),
+            Ok(Vec2::new(100.0, 100.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn text_is_used_when_no_name_matches() {
+        let mut app = text_app();
+        let button = spawn_button(&mut app, Vec2::new(120.0, 80.0));
+        spawn_text(&mut app, "New Game", button, Vec2::new(10.0, 10.0));
+        for target in [NAME_TARGET, UI_TEXT_TARGET] {
+            assert_eq!(
+                text_position(&mut app, target, "New Game"),
+                Ok(Vec2::new(120.0, 80.0)),
+                "{target}"
+            );
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_text_and_its_spans_are_joined_in_order() {
+        let mut app = text_app();
+        let button = spawn_button(&mut app, Vec2::new(50.0, 60.0));
+        let text = spawn_text(&mut app, "New ", button, Vec2::ZERO);
+        let span = app
+            .world_mut()
+            .spawn((TextSpan::new("Ga"), ChildOf(text)))
+            .id();
+        app.world_mut().spawn((TextSpan::new("me"), ChildOf(span)));
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "New Game"),
+            Ok(Vec2::new(50.0, 60.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn spaces_at_both_ends_are_trimmed_on_both_sides() {
+        let mut app = text_app();
+        spawn_loose_text(&mut app, "  New Game ", Vec2::new(7.0, 8.0));
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, " New Game  "),
+            Ok(Vec2::new(7.0, 8.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn text_matching_is_case_sensitive() {
+        let mut app = text_app();
+        spawn_loose_text(&mut app, "New Game", Vec2::ZERO);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "new game"}));
+        assert!(problem.starts_with(r#"no entity named "new game" and no UI text"#));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn the_nearest_interaction_ancestor_is_the_click_point() {
+        let mut app = text_app();
+        let outer = spawn_button(&mut app, Vec2::new(500.0, 500.0));
+        let inner = app
+            .world_mut()
+            .spawn((
+                Hovered(false),
+                laid_out(Vec2::new(100.0, 100.0)),
+                ChildOf(outer),
+            ))
+            .id();
+        let plain = app
+            .world_mut()
+            .spawn((laid_out(Vec2::new(300.0, 300.0)), ChildOf(inner)))
+            .id();
+        spawn_text(&mut app, "Play", plain, Vec2::new(1.0, 1.0));
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "Play"),
+            Ok(Vec2::new(100.0, 100.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_text_without_an_interaction_ancestor_is_clicked_itself() {
+        let mut app = text_app();
+        let panel = app
+            .world_mut()
+            .spawn(laid_out(Vec2::new(500.0, 500.0)))
+            .id();
+        spawn_text(&mut app, "Play", panel, Vec2::new(20.0, 30.0));
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "Play"),
+            Ok(Vec2::new(20.0, 30.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn hidden_texts_are_skipped_and_a_hidden_only_match_fails() {
+        let mut app = text_app();
+        let hidden = spawn_loose_text(&mut app, "Go", Vec2::new(1.0, 1.0));
+        app.world_mut()
+            .entity_mut(hidden)
+            .insert(InheritedVisibility::HIDDEN);
+        let none_shown = name_failure(&mut app, serde_json::json!({"name": "Go"}));
+        assert!(none_shown.contains("is hidden"), "{none_shown}");
+        let shown = spawn_loose_text(&mut app, "Go", Vec2::new(2.0, 2.0));
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "Go"),
+            Ok(Vec2::new(2.0, 2.0))
+        );
+        // A node whose display is none counts as hidden too.
+        app.world_mut().entity_mut(shown).insert(Node {
+            display: Display::None,
+            ..default()
+        });
+        let display_none = name_failure(&mut app, serde_json::json!({"name": "Go"}));
+        assert!(display_none.contains("is hidden"), "{display_none}");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn several_nodes_with_the_same_text_are_listed() {
+        let mut app = text_app();
+        let first = spawn_button(&mut app, Vec2::new(1.0, 1.0));
+        let second = spawn_button(&mut app, Vec2::new(2.0, 2.0));
+        spawn_text(&mut app, "Go", first, Vec2::ZERO);
+        spawn_text(&mut app, "Go", second, Vec2::ZERO);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Go"}));
+        assert_eq!(
+            problem,
+            format!(
+                r#"2 nodes show the UI text "Go": {first} (no parent), {second} (no parent); give one of them a Name and click that Name"#
+            )
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn only_the_text_and_its_spans_make_up_its_text() {
+        let mut app = text_app();
+        let outer = spawn_loose_text(&mut app, "A", Vec2::new(1.0, 1.0));
+        let wrapper = app.world_mut().spawn((Node::default(), ChildOf(outer))).id();
+        app.world_mut().spawn((TextSpan::new("B"), ChildOf(wrapper)));
+        spawn_text(&mut app, "C", outer, Vec2::new(2.0, 2.0));
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "A"),
+            Ok(Vec2::new(1.0, 1.0))
+        );
+        for leaked in ["AB", "ABC", "AC"] {
+            assert!(
+                text_position(&mut app, UI_TEXT_TARGET, leaked).is_err(),
+                "{leaked}"
+            );
+        }
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "C"),
+            Ok(Vec2::new(2.0, 2.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn enabled_nodes_win_over_disabled_ones_with_the_same_text() {
+        let mut app = text_app();
+        let off = spawn_button(&mut app, Vec2::new(1.0, 1.0));
+        app.world_mut().entity_mut(off).insert(Disabled);
+        spawn_text(&mut app, "Go", off, Vec2::ZERO);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Go"}));
+        assert!(problem.contains("is disabled"), "{problem}");
+        let on = spawn_button(&mut app, Vec2::new(2.0, 2.0));
+        spawn_text(&mut app, "Go", on, Vec2::ZERO);
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "Go"),
+            Ok(Vec2::new(2.0, 2.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn the_button_search_stops_at_an_ancestor_that_is_not_a_node() {
+        let mut app = text_app();
+        let button = spawn_button(&mut app, Vec2::new(500.0, 500.0));
+        let plain = app.world_mut().spawn(ChildOf(button)).id();
+        spawn_text(&mut app, "Go", plain, Vec2::new(3.0, 4.0));
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "Go"),
+            Ok(Vec2::new(3.0, 4.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn several_texts_under_one_button_are_not_ambiguous() {
+        let mut app = text_app();
+        let button = spawn_button(&mut app, Vec2::new(9.0, 9.0));
+        spawn_text(&mut app, "Go", button, Vec2::ZERO);
+        spawn_text(&mut app, "Go", button, Vec2::ZERO);
+        assert_eq!(
+            text_position(&mut app, UI_TEXT_TARGET, "Go"),
+            Ok(Vec2::new(9.0, 9.0))
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn the_ui_text_target_rejects_bad_arguments() {
+        let mut app = text_app();
+        for (arguments, expected) in [
+            (serde_json::json!({}), "text"),
+            (serde_json::json!({"text": "Go", "extra": 1}), "text"),
+            (serde_json::json!({"text": 5}), "string"),
+        ] {
+            let target = target_named(UI_TEXT_TARGET, arguments);
+            let TargetError::Failed { problem, .. } =
+                resolve_target(app.world_mut(), &target).expect_err("the arguments are bad")
+            else {
+                unreachable!("the target ran and failed");
+            };
+            assert!(problem.contains(expected), "{problem}");
+        }
+        let target = target_named(UI_TEXT_TARGET, serde_json::json!({"text": "  "}));
+        let TargetError::Failed { problem, .. } =
+            resolve_target(app.world_mut(), &target).expect_err("the text is empty")
+        else {
+            unreachable!("the target ran and failed");
+        };
+        assert_eq!(problem, "a ui_text target needs non-empty text");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_missing_text_suggests_a_close_text() {
+        let mut app = text_app();
+        spawn_loose_text(&mut app, "New Game", Vec2::ZERO);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Nwe Game"}));
+        assert_eq!(
+            problem,
+            r#"no entity named "Nwe Game" and no UI text "Nwe Game"; did you mean "New Game"?"#
+        );
+        let target = target_named(UI_TEXT_TARGET, serde_json::json!({"text": "Nwe Game"}));
+        let TargetError::Failed { problem, .. } =
+            resolve_target(app.world_mut(), &target).expect_err("no such text")
+        else {
+            unreachable!("the target ran and failed");
+        };
+        assert_eq!(problem, r#"no UI text "Nwe Game"; did you mean "New Game"?"#);
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_region_can_name_a_node_by_its_text() {
+        let mut app = text_app();
+        let button = spawn_button(&mut app, Vec2::new(100.0, 50.0));
+        spawn_text(&mut app, "Options", button, Vec2::ZERO);
+        for region in [
+            r#"{"target":"ui_text","text":"Options"}"#,
+            r#""Options""#,
+        ] {
+            let command = parse_command_text(&format!(
+                r#"{{"command":"screenshot","path":"a.png","region":{region}}}"#
+            ))
+            .expect("command should parse");
+            let resolved = resolve_command(app.world_mut(), command).expect("a rectangle");
+            assert_eq!(
+                resolved,
+                DriverCommand::Screenshot {
+                    path: "a.png".to_owned(),
+                    region: Some(RegionSource::Pixels([50.0, 30.0, 100.0, 40.0])),
+                    padding: 0.0,
+                },
+                "{region}"
+            );
+        }
+        let extra = region_failure(&mut app, r#"{"target":"ui_text","text":"Options","x":1}"#);
+        assert!(extra.contains("a ui_text region takes only text"), "{extra}");
     }
 }

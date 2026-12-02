@@ -1111,6 +1111,7 @@ dependencies = [
 name = "bevy_input_driver"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "bevy",
  "bevy_winit",
  "serde",
