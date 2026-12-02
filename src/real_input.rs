@@ -19,7 +19,7 @@ use bevy::{
         mouse::{MouseButtonInput, MouseMotion, MouseWheel},
         touch::TouchInput,
     },
-    log::info,
+    log::{info, warn},
     math::IVec2,
     prelude::*,
     window::{CursorMoved, CursorOptions, FileDragAndDrop, Ime, PrimaryWindow, WindowPosition},
@@ -31,6 +31,7 @@ use crate::{
 
 const ON_SCREEN_ARGUMENT: &str = "--drive-on-screen";
 const OLD_ON_SCREEN_ARGUMENT: &str = "--on-screen";
+const OFF_SCREEN_ARGUMENT: &str = "--drive-off-screen";
 
 // Inside the 16-bit coordinate range Windows accepts for window positions, far from any monitor
 // layout, and not Windows' own parking spot for minimized windows, which is (-32000, -32000).
@@ -270,19 +271,29 @@ fn copy_blocking_into_status(blocking: Res<RealInputBlocking>, mut status: ResMu
 
 /// Decides whether the primary window should start off every monitor.
 ///
-/// True when the plugin allows it, a script path is given, and the process arguments do not
-/// contain `--drive-on-screen` (or its older spelling `--on-screen`).
+/// True when the plugin allows it, a script path is given or the arguments contain
+/// `--drive-off-screen`, and the arguments do not contain `--drive-on-screen` (or its older
+/// spelling `--on-screen`). On screen wins when both flags are given.
 #[must_use]
 pub fn should_place_off_screen(
     enabled: bool,
     has_script: bool,
     arguments: impl IntoIterator<Item = String>,
 ) -> bool {
-    enabled
-        && has_script
-        && !arguments
-            .into_iter()
-            .any(|argument| argument == ON_SCREEN_ARGUMENT || argument == OLD_ON_SCREEN_ARGUMENT)
+    let (off_screen, on_screen) = screen_flags(arguments);
+    enabled && (has_script || off_screen) && !on_screen
+}
+
+// Returns (`--drive-off-screen` given, `--drive-on-screen` given).
+fn screen_flags(arguments: impl IntoIterator<Item = String>) -> (bool, bool) {
+    arguments
+        .into_iter()
+        .fold((false, false), |(off_screen, on_screen), argument| {
+            (
+                off_screen || argument == OFF_SCREEN_ARGUMENT,
+                on_screen || argument == ON_SCREEN_ARGUMENT || argument == OLD_ON_SCREEN_ARGUMENT,
+            )
+        })
 }
 
 /// Moves the primary window far off every monitor and marks it unfocused. Returns false when
@@ -311,6 +322,12 @@ pub fn place_window_off_screen_for_scripts(
         .ok()
         .flatten();
     let has_script = argument_script.is_some() || plugin_script_path.is_some();
+    if enabled && screen_flags(std::env::args().skip(1)) == (true, true) {
+        warn!(
+            "input driver: both {OFF_SCREEN_ARGUMENT} and {ON_SCREEN_ARGUMENT} were given; \
+             the window stays on screen"
+        );
+    }
     if should_place_off_screen(enabled, has_script, std::env::args().skip(1))
         && place_primary_window_off_screen(world)
     {
@@ -660,6 +677,38 @@ mod tests {
             true,
             arguments(&["--on-screen", "--input-script", "a.jsonl"])
         ));
+    }
+
+    #[test]
+    fn the_off_screen_flag_places_a_live_run_off_screen() {
+        assert!(should_place_off_screen(
+            true,
+            false,
+            arguments(&["--drive-off-screen"])
+        ));
+        assert!(should_place_off_screen(
+            true,
+            false,
+            arguments(&["--drive-port", "15702", "--drive-off-screen"])
+        ));
+        assert!(!should_place_off_screen(
+            false,
+            false,
+            arguments(&["--drive-off-screen"])
+        ));
+    }
+
+    #[test]
+    fn on_screen_beats_the_off_screen_flag() {
+        assert!(!should_place_off_screen(
+            true,
+            false,
+            arguments(&["--drive-off-screen", "--drive-on-screen"])
+        ));
+        assert_eq!(
+            screen_flags(arguments(&["--drive-on-screen", "--drive-off-screen"])),
+            (true, true)
+        );
     }
 
     #[test]

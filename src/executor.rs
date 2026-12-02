@@ -156,7 +156,7 @@ pub fn execute_driver_steps(
     mut injectors: DriverInjectors,
     mut commands: Commands,
 ) {
-    status.frame_count += 1;
+    status.note_frame_started();
     // Wall-clock time, because `time_fixed_step` makes `Time<Real>` advance by a fixed amount.
     let now = Instant::now();
     let readiness = readiness.as_deref();

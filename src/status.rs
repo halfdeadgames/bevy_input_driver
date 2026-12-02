@@ -104,6 +104,10 @@ pub struct ActiveWait {
 pub struct DriverStatus {
     /// Frames the executor has run.
     pub frame_count: u64,
+    /// The game's process id. 0 until the first frame has run, so poll again. A launcher compares
+    /// it with the pid of the process it started, to tell its own game from another one on the
+    /// same port.
+    pub pid: u32,
     /// Steps still waiting in the queue.
     pub queue_length: usize,
     /// The wait that holds the queue back, or null when nothing waits. Refreshed whenever
@@ -774,6 +778,12 @@ impl DriverStatus {
         self.screenshots_saved.push(path.to_owned());
     }
 
+    /// Counts one more executor frame and refreshes the process id.
+    pub(crate) fn note_frame_started(&mut self) {
+        self.frame_count += 1;
+        self.pid = std::process::id();
+    }
+
     /// Records a finished screenshot like [`DriverStatus::note_screenshot_saved`] and keeps what
     /// region it was cropped to, dropping the oldest past 50.
     pub fn note_region_screenshot_saved(&mut self, saved: ScreenshotRegion) {
@@ -807,6 +817,17 @@ impl DriverStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_carries_the_current_process_id() {
+        let mut status = DriverStatus::default();
+        assert_eq!(status.pid, 0);
+        status.note_frame_started();
+        assert_eq!(status.pid, std::process::id());
+        assert_eq!(status.frame_count, 1);
+        let json = serde_json::to_value(&status).expect("status should serialize");
+        assert_eq!(json["pid"], std::process::id());
+    }
 
     #[test]
     fn the_fixed_step_serializes_under_the_full_word_key() {

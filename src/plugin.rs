@@ -163,7 +163,9 @@ pub struct InputDriverPlugin {
     pub update_window_cursor_position: bool,
     /// When a script is given (`--drive-script` or [`InputDriverPlugin::script_path`]) and the
     /// process arguments lack `--drive-on-screen`, start the primary window far off every monitor and
-    /// unfocused, so it neither covers the user's screen nor steals focus. Defaults to true.
+    /// unfocused, so it neither covers the user's screen nor steals focus. The `--drive-off-screen`
+    /// argument does the same for a live run without a script; `--drive-on-screen` wins over it.
+    /// Setting it to false also ignores `--drive-off-screen`. Defaults to true.
     pub off_screen_for_scripts: bool,
 }
 
@@ -363,6 +365,22 @@ mod tests {
     fn no_flags_and_no_fields_stay_idle() {
         let activation = InputDriverPlugin::default().activation(&arguments(&["--seed", "4"]));
         assert!(!activation.active);
+    }
+
+    #[test]
+    fn the_off_screen_flag_alone_stays_idle_and_with_a_port_activates() {
+        let plugin = InputDriverPlugin::default();
+        assert!(!plugin.activation(&arguments(&["--drive-off-screen"])).active);
+        let with_port = plugin.activation(&arguments(&["--drive-port", "7", "--drive-off-screen"]));
+        assert!(with_port.active);
+        assert_eq!(with_port.port, 7);
+        let with_on_screen = plugin.activation(&arguments(&[
+            "--drive-port",
+            "7",
+            "--drive-off-screen",
+            "--drive-on-screen",
+        ]));
+        assert!(with_on_screen.active);
     }
 
     #[test]

@@ -125,7 +125,7 @@ Every command is visible to game systems for at least one frame of its own. `key
 
 ## Live use over BRP
 
-BRP methods: `drive/send` (one command object or an array; all are parsed before any is queued; it replies `{"queued":N,"queue_length":M,"ids":[...]}` with the ids of the new commands in order), `drive/status`, and `drive/clear` (empties the queue and releases everything the driver holds). `drive/status` reports `frame_count`, `queue_length`, `idle`, `waiting` (the wait that holds the queue, or null; see [Reading the active wait](#reading-the-active-wait)), `cursor_position`, `held_keys`, `held_buttons`, `held_touches`, `pending_screenshots`, `screenshots_saved`, `errors` (last 50), and `script_loaded`, `seed`, `paused`, `speed`, `fixed_step_milliseconds` (null under real time), `virtual_elapsed_seconds`, `state_operations` (last 50 entries such as `saved saves/slot1.txt`), `checks` (last 50 check results), `notes` (the latest 50 notes from `log` commands, oldest first, each `{"id","source","line","text"}`; see [Log notes](#log-notes)), `checks_failed` (every failed check since launch), `targets_failed` (every failed target since launch; see [Targets](#targets)), `remote_calls_failed` (every failed `remote` command since launch; see [Remote calls](#remote-calls)), `drawn_waits_failed` (every `wait_until_drawn` that timed out since launch), `logs_failed` (every `log` command that named an unknown check since launch), `reads_failed` (every `read` command that named an unknown check since launch), `results` (the latest 200 commands, oldest first, each `{"id","source","line","text","outcome","message"}`, plus `value` for a `read`, with `outcome` `ok`, `failed`, or `skipped`; see [Stopping on the first failure](#stopping-on-the-first-failure)), `commands_skipped` (commands dropped after a failure since launch), `render_ready`, `pipelines_pending`, `failed_pipelines` (each entry has `label`, `shader_paths`, and `error`), `render_frame_count` (runs of Bevy's `Render` schedule, or null without a renderer), `window_size` (the primary window's `[width, height]` in physical pixels, or null without a primary window), `window_minimized`, `window_os_minimized` (see [Minimized windows](#minimized-windows)), `window_os_focused` (see [Blocking real input](#blocking-real-input)), and `real_input_blocked` (see [Blocking real input](#blocking-real-input)). The time, render, and window fields are refreshed once per frame, and `speed` reads 0 until the first frame finishes. `render_frame_count` usually runs 1 or 2 behind `frame_count`, because a frame is drawn while the next one runs. It counts render runs, not frames shown on screen, so it keeps rising in a minimized window.
+BRP methods: `drive/send` (one command object or an array; all are parsed before any is queued; it replies `{"queued":N,"queue_length":M,"ids":[...]}` with the ids of the new commands in order), `drive/status`, and `drive/clear` (empties the queue and releases everything the driver holds). `drive/status` reports `frame_count`, `queue_length`, `idle`, `waiting` (the wait that holds the queue, or null; see [Reading the active wait](#reading-the-active-wait)), `cursor_position`, `held_keys`, `held_buttons`, `held_touches`, `pending_screenshots`, `screenshots_saved`, `errors` (last 50), and `script_loaded`, `seed`, `paused`, `speed`, `fixed_step_milliseconds` (null under real time), `virtual_elapsed_seconds`, `state_operations` (last 50 entries such as `saved saves/slot1.txt`), `checks` (last 50 check results), `notes` (the latest 50 notes from `log` commands, oldest first, each `{"id","source","line","text"}`; see [Log notes](#log-notes)), `checks_failed` (every failed check since launch), `targets_failed` (every failed target since launch; see [Targets](#targets)), `remote_calls_failed` (every failed `remote` command since launch; see [Remote calls](#remote-calls)), `drawn_waits_failed` (every `wait_until_drawn` that timed out since launch), `logs_failed` (every `log` command that named an unknown check since launch), `reads_failed` (every `read` command that named an unknown check since launch), `results` (the latest 200 commands, oldest first, each `{"id","source","line","text","outcome","message"}`, plus `value` for a `read`, with `outcome` `ok`, `failed`, or `skipped`; see [Stopping on the first failure](#stopping-on-the-first-failure)), `commands_skipped` (commands dropped after a failure since launch), `render_ready`, `pipelines_pending`, `failed_pipelines` (each entry has `label`, `shader_paths`, and `error`), `render_frame_count` (runs of Bevy's `Render` schedule, or null without a renderer), `window_size` (the primary window's `[width, height]` in physical pixels, or null without a primary window), `window_minimized`, `window_os_minimized` (see [Minimized windows](#minimized-windows)), `window_os_focused` (see [Blocking real input](#blocking-real-input)), `real_input_blocked` (see [Blocking real input](#blocking-real-input)), and `pid` (the game's process id; it is 0 until the first frame has run; the launcher uses it to find the game again, see [Launcher](#launcher)). The time, render, and window fields are refreshed once per frame, and `speed` reads 0 until the first frame finishes. `render_frame_count` usually runs 1 or 2 behind `frame_count`, because a frame is drawn while the next one runs. It counts render runs, not frames shown on screen, so it keeps rising in a minimized window.
 
 The helper `tools/drive.py` needs only Python 3:
 
@@ -161,6 +161,89 @@ app.add_check("score", score.described("Player score"))
 ```
 
 The helper prints the lists as tables: `python tools/drive.py list`, `python tools/drive.py list checks`, or `python tools/drive.py list entities --json` for the raw reply (`entities` and `named_entities` both work; with a section word, `--json` prints only that section). In the TAKES column the helper shows the `takes` hint, or `yes` when only `takes_arguments` is true.
+
+## Launcher
+
+`tools/drive.py launch` builds the game, starts it off screen, and waits until it has drawn its first frame. After that, every `drive.py` call finds the game without `--port`, and `drive.py quit` stops it.
+
+```text
+python tools/drive.py launch --example driver_demo --seed 7
+ok launched pid=8812 port=51234 seed=7 ready_after=2.4s session=.drive/session.json
+python tools/drive.py send "click \"New Game\"" --wait
+python tools/drive.py quit
+ok quit exit_code=0
+```
+
+### launch
+
+`launch [--bin NAME | --example NAME | --game PATH] [--features F] [--release] [--seed N] [--port N] [--on-screen] [--timeout SECONDS] [--replace] [--json] [-- extra game arguments]`
+
+- With `--bin`, `--example`, or neither (the package's default binary), it runs `cargo build` and takes the executable from cargo's report. With `--game`, it starts that file and does not build.
+- It starts the executable itself, not `cargo run`, so the process id is the game's. The game runs in the current folder, detached, with its output in `.drive/game.log`.
+- The game gets `--drive-port`, `--seed` when you give one, `--drive-off-screen` unless you pass `--on-screen`, and then your extra arguments.
+- Without `--port`, it asks the OS for a free port. If the game runs but its port stays closed for 15 seconds, it kills the game and tries once more with a new port.
+- Ready means `drive/status` answers with the game's own `pid`, `render_ready` is true, and `render_frame_count` is at least 1. `--timeout` (default 60 seconds) limits the wait.
+- If the build fails, the game exits early, or the wait times out, it kills the game, removes the session file, and exits 1 with a plain message. An early exit shows the exit code and the last 20 lines of the log.
+- If a session file exists and its game is still alive, `launch` refuses and names the pid and port. `--replace` quits that game first. A stale session file is removed with a one-line note.
+- `--json` prints one JSON object: the session fields below, plus `ready_after` (seconds) and `session` (the file's path). For example, on one line:
+
+```json
+{"version": 1, "pid": 8812, "port": 51234, "seed": 7, "exe": "C:\\work\\game\\target\\debug\\examples\\driver_demo.exe", "args": ["--drive-port", "51234", "--seed", "7", "--drive-off-screen"], "log": "C:\\work\\game\\.drive\\game.log", "started_at": "2026-12-02T10:15:00Z", "cwd": "C:\\work\\game", "ready_after": 2.4, "session": ".drive/session.json"}
+```
+
+`--on-screen` only leaves out `--drive-off-screen`. It does not add `--drive-on-screen`.
+
+### The session file
+
+`.drive/session.json` is written only after the game is ready. Other clients may read it too.
+
+```json
+{
+  "version": 1,
+  "pid": 8812,
+  "port": 51234,
+  "seed": 7,
+  "exe": "C:\\work\\game\\target\\debug\\examples\\driver_demo.exe",
+  "args": ["--drive-port", "51234", "--seed", "7", "--drive-off-screen"],
+  "log": "C:\\work\\game\\.drive\\game.log",
+  "started_at": "2026-12-02T10:15:00Z",
+  "cwd": "C:\\work\\game"
+}
+```
+
+`exe`, `log`, and `cwd` are absolute paths in the OS's own form (backslashes on Windows, which JSON escapes as `\\`). `seed` is null when none was given. `started_at` is ISO 8601 in UTC. A client that sees a `version` it does not know should not use the file.
+
+When `--port` is not given, every `drive.py` action reads the file. It checks that the process is alive and that `drive/status` answers with the same `pid`. If not, it removes the file and stops with `the game from .drive/session.json (pid N) is gone` or `port P now answers with pid M, not pid N`, followed by `; run drive.py launch again`. A process that is alive but does not answer is reported and the file stays. An explicit `--port` ignores the session. A leftover `.drive/session.json` in the current folder takes precedence over the default port 15702, and it is removed with a message when it is stale. With no session file and no `--port`, the port is 15702; if nothing answers there, the message adds `no .drive/session.json in <folder>; run drive.py launch here, or pass --port`.
+
+### quit
+
+`quit [--timeout SECONDS] [--json]` reads `drive/status`, sends the `quit` command, waits for the process to end (default 10 seconds), kills it after that, and deletes the session file.
+
+- On Windows it reads the real exit code: `ok quit exit_code=0`. The `ok` prefix appears only when the code is 0; otherwise it prints `quit exit_code=1 (the game reported a failure)`.
+- Elsewhere it cannot read the exit code. It reports the verdict from the last status instead (1 when any `*_failed` counter is above 0, else 0): `ok quit verdict=0 (exit code not readable on this OS)`, or `quit verdict=1 (exit code not readable on this OS; the driver's verdict)`.
+- With `--json`, the object has `pid`, `exit_code`, `verdict`, `killed`, and `ok` (true when the result is 0).
+- If it had to kill the game, it prints `killed pid=N after 10s` and exits 1.
+- Its own exit code is the game's exit code when it can be read (Windows), else the verdict (0 or 1), and 1 when the game was killed. A test runner can use `drive.py quit` as the pass or fail result. Errors in drive.py itself keep their usual codes (2 when the game is not reachable, 3 for a BRP error).
+- With `--port` and no session, it sends `quit` and reports only that it was sent.
+
+### Exit codes
+
+| Command | Code | Meaning |
+| --- | --- | --- |
+| `launch` | 0 | The game is ready. |
+| `launch` | 1 | The build failed, the game exited early, the wait timed out, or a live game is already in the session. |
+| `quit` | 0 | The game passed. |
+| `quit` | 1 | A check or command failed, or the game had to be killed. |
+| `quit` | 2 | The game's script never ran. |
+| `quit` | 3 | The game exited early. |
+| `quit` | 101 | The game panicked. |
+| any | 2 | drive.py's own error: the game is not reachable, or a stale session was found. |
+| any | 3 | The game answered with a BRP error. |
+| any | 130 | Interrupted with Ctrl-C. |
+
+`quit` returns the game's own exit code (or the verdict where the code is not readable), so the codes 0, 1, 2, 3, and 101 above come from the game. A `quit` code of 2 or 3 can also be drive.py's own error. The printed line says which one it is.
+
+A game repo should add `.drive/` to its `.gitignore`.
 
 ## Launch file
 
@@ -269,6 +352,8 @@ A real mouse resting over a newly shown window sends cursor positions that mix w
 ## Off-screen start
 
 When a script path is given (`--drive-script` or `InputDriverPlugin::script_path`) and the process arguments do not contain `--drive-on-screen`, the driver places the primary window at (-30000, -30000), far off every monitor, and sets `Window::focused` to false so it does not steal focus. This happens before the operating system window exists, so it never flashes on screen. The window is not minimized, because a minimized window has no surface and screenshots are skipped. Set `InputDriverPlugin::off_screen_for_scripts` to false (default true) to turn this off in code. The setting is also stored in `DriverSettings`.
+
+The flag `--drive-off-screen` gives the same off-screen start to a live run, one with no script, such as a game you drive over BRP. `tools/drive.py launch` adds `--drive-off-screen` for you.
 
 An unfocused window runs under Bevy's default `WinitSettings::game()` unfocused mode: reactive low power, at most 60 frames per second. For performance tests, run on-screen and focused: pass `--drive-on-screen`, or run without a script. An on-screen window asks for focus as usual, but Windows may keep focus on the current window when a background program, such as an agent's shell, starts the game. Check `window_os_focused` in `drive/status`. If it reads `false`, click the window. Real clicks pass through the window while real input is blocked, so send `{"command":"real_input","blocked":false}` before you click.
 
