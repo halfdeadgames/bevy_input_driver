@@ -194,6 +194,8 @@ Rules for every table:
 
 `wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_state_check` registers and the built-in resource and component checks. With no comparison it ends when the check returns any Ok value, including null. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors). Like any failure, it stops the script unless `on_failure continue` is in effect, and `quit` exits with code 1.
 
+While any of these waits, `drive/status` shows it under `waiting`, with the time or frames left and, for `wait_until`, the last value or error.
+
 ### Window
 
 | Command | Positional | Optional | Example text | Equivalent JSON |

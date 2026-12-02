@@ -27,6 +27,7 @@ use crate::{
     gamepad_injection::{GamepadAction, GamepadSlot},
     injection::{FileDragAction, ImeAction},
     state_handlers::StateOperation,
+    status::ActiveWait,
     time_control::TimeControlAction,
     window_control::WindowAction,
 };
@@ -1212,6 +1213,55 @@ impl DriverQueue {
         CheckWaitProgress::Evaluate(evaluation)
     }
 
+    /// Describes the wait that holds the queue back at `now`, or none when nothing waits.
+    ///
+    /// The executor starts a wait only after the previous one ended, so one wait is active at a
+    /// time. If several fields were ever set, the first of `wait_until`, `wait_until_drawn`,
+    /// `quit`, `wait_seconds`, and `wait_frames` is reported, because the first three end by
+    /// outside events and hold the queue longest. The `text` field is left empty; the status
+    /// fills it from the active command.
+    #[must_use]
+    pub fn active_wait(&self, now: Instant) -> Option<ActiveWait> {
+        let seconds_until =
+            |deadline: Instant| deadline.saturating_duration_since(now).as_secs_f32();
+        let mut wait = ActiveWait {
+            command: String::new(),
+            text: None,
+            check: None,
+            wanted: None,
+            seconds_left: None,
+            frames_left: None,
+            last_value: None,
+            last_error: None,
+        };
+        if let Some(check) = &self.wait.check {
+            wait.command = "wait_until".to_owned();
+            wait.check = Some(check.check.clone());
+            wait.wanted = Some(check.wanted());
+            wait.seconds_left = Some(seconds_until(check.deadline));
+            match &check.last {
+                Some(Ok(value)) => wait.last_value = Some(value.clone()),
+                Some(Err(error)) => wait.last_error = Some(error.clone()),
+                None => {}
+            }
+        } else if let Some(deadline) = self.wait.drawn_deadline {
+            wait.command = "wait_until_drawn".to_owned();
+            wait.seconds_left = Some(seconds_until(deadline));
+        } else if let Some(deadline) = self.wait.quit_deadline {
+            wait.command = "quit".to_owned();
+            wait.seconds_left = Some(seconds_until(deadline));
+        } else if let Some(until) = self.wait.until {
+            wait.command = "wait_seconds".to_owned();
+            wait.seconds_left = Some(seconds_until(until));
+        } else if self.wait.frames_remaining > 0 {
+            wait.command = "wait_frames".to_owned();
+            wait.frames_left = Some(self.wait.frames_remaining);
+        } else {
+            return None;
+        }
+        Some(wait)
+    }
+
     /// Advances an active wait by one frame and reports whether the executor must stay idle.
     pub fn is_still_waiting(&mut self, now: Instant) -> bool {
         if self.wait.frames_remaining > 0 {
@@ -1931,5 +1981,118 @@ mod tests {
             let tail = &steps[steps.len() - 2..];
             assert_eq!(tail, [DriverStep::EndFrame, DriverStep::EndFrame], "{text}");
         }
+    }
+
+    #[test]
+    fn an_idle_queue_reports_no_active_wait() {
+        assert_eq!(DriverQueue::default().active_wait(Instant::now()), None);
+    }
+
+    #[test]
+    fn a_check_wait_reports_the_last_value() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        let evaluation = begin_state_wait(&mut queue, start);
+        let first = queue.active_wait(start).expect("the wait is active");
+        assert_eq!(first.command, "wait_until");
+        assert_eq!(first.check.as_deref(), Some("state"));
+        assert_eq!(first.wanted.as_deref(), Some("state == \"Playing\""));
+        assert_eq!(first.seconds_left, Some(5.0));
+        assert_eq!(first.last_value, None);
+
+        queue.record_check_evaluation(
+            evaluation.generation,
+            failed_result(Some(Value::from("NameEntry")), "no"),
+        );
+        let _ = queue.poll_check_wait(start);
+        let later = queue
+            .active_wait(start + Duration::from_secs(2))
+            .expect("the wait is active");
+        assert_eq!(later.last_value, Some(Value::from("NameEntry")));
+        assert_eq!(later.last_error, None);
+        assert_eq!(later.seconds_left, Some(3.0));
+    }
+
+    #[test]
+    fn a_check_wait_reports_the_last_error() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        let evaluation = begin_state_wait(&mut queue, start);
+        queue.record_check_evaluation(evaluation.generation, failed_result(None, "bad"));
+        let _ = queue.poll_check_wait(start);
+        let wait = queue.active_wait(start).expect("the wait is active");
+        assert_eq!(wait.last_error.as_deref(), Some("bad"));
+        assert_eq!(wait.last_value, None);
+    }
+
+    #[test]
+    fn seconds_left_stops_at_zero_after_the_deadline() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        begin_state_wait(&mut queue, start);
+        let wait = queue
+            .active_wait(start + Duration::from_secs(60))
+            .expect("the wait is active until it is polled");
+        assert_eq!(wait.seconds_left, Some(0.0));
+    }
+
+    #[test]
+    fn a_timed_wait_reports_the_seconds_left() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        assert!(queue.begin_timed_wait(start, 2.0));
+        let wait = queue.active_wait(start).expect("the wait is active");
+        assert_eq!(wait.command, "wait_seconds");
+        assert_eq!(wait.seconds_left, Some(2.0));
+        assert_eq!(wait.frames_left, None);
+        assert_eq!(wait.check, None);
+    }
+
+    #[test]
+    fn a_drawn_wait_reports_the_seconds_left() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        queue.begin_drawn_wait(start, 10.0, SETTLED_RENDER_FRAMES, 0);
+        let wait = queue.active_wait(start).expect("the wait is active");
+        assert_eq!(wait.command, "wait_until_drawn");
+        assert_eq!(wait.seconds_left, Some(10.0));
+    }
+
+    #[test]
+    fn a_frame_wait_reports_the_frames_left() {
+        let mut queue = DriverQueue::default();
+        assert!(queue.begin_frame_wait(4));
+        let wait = queue
+            .active_wait(Instant::now())
+            .expect("the wait is active");
+        assert_eq!(wait.command, "wait_frames");
+        assert_eq!(wait.frames_left, Some(3));
+        assert_eq!(wait.seconds_left, None);
+    }
+
+    #[test]
+    fn a_quit_screenshot_wait_reports_the_seconds_left() {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        queue.begin_quit_wait(start);
+        let wait = queue.active_wait(start).expect("the wait is active");
+        assert_eq!(wait.command, "quit");
+        assert_eq!(wait.seconds_left, Some(5.0));
+    }
+
+    #[test]
+    fn the_status_serializes_the_wait_without_its_empty_fields() {
+        let mut status = crate::status::DriverStatus::default();
+        let idle = serde_json::to_value(&status).expect("the status serializes");
+        assert_eq!(idle["waiting"], Value::Null);
+
+        let mut queue = DriverQueue::default();
+        assert!(queue.begin_frame_wait(2));
+        status.synchronize_with_queue(&queue);
+        let waiting = serde_json::to_value(&status).expect("the status serializes");
+        assert_eq!(
+            waiting["waiting"],
+            serde_json::json!({ "command": "wait_frames", "frames_left": 1 })
+        );
     }
 }

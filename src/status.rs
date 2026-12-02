@@ -12,6 +12,7 @@ use bevy::{
     prelude::{Resource, World},
 };
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::{
     checks::CheckResult,
@@ -66,6 +67,36 @@ pub struct HeldTouch {
     pub position: [f32; 2],
 }
 
+/// The wait the executor is serving, so a reader can tell a long wait from a stuck one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ActiveWait {
+    /// The waiting command: `wait_until`, `wait_seconds`, `wait_until_drawn`, `wait_frames`, or
+    /// `quit` (which waits for pending screenshots).
+    pub command: String,
+    /// The command as written, when the driver knows where it came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `wait_until` only: the name of the check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// `wait_until` only: the check and what it must return, such as `GameState == Playing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<String>,
+    /// Seconds until the deadline, or 0 once it has passed. Absent for `wait_frames`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds_left: Option<f32>,
+    /// `wait_frames` only: frames still to skip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_left: Option<u32>,
+    /// `wait_until` only: the latest value that did not satisfy the comparison.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_value: Option<Value>,
+    /// `wait_until` only: the latest error, when the last evaluation failed instead of returning
+    /// a value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// What the driver has done and what it is still doing.
 #[derive(Resource, Debug, Default, Serialize)]
 pub struct DriverStatus {
@@ -73,6 +104,9 @@ pub struct DriverStatus {
     pub frame_count: u64,
     /// Steps still waiting in the queue.
     pub queue_length: usize,
+    /// The wait that holds the queue back, or null when nothing waits. Refreshed whenever
+    /// `drive/status` is read.
+    pub waiting: Option<ActiveWait>,
     /// True when the queue is empty, no wait is active, and no screenshot is pending.
     pub idle: bool,
     /// Driver cursor in logical pixels, once it has moved.
@@ -569,6 +603,10 @@ impl DriverStatus {
     pub fn synchronize_with_queue(&mut self, queue: &DriverQueue) {
         self.queue_length = queue.step_count();
         self.idle = queue.is_idle() && self.pending_screenshots.is_empty();
+        self.waiting = queue.active_wait(Instant::now()).map(|mut wait| {
+            wait.text = self.active_origin().map(|origin| origin.text.clone());
+            wait
+        });
     }
 
     /// Logs an error and keeps it in [`DriverStatus::errors`], dropping the oldest past 50.
