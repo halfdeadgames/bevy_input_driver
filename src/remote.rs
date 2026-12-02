@@ -1,4 +1,4 @@
-//! BRP methods: `drive/send`, `drive/status`, `drive/clear`, and `drive/wait`.
+//! BRP methods: `drive/send`, `drive/status`, `drive/clear`, `drive/wait`, and `drive/list`.
 
 use std::{
     collections::HashMap,
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     commands::{DriverCommand, parse_marked_command_value},
+    discovery::list_method,
     plugin::DriverIdle,
     real_input::RealInputBlocking,
     status::DriverStatus,
@@ -34,6 +35,9 @@ pub const CLEAR_METHOD: &str = "drive/clear";
 /// is idle when no ids are given. It sends one reply, unless the method name is called with
 /// `+watch`.
 pub const WAIT_METHOD: &str = "drive/wait";
+
+/// BRP method that lists the checks, targets, states, and named entities the game offers.
+pub const LIST_METHOD: &str = "drive/list";
 
 /// One-shot system id of a game-provided BRP method.
 pub type RemoteMethodSystem = SystemId<In<Option<Value>>, BrpResult>;
@@ -134,7 +138,8 @@ impl Plugin for DriverRemotePlugin {
                 .with_method_main(SEND_METHOD, send_commands_method)
                 .with_method_main(STATUS_METHOD, status_method)
                 .with_method_main(CLEAR_METHOD, clear_method)
-                .with_watching_method_main(WAIT_METHOD, wait_method),
+                .with_watching_method_main(WAIT_METHOD, wait_method)
+                .with_method_main(LIST_METHOD, list_method),
             RemoteHttpPlugin::default().with_port(self.port),
         ));
         drain_pending_remote_methods(app.world_mut());
@@ -150,6 +155,7 @@ pub(crate) fn add_driver_methods_to_game_remote(app: &mut App) {
     let status = app.register_system(status_method);
     let clear = app.register_system(clear_method);
     let wait = app.register_system(wait_method);
+    let list = app.register_system(list_method);
     let mut methods = app.world_mut().resource_mut::<RemoteMethods>();
     methods.insert(SEND_METHOD.to_owned(), RemoteMethodSystemId::Instant(send));
     methods.insert(
@@ -161,6 +167,7 @@ pub(crate) fn add_driver_methods_to_game_remote(app: &mut App) {
         RemoteMethodSystemId::Instant(clear),
     );
     methods.insert(WAIT_METHOD.to_owned(), RemoteMethodSystemId::Watching(wait));
+    methods.insert(LIST_METHOD.to_owned(), RemoteMethodSystemId::Instant(list));
     drain_pending_remote_methods(app.world_mut());
 }
 

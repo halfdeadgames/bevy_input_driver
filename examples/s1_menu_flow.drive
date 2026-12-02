@@ -13,7 +13,7 @@ wait_until exists(name="Enter your hero's name") == true timeout_seconds=5s
 type_text "Aria"
 key_tap Enter
 
-# GameState is registered with add_state_check (see the example).
+# GameState is registered with add_driver_state (see the example).
 wait_until GameState == Playing timeout_seconds=5s
 expect GameState == Playing
 expect hero_name == "Aria"              # a second check, same syntax

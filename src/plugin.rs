@@ -441,6 +441,7 @@ mod tests {
             "drive/status",
             "drive/clear",
             "drive/wait",
+            "drive/list",
             "game/echo",
         ]
         .into_iter()
@@ -456,7 +457,7 @@ mod tests {
             .add_remote_method("game/echo", echo_parameters);
         InputDriverPlugin::default()
             .build_with_arguments(&mut app, &arguments(&["--drive-port", "9000"]));
-        assert_eq!(remote_names(&app).len(), 5);
+        assert_eq!(remote_names(&app).len(), 6);
         assert!(!app.is_plugin_added::<bevy::remote::http::RemoteHttpPlugin>());
         assert_eq!(app.world().resource::<DriverSettings>().port, None);
     }

@@ -15,7 +15,7 @@ use bevy::{
     ui::UiGlobalTransform,
     window::{PrimaryWindow, WindowResolution},
 };
-use bevy_input_driver::{DriverAppExt, DriverSeed, InputDriverPlugin};
+use bevy_input_driver::{DriverAppExt, DriverDescribe, DriverSeed, InputDriverPlugin};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -66,7 +66,7 @@ struct DemoScore {
     points: u32,
 }
 
-/// Read by scripts through `add_state_check`; the P key steps through the variants.
+/// Read by scripts through `add_driver_state`; the P key steps through the variants.
 #[derive(States, Debug, Default, Clone, PartialEq, Eq, Hash)]
 enum DemoState {
     #[default]
@@ -99,10 +99,16 @@ fn main() -> AppExit {
         .add_plugins(InputDriverPlugin::default())
         .add_save_hooks(save_demo_state, load_demo_state)
         .init_state::<DemoState>()
-        .add_state_check::<DemoState>()
-        .add_check("button_is_green", button_is_green)
+        .add_driver_state::<DemoState>()
+        .add_check(
+            "button_is_green",
+            button_is_green.described("Whether the toggle button is green"),
+        )
         .add_check("square_top_left", square_top_left)
-        .add_check("demo_score", demo_score)
+        .add_check(
+            "demo_score",
+            demo_score.described("Score from the DemoScore resource"),
+        )
         .add_check("entity_name", entity_name)
         .add_target("entity_center", entity_center)
         .add_remote_method("demo/typed_text", typed_text_method)

@@ -30,9 +30,14 @@ use serde_json::Value;
 use crate::{
     checks::{bevy_error_message, truncate_message},
     commands::{DriverCommand, DriverTarget, RegionSource},
+    discovery::{
+        Described, DescribedMarker, DriverDescribe, EntryDetails, ListedName, listed_names,
+    },
     entity_names::{EntityNameError, find_matches, named_path, resolve_entity_names},
+    reflect_read::short_type_name,
     status::DriverStatus,
     steps::{DriverQueue, expand_command},
+    text_script::{closest, did_you_mean},
 };
 
 /// One-shot system id of a target that receives the script's arguments and returns a logical
@@ -47,6 +52,8 @@ pub struct DriverTargets {
     systems: BTreeMap<String, TargetSystemId>,
     /// Names whose current target is one of the driver's own, which a game may replace.
     built_in: BTreeSet<String>,
+    /// What `drive/list` shows next to each name.
+    details: BTreeMap<String, EntryDetails>,
 }
 
 impl DriverTargets {
@@ -59,7 +66,18 @@ impl DriverTargets {
     /// [`DriverAppExt::add_target`]: crate::DriverAppExt::add_target
     pub fn insert(&mut self, name: String, system: TargetSystemId) -> Option<TargetSystemId> {
         self.built_in.remove(&name);
+        self.details.remove(&name);
         self.systems.insert(name, system)
+    }
+
+    /// Stores what `drive/list` shows for the target under `name`.
+    pub(crate) fn set_details(&mut self, name: String, details: EntryDetails) {
+        self.details.insert(name, details);
+    }
+
+    /// Every target with its source, input type, and description, sorted by name.
+    pub(crate) fn listed(&self) -> Vec<ListedName> {
+        listed_names(self.systems.keys(), &self.built_in, &self.details)
     }
 
     /// Registers a target of the driver's own, so a game target may replace it later.
@@ -148,11 +166,22 @@ impl fmt::Display for TargetError {
                 "no target named \"{name}\"; registered targets: none (register one with \
                  add_target)"
             ),
-            Self::Unknown { name, registered } => write!(
-                formatter,
-                "no target named \"{name}\"; registered targets: {}",
-                registered.join(", ")
-            ),
+            Self::Unknown { name, registered } => {
+                let suggestion = closest(name, registered.iter().map(String::as_str));
+                match suggestion {
+                    Some(_) => write!(
+                        formatter,
+                        "no target named \"{name}\"{} Registered targets: {}",
+                        did_you_mean(suggestion),
+                        registered.join(", ")
+                    ),
+                    None => write!(
+                        formatter,
+                        "no target named \"{name}\"; registered targets: {}",
+                        registered.join(", ")
+                    ),
+                }
+            }
             Self::EntityName { name, problem } => {
                 write!(formatter, "target \"{name}\": {problem}")
             }
@@ -433,6 +462,47 @@ pub trait IntoDriverTarget<Marker>: Sized + 'static {
 
     /// Wraps the system so it reads the `at` object as JSON.
     fn into_driver_target_system(self) -> Self::System;
+
+    /// The text `drive/list` shows for this target; set with [`DriverDescribe::described`].
+    ///
+    /// [`DriverDescribe::described`]: crate::DriverDescribe::described
+    fn description(&self) -> Option<String> {
+        None
+    }
+
+    /// The short type name of the `In<T>` input, or none when the system takes no input. Shown by
+    /// `drive/list` as a hint only.
+    fn takes(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the system takes an `In` input. Shown by `drive/list` as `takes_arguments`.
+    fn takes_arguments(&self) -> bool {
+        false
+    }
+}
+
+impl<S, Marker> IntoDriverTarget<(DescribedMarker, Marker)> for Described<S>
+where
+    S: IntoDriverTarget<Marker>,
+{
+    type System = S::System;
+
+    fn into_driver_target_system(self) -> Self::System {
+        self.into_inner().into_driver_target_system()
+    }
+
+    fn description(&self) -> Option<String> {
+        Some(self.description_text().to_owned())
+    }
+
+    fn takes(&self) -> Option<String> {
+        self.inner().takes()
+    }
+
+    fn takes_arguments(&self) -> bool {
+        self.inner().takes_arguments()
+    }
 }
 
 impl<F, SystemMarker> IntoDriverTarget<(WithoutArguments, SystemMarker)> for F
@@ -477,6 +547,14 @@ where
         };
         AdapterSystem::new(adapter, system, debug_name)
     }
+
+    fn takes(&self) -> Option<String> {
+        Some(short_type_name::<Arguments>().to_owned())
+    }
+
+    fn takes_arguments(&self) -> bool {
+        true
+    }
 }
 
 /// Stores a game's target under `name` in `world`, creating [`DriverTargets`] if it does not
@@ -498,11 +576,16 @@ pub(crate) fn register_driver_target_in_world<Marker>(
         existing.is_none_or(|built_in| built_in),
         "driver target \"{name}\" is registered twice"
     );
+    let details = EntryDetails::new(
+        target.description(),
+        target.takes(),
+        target.takes_arguments(),
+    );
     let system = target.into_driver_target_system();
     let system_id: TargetSystemId = world.register_system(system);
-    let replaced_system = world
-        .get_resource_or_insert_with(DriverTargets::default)
-        .insert(name.clone(), system_id);
+    let mut targets = world.get_resource_or_insert_with(DriverTargets::default);
+    let replaced_system = targets.insert(name.clone(), system_id);
+    targets.set_details(name.clone(), details);
     if let Some(replaced_system) = replaced_system {
         info!("driver target \"{name}\" from the game replaces the built-in target");
         // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
@@ -523,10 +606,16 @@ fn register_built_in_target_in_world<Marker>(
     if present {
         return;
     }
+    let details = EntryDetails::new(
+        target.description(),
+        target.takes(),
+        target.takes_arguments(),
+    )
+    .without_takes_hint();
     let system_id: TargetSystemId = world.register_system(target.into_driver_target_system());
-    world
-        .get_resource_or_insert_with(DriverTargets::default)
-        .insert_built_in(name.to_owned(), system_id);
+    let mut targets = world.get_resource_or_insert_with(DriverTargets::default);
+    targets.insert_built_in(name.to_owned(), system_id);
+    targets.set_details(name.to_owned(), details);
 }
 
 /// Stores the target under `name`, creating [`DriverTargets`] if it does not exist yet.
@@ -1020,7 +1109,14 @@ pub struct DriverTargetsPlugin;
 impl Plugin for DriverTargetsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DriverTargets>();
-        register_built_in_target_in_world(app.world_mut(), NAME_TARGET, name_target);
+        register_built_in_target_in_world(
+            app.world_mut(),
+            NAME_TARGET,
+            name_target.described(
+                "Where the entity with this Name is on screen. Arguments: name, and an optional \
+                 fraction [x, y] from 0 to 1 inside a UI node",
+            ),
+        );
     }
 }
 
@@ -1433,6 +1529,41 @@ mod tests {
         };
         assert_eq!(name, "marker");
         assert!(problem.contains("parameter validation"), "{problem}");
+    }
+
+    #[test]
+    fn an_unknown_target_close_to_a_registered_one_suggests_it() {
+        let mut app = driver_app();
+        let target = target_named("cel", serde_json::json!({}));
+        let problem = resolve_target(app.world_mut(), &target).expect_err("no such target");
+        assert_eq!(
+            problem.to_string(),
+            "no target named \"cel\"; did you mean \"cell\"? Registered targets: broken, cell"
+        );
+        let far = target_named("zzzzzz", serde_json::json!({}));
+        let message = resolve_target(app.world_mut(), &far)
+            .expect_err("no such target")
+            .to_string();
+        assert!(!message.contains("did you mean"), "{message}");
+    }
+
+    #[test]
+    fn descriptions_and_input_types_are_stored_with_the_target() {
+        let mut world = World::new();
+        register_driver_target_in_world(
+            &mut world,
+            "cell".to_owned(),
+            cell_position.described("A cell"),
+        );
+        register_driver_target_in_world(&mut world, "origin".to_owned(), board_origin);
+        let listed = world.resource::<DriverTargets>().listed();
+        assert_eq!(listed[0].name, "cell");
+        assert_eq!(listed[0].description.as_deref(), Some("A cell"));
+        assert_eq!(listed[0].takes.as_deref(), Some("Cell"));
+        assert!(listed[0].takes_arguments);
+        assert!(!listed[1].takes_arguments);
+        assert_eq!(listed[1].description, None);
+        assert_eq!(listed[1].takes, None);
     }
 
     #[test]

@@ -25,10 +25,12 @@ use serde_json::{Number, Value};
 use crate::{
     comparison::Comparison,
     console,
+    discovery::{Described, DescribedMarker, EntryDetails, ListedName, listed_names},
     entity_names::{EntityNameError, resolve_entity_names},
-    reflect_read::register_reflect_checks,
+    reflect_read::{register_reflect_checks, short_type_name},
     status::DriverStatus,
     steps::{CheckEvaluation, DriverQueue},
+    text_script::{closest, did_you_mean},
 };
 
 /// One-shot system id of a check that receives the script's `arguments` and returns what it read.
@@ -42,6 +44,8 @@ pub struct DriverChecks {
     systems: BTreeMap<String, CheckSystemId>,
     /// Names whose current check is one of the driver's own, which a game may replace.
     built_in: BTreeSet<String>,
+    /// What `drive/list` shows next to each name.
+    details: BTreeMap<String, EntryDetails>,
 }
 
 impl DriverChecks {
@@ -54,7 +58,25 @@ impl DriverChecks {
     /// [`DriverAppExt::add_check`]: crate::DriverAppExt::add_check
     pub fn insert(&mut self, name: String, system: CheckSystemId) -> Option<CheckSystemId> {
         self.built_in.remove(&name);
+        self.details.remove(&name);
         self.systems.insert(name, system)
+    }
+
+    /// Stores what `drive/list` shows for the check under `name`.
+    pub(crate) fn set_details(&mut self, name: String, details: EntryDetails) {
+        self.details.insert(name, details);
+    }
+
+    /// Marks the check under `name` as the one a registered `States` type provides.
+    pub(crate) fn mark_state(&mut self, name: &str) {
+        if let Some(details) = self.details.get_mut(name) {
+            details.from_state = true;
+        }
+    }
+
+    /// Every check with its source, input type, and description, sorted by name.
+    pub(crate) fn listed(&self) -> Vec<ListedName> {
+        listed_names(self.systems.keys(), &self.built_in, &self.details)
     }
 
     /// Registers a check of the driver's own, so a game check may replace it later.
@@ -151,11 +173,22 @@ impl fmt::Display for CheckError {
                 "no check named \"{name}\"; registered checks: none (register one with \
                  add_check)"
             ),
-            Self::Unknown { name, registered } => write!(
-                formatter,
-                "no check named \"{name}\"; registered checks: {}",
-                registered.join(", ")
-            ),
+            Self::Unknown { name, registered } => {
+                let suggestion = closest(name, registered.iter().map(String::as_str));
+                match suggestion {
+                    Some(_) => write!(
+                        formatter,
+                        "no check named \"{name}\"{} Registered checks: {}",
+                        did_you_mean(suggestion),
+                        registered.join(", ")
+                    ),
+                    None => write!(
+                        formatter,
+                        "no check named \"{name}\"; registered checks: {}",
+                        registered.join(", ")
+                    ),
+                }
+            }
             Self::EntityName(problem) => write!(formatter, "{problem}"),
             Self::CannotRun(problem) => write!(formatter, "cannot run check: {problem}"),
             Self::Failed(problem) => write!(formatter, "{problem}"),
@@ -515,6 +548,47 @@ pub trait IntoDriverCheck<Marker>: Sized + 'static {
     /// Wraps the system so it reads the script's arguments as JSON and returns JSON, using
     /// `name` in failure messages.
     fn into_driver_check_system(self, name: &str) -> Self::System;
+
+    /// The text `drive/list` shows for this check; set with [`DriverDescribe::described`].
+    ///
+    /// [`DriverDescribe::described`]: crate::DriverDescribe::described
+    fn description(&self) -> Option<String> {
+        None
+    }
+
+    /// The short type name of the `In<T>` input, or none when the system takes no input. Shown by
+    /// `drive/list` as a hint only.
+    fn takes(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the system takes an `In` input. Shown by `drive/list` as `takes_arguments`.
+    fn takes_arguments(&self) -> bool {
+        false
+    }
+}
+
+impl<S, Marker> IntoDriverCheck<(DescribedMarker, Marker)> for Described<S>
+where
+    S: IntoDriverCheck<Marker>,
+{
+    type System = S::System;
+
+    fn into_driver_check_system(self, name: &str) -> Self::System {
+        self.into_inner().into_driver_check_system(name)
+    }
+
+    fn description(&self) -> Option<String> {
+        Some(self.description_text().to_owned())
+    }
+
+    fn takes(&self) -> Option<String> {
+        self.inner().takes()
+    }
+
+    fn takes_arguments(&self) -> bool {
+        self.inner().takes_arguments()
+    }
 }
 
 impl<F, SystemMarker, OutputMarker> IntoDriverCheck<(WithoutArguments, SystemMarker, OutputMarker)>
@@ -570,6 +644,14 @@ where
         };
         AdapterSystem::new(adapter, system, debug_name)
     }
+
+    fn takes(&self) -> Option<String> {
+        Some(short_type_name::<Arguments>().to_owned())
+    }
+
+    fn takes_arguments(&self) -> bool {
+        true
+    }
 }
 
 /// Stores a game's check under `name` in `world`, creating [`DriverChecks`] if it does not exist
@@ -591,11 +673,12 @@ pub(crate) fn register_driver_check_in_world<Marker>(
         existing.is_none_or(|(_, built_in)| built_in),
         "driver check \"{name}\" is registered twice"
     );
+    let details = EntryDetails::new(check.description(), check.takes(), check.takes_arguments());
     let system = check.into_driver_check_system(&name);
     let system_id: CheckSystemId = world.register_system(system);
-    let replaced_system = world
-        .get_resource_or_insert_with(DriverChecks::default)
-        .insert(name.clone(), system_id);
+    let mut checks = world.get_resource_or_insert_with(DriverChecks::default);
+    let replaced_system = checks.insert(name.clone(), system_id);
+    checks.set_details(name.clone(), details);
     if let Some(replaced_system) = replaced_system {
         info!("driver check \"{name}\" from the game replaces the built-in check");
         // Already gone only if the game unregistered it itself, which leaves nothing to clean up.
@@ -616,10 +699,36 @@ pub(crate) fn register_built_in_check_in_world<Marker>(
     if present {
         return;
     }
+    let details = EntryDetails::new(check.description(), check.takes(), check.takes_arguments())
+        .without_takes_hint();
     let system_id: CheckSystemId = world.register_system(check.into_driver_check_system(name));
-    world
-        .get_resource_or_insert_with(DriverChecks::default)
-        .insert_built_in(name.to_owned(), system_id);
+    let mut checks = world.get_resource_or_insert_with(DriverChecks::default);
+    checks.insert_built_in(name.to_owned(), system_id);
+    checks.set_details(name.to_owned(), details);
+}
+
+/// Stores a driver built-in check whose system takes `In<Value>` and returns a `Result<Value,
+/// String>`, which [`IntoDriverCheck`] does not accept, unless a check with that name exists
+/// already.
+pub(crate) fn register_built_in_value_check<Marker>(
+    world: &mut World,
+    name: &str,
+    description: &str,
+    system: impl IntoSystem<In<Value>, Result<Value, String>, Marker> + 'static,
+) {
+    let present = world
+        .get_resource::<DriverChecks>()
+        .is_some_and(|checks| checks.get(name).is_some());
+    if present {
+        return;
+    }
+    let system_id: CheckSystemId = world.register_system(system);
+    let mut checks = world.get_resource_or_insert_with(DriverChecks::default);
+    checks.insert_built_in(name.to_owned(), system_id);
+    checks.set_details(
+        name.to_owned(),
+        EntryDetails::new(Some(description.to_owned()), None, true),
+    );
 }
 
 /// Stores the check under `name`, creating [`DriverChecks`] if it does not exist yet.
@@ -1110,6 +1219,25 @@ mod tests {
             .unwrap_or_default();
         assert!(message.contains("registered checks: none"), "{message}");
         assert!(message.contains("add_check"), "{message}");
+    }
+
+    #[test]
+    fn an_unknown_name_close_to_a_registered_one_suggests_it() {
+        let mut world = world_with_checks();
+        let error = run_check(&mut world, "fiv", Value::Null).expect_err("no such check");
+        assert_eq!(
+            error.to_string(),
+            "no check named \"fiv\"; did you mean \"five\"? Registered checks: echo, fail, five"
+        );
+    }
+
+    #[test]
+    fn a_far_unknown_name_gets_no_suggestion() {
+        let mut world = world_with_checks();
+        let message = run_check(&mut world, "zzzzzz", Value::Null)
+            .expect_err("no such check")
+            .to_string();
+        assert!(!message.contains("did you mean"), "{message}");
     }
 
     #[test]

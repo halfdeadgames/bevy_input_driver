@@ -21,7 +21,7 @@ In `main.rs`, add the plugin after `DefaultPlugins`:
 app.add_plugins(bevy_input_driver::InputDriverPlugin::default());
 ```
 
-The plugin is idle by default: it adds no BRP server, no input blocking, and no driver systems except one change check on `DriverSeed` per frame, so a game launched without these flags runs as if the plugin were absent. Activate it with `--drive-script <path>` (run a script), `--drive-port <port>` (serve BRP for live driving; `--drive-port=<port>` also works), or the plugin fields `script_path` and `port`. The flags override the fields. An active driver serves BRP on the `--drive-port` port, or on the `port` field if no flag is given, or on 15702 if neither is set. The port must be from 1 to 65535 (0 asks the system for any free port, which no client could find), and the last `--drive-port` given wins. A bad `--drive-port` value is logged and recorded in `drive/status` under `errors`, and the driver falls back to the field or 15702. `--seed` alone does not activate the driver, and `DriverSeed`, `add_check`, `add_target`, `add_state_check`, `add_save_hooks`, and `add_remote_method` work while idle. When idle, the driver logs one info line that says how to activate it.
+The plugin is idle by default: it adds no BRP server, no input blocking, and no driver systems except one change check on `DriverSeed` per frame, so a game launched without these flags runs as if the plugin were absent. Activate it with `--drive-script <path>` (run a script), `--drive-port <port>` (serve BRP for live driving; `--drive-port=<port>` also works), or the plugin fields `script_path` and `port`. The flags override the fields. An active driver serves BRP on the `--drive-port` port, or on the `port` field if no flag is given, or on 15702 if neither is set. The port must be from 1 to 65535 (0 asks the system for any free port, which no client could find), and the last `--drive-port` given wins. A bad `--drive-port` value is logged and recorded in `drive/status` under `errors`, and the driver falls back to the field or 15702. `--seed` alone does not activate the driver, and `DriverSeed`, `add_check`, `add_target`, `add_driver_state`, `add_save_hooks`, and `add_remote_method` work while idle. When idle, the driver logs one info line that says how to activate it.
 
 To keep your own BRP settings (port, headers, extra transports), add `RemotePlugin` before the driver. The active driver then adds only its `drive/*` methods (and your `add_remote_method` methods) to it, keeps your HTTP port, and warns if `--drive-port` or the `port` field was also given:
 
@@ -92,7 +92,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 
 `wait_until` stops guessing times: it runs a check each frame and continues the script once the check passes.
 
-- The check can be any registered check: one from `add_check`, the `GameState` check that `add_state_check` registers, or a built-in resource or component check. For example `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}` (text form: `wait_until GameState == Playing timeout_seconds=5s`), or `{"command":"wait_until","check":"resource","arguments":{"type":"Volume","path":".0"},"at_least":0.5}`.
+- The check can be any registered check: one from `add_check`, the `GameState` check that `add_driver_state` registers, or a built-in resource or component check. For example `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}` (text form: `wait_until GameState == Playing timeout_seconds=5s`), or `{"command":"wait_until","check":"resource","arguments":{"type":"Volume","path":".0"},"at_least":0.5}`.
 - A bare `wait_until <check>` with no comparison ends on any Ok value, including null. A check that returns null for "not ready" should return an error instead, or the script should use a comparison.
 - `timeout_seconds` is wall-clock time, so pausing game time does not stretch it.
 - An unknown check name fails at once. Any other error (the check returned an error, an `entity_named` marker did not resolve, Bevy could not run it) keeps retrying until the timeout, because it can still come true.
@@ -139,6 +139,28 @@ python tools/drive.py clear
 ```
 
 Start the game with `--drive-port <port>` first, such as `cargo run --example driver_demo -- --drive-port 15702`; a plainly launched game is idle and answers nothing. Use `--port N` before the action for a non-default port. Exit codes: 0 on success, 1 on a timeout or bad input, 2 with a plain message when the game is not reachable at the start, and 3 when the game answers with a BRP error. If the game stops answering while `--wait` or `wait` is polling after it had answered before (for example after a `quit` command), the helper prints `{"game_exited": true}` and exits 0.
+
+### Asking the game what it offers
+
+`drive/list` tells you what the game registered, so you do not have to read its source. It takes no params, or `{"only": "checks"}`, `"targets"`, `"states"`, or `"named_entities"` to get one section. Any other key or value is an error that names the allowed ones. The reply holds these keys:
+
+- `checks` and `targets`: one entry per name, sorted, as `{"name","source","takes_arguments","takes","description"}`. `source` is `built_in`, `game`, or `state`. A game check that replaces a built-in shows `game`. `takes_arguments` is true when the system takes an `In` input; rely on it. `takes` is only a hint: the short type name of the `In<T>` input (`Value` for `In<Value>`), or null. Its text may change, and it cuts generic arguments, so `In<Vec<Cell>>` shows `Vec`. The built-in checks and targets (`resource`, `component`, `exists`, `hovered_entities`, and `name`) report `takes` null with `takes_arguments` true where they take arguments; their description lists the arguments. `description` is null unless the game gave one.
+- `states`: one entry per `add_driver_state` type, as `{"name","current","values"}`. `current` is the `Debug` text of the state (the same text the state check returns), or null while it does not exist. `values` lists the variant names, so a data variant shows as `Level(3)` in `current` but as `Level` in `values`. `values` is null unless the state type has `#[derive(Reflect)]` and is registered in Bevy's type registry.
+- `named_entities`: every entity with a `Name`, disabled ones included, as `{"name","entity","parent","disabled"}`, sorted by name. It holds at most 500 entries; `named_entities_omitted` counts the rest. `named_entities_omitted` always sits next to `named_entities`, even when you ask for `only` `named_entities`.
+
+Every key above is always present, and holds null when there is no value. The sections and the `source` values may grow later, so a client should ignore keys and values it does not know.
+
+A game adds a description with `.described`:
+
+```rust
+use bevy_input_driver::{DriverAppExt, DriverDescribe};
+
+app.add_check("score", score.described("Player score"))
+    .add_target("cell", cell.described("Center of a board cell (column, row)"))
+    .add_check("player_health", player_health); // no description is fine
+```
+
+The helper prints the lists as tables: `python tools/drive.py list`, `python tools/drive.py list checks`, or `python tools/drive.py list entities --json` for the raw reply (`entities` and `named_entities` both work; with a section word, `--json` prints only that section). In the TAKES column the helper shows the `takes` hint, or `yes` when only `takes_arguments` is true.
 
 ## Launch file
 
@@ -388,7 +410,7 @@ Return an error from a check instead of panicking. A panic, such as an `unwrap()
 
 ### Reading states, resources, and components without a check system
 
-`app.add_state_check::<GameState>()` registers a check named after the type's short name (`GameState` for `my_game::GameState`; module path and generic arguments are cut off). It returns the current state as its `Debug` text: a unit variant gives `"Playing"`, a variant with data gives text such as `"Level(3)"`. While `State<GameState>` does not exist (not entered yet, or a sub-state that is off) the check fails with `GameState does not exist right now`. The type must be a Bevy `States`; the game's Bevy needs the `bevy_state` feature (on in Bevy's default features) to use `add_state_check`. Calling it again for the same state type does nothing. Two different state types with the same short name share one check name, so registering the second one panics like any other duplicate check name.
+`app.add_driver_state::<GameState>()` registers a check named after the type's short name (`GameState` for `my_game::GameState`; module path and generic arguments are cut off). It returns the current state as its `Debug` text: a unit variant gives `"Playing"`, a variant with data gives text such as `"Level(3)"`. While `State<GameState>` does not exist (not entered yet, or a sub-state that is off) the check fails with `GameState does not exist right now`. The type must be a Bevy `States`; the game's Bevy needs the `bevy_state` feature (on in Bevy's default features) to use `add_driver_state`. It also lists the state in `drive/list`. Calling it again for the same state type does nothing. Two different state types with the same short name share one check name, so registering the second one panics like any other duplicate check name.
 
 ```jsonl
 {"command":"expect","check":"GameState","equals":"Playing"}

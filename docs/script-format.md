@@ -204,7 +204,7 @@ Rules for every table:
 | `wait_until_drawn` | | `timeout_seconds` (default 60, number or duration), `settle_frames` (default 3) | `wait_until_drawn timeout_seconds=30s` | `{"command":"wait_until_drawn","timeout_seconds":30.0}` |
 | `wait_until` | check (bare word or call), then at most one comparison | `timeout_seconds` (default 10, above 0 and at most 3600, number or duration) | `wait_until GameState == Playing timeout_seconds=5s` | `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5.0}` |
 
-`wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_state_check` registers and the built-in resource and component checks. With no comparison it ends when the check returns any Ok value, including null. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors). Like any failure, it stops the script unless `on_failure continue` is in effect, and `quit` exits with code 1.
+`wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_driver_state` registers and the built-in resource and component checks. With no comparison it ends when the check returns any Ok value, including null. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors). Like any failure, it stops the script unless `on_failure continue` is in effect, and `quit` exits with code 1.
 
 While any of these waits, `drive/status` shows it under `waiting`, with the time or frames left and, for `wait_until`, the last value or error.
 
@@ -389,7 +389,7 @@ Every queued command also gets one entry in the `results` list of `drive/status`
 
 The driver offers four ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
 
-- A `States` type registered with `app.add_state_check::<GameState>()` is a check named after the type's short name. It returns the `Debug` text of the current state.
+- A `States` type registered with `app.add_driver_state::<GameState>()` is a check named after the type's short name. It returns the `Debug` text of the current state. The state also shows in the `states` list of `drive/list`, which lists every check, target, state, and named entity the game offers.
 - `resource(type=NAME, path=PATH)` reads a reflected resource. `path` is optional.
 - `component(entity=NAME, type=NAME, path=PATH)` reads a reflected component on the entity with that `Name`. `path` is optional.
 - `exists(name=NAME)` is `true` when one or more entities have exactly that `Name` (case-sensitive), and `false` otherwise. Entities with the `Disabled` component do not count, unlike the `Name` lookup used by `component(entity=...)`, which finds them. A missing or non-string `name`, or any other argument, is a check error.

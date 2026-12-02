@@ -35,7 +35,7 @@ fn main() -> AppExit {
         .add_plugins(InputDriverPlugin::default())
         .init_state::<GameState>()
         .init_resource::<HeroName>()
-        .add_state_check::<GameState>()
+        .add_driver_state::<GameState>()
         .add_check("hero_name", hero_name)
         .add_systems(Startup, spawn_camera)
         .add_systems(OnEnter(GameState::MainMenu), spawn_main_menu)

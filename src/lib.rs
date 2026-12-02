@@ -24,8 +24,10 @@
 //! straight-line distance. Each result lands in
 //! the `checks` list of `drive/status`, every failure also adds an entry to `errors` and counts
 //! in `checks_failed`, and a `quit` exits with code 1 when `checks_failed` is above 0.
-//! [`DriverAppExt::add_state_check`] makes a `States` type readable by its short name, and
+//! [`DriverAppExt::add_driver_state`] makes a `States` type readable by its short name, and
 //! the built-in checks `resource` and `component` read any reflected resource or component.
+//! [`DriverDescribe::described`] adds a description to a check or target, and the `drive/list` BRP
+//! method lists everything the game offers.
 //! [`DriverAppExt::add_remote_method`] adds the game's own BRP methods.
 //!
 //! A script can also point by meaning instead of by pixel. Register a target with
@@ -69,6 +71,7 @@ pub mod clipboard_injection;
 pub mod commands;
 pub mod comparison;
 mod console;
+mod discovery;
 pub mod entity_names;
 pub mod executor;
 pub mod gamepad_injection;
@@ -97,6 +100,7 @@ pub use commands::{
     CommandParseError, DriverCommand, DriverTarget, FailureMode, PointerPosition, RegionSource,
 };
 pub use comparison::{Comparison, ComparisonKeys};
+pub use discovery::{Described, DriverDescribe};
 pub use gamepad_injection::{DriverGamepads, GamepadSlot};
 pub use plugin::InputDriverPlugin;
 pub use real_input::DriverGamepad;

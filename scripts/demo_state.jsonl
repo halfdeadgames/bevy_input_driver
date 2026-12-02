@@ -1,4 +1,4 @@
-// Self-checking test for add_state_check and the built-in resource and component checks. Run
+// Self-checking test for add_driver_state and the built-in resource and component checks. Run
 // from the crate folder:
 //   cargo run --example driver_demo -- --drive-script scripts/demo_state.jsonl --seed 42
 // Expected: every check passes and the process exits with code 0. The demo state starts Idle and

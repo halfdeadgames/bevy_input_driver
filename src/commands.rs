@@ -623,7 +623,7 @@ pub enum DriverCommand {
     },
     /// Wait until a check passes, running it once per frame, or until `timeout_seconds` of
     /// wall-clock time have passed. The check can be any registered check: one added with
-    /// `add_check`, the `GameState` check `add_state_check` registers, or a built-in
+    /// `add_check`, the `GameState` check `add_driver_state` registers, or a built-in
     /// resource or component check. Takes the same `arguments` and comparison keys as `expect`;
     /// with no comparison key, the wait ends once the check returns any Ok value, including null.
     /// An unknown check name fails at once; any other error keeps retrying until the timeout. A

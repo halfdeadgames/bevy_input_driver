@@ -7,7 +7,7 @@ use bevy::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::checks::register_built_in_check_in_world;
+use crate::{checks::register_built_in_check_in_world, discovery::DriverDescribe};
 
 const CHECK_NAME: &str = "hovered_entities";
 
@@ -23,7 +23,14 @@ pub struct DriverHoverCheckPlugin;
 
 impl Plugin for DriverHoverCheckPlugin {
     fn build(&self, app: &mut App) {
-        register_built_in_check_in_world(app.world_mut(), CHECK_NAME, hovered_entities);
+        register_built_in_check_in_world(
+            app.world_mut(),
+            CHECK_NAME,
+            hovered_entities.described(
+                "Entities a picking pointer hovers. Arguments: none for the mouse, or pointer \
+                 \"touch\" with an id",
+            ),
+        );
     }
 }
 

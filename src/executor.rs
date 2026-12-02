@@ -825,7 +825,7 @@ mod tests {
         let message = status.checks[0].message.clone().unwrap_or_default();
         assert!(
             message.starts_with(
-                r#"wait_until stat == "Playing": no check named "stat"; registered checks: "#
+                r#"wait_until stat == "Playing": no check named "stat"; did you mean "state"? Registered checks: "#
             ),
             "{message}"
         );

@@ -12,6 +12,17 @@ import urllib.request
 EXIT_TIMEOUT = 1
 EXIT_UNREACHABLE = 2
 EXIT_BRP_ERROR = 3
+# The `list` subcommand's section words and the keys of the drive/list reply they map to.
+LIST_SECTIONS = {
+    "checks": "checks",
+    "targets": "targets",
+    "states": "states",
+    "entities": "named_entities",
+}
+# Other spellings of a section word.
+LIST_ALIASES = {
+    "named_entities": "entities",
+}
 
 
 class DriverUnreachable(Exception):
@@ -272,6 +283,21 @@ def build_parser():
     commands.add_parser("status", help="print driver status")
     commands.add_parser("clear", help="empty the queue and release held input")
 
+    listing = commands.add_parser(
+        "list", help="list the checks, targets, states, and named entities the game offers"
+    )
+    listing.add_argument(
+        "section",
+        nargs="?",
+        choices=sorted(set(LIST_SECTIONS) | set(LIST_ALIASES)),
+        help="show only this section (default: all); entities and named_entities are the same",
+    )
+    listing.add_argument(
+        "--json",
+        action="store_true",
+        help="print the raw reply; with a section word, only that section",
+    )
+
     wait = commands.add_parser("wait", help="wait until the driver is idle (drive/wait)")
     wait.add_argument("--timeout", type=float, default=30.0)
     return parser
@@ -297,6 +323,79 @@ def collect_send_commands(raw_arguments):
     return commands
 
 
+def format_table(header, rows):
+    """Returns the header and rows as left-aligned text lines with two spaces between columns."""
+    table = [header] + rows
+    widths = [max(len(row[column]) for row in table) for column in range(len(header))]
+    return [
+        "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+        for row in table
+    ]
+
+
+def dash_if_empty(value):
+    """Shows a null (or empty) value as a dash."""
+    return "-" if value is None or value == "" else str(value)
+
+
+def print_list_section(name, reply):
+    """Prints one section of a drive/list reply as a table."""
+    entries = reply.get(LIST_SECTIONS[name], [])
+    if name in ("checks", "targets"):
+        header = ["NAME", "FROM", "TAKES", "DESCRIPTION"]
+        rows = [
+            [
+                entry["name"],
+                entry["source"].replace("_", " "),
+                entry.get("takes") or ("yes" if entry.get("takes_arguments") else "-"),
+                dash_if_empty(entry.get("description")),
+            ]
+            for entry in entries
+        ]
+    elif name == "states":
+        header = ["NAME", "CURRENT", "VALUES"]
+        rows = [
+            [
+                entry["name"],
+                dash_if_empty(entry.get("current")),
+                dash_if_empty(", ".join(entry["values"]) if entry.get("values") else None),
+            ]
+            for entry in entries
+        ]
+    else:
+        header = ["NAME", "ENTITY", "PARENT", "DISABLED"]
+        rows = [
+            [
+                entry["name"],
+                str(entry["entity"]),
+                dash_if_empty(entry.get("parent")),
+                "yes" if entry.get("disabled") else "no",
+            ]
+            for entry in entries
+        ]
+    print("\n".join(format_table(header, rows)))
+    omitted = reply.get("named_entities_omitted", 0)
+    if name == "entities" and omitted > 0:
+        print(f"{omitted} more not shown")
+
+
+def list_offerings(arguments):
+    """Calls drive/list and prints the reply as tables, or as raw JSON with --json."""
+    section = LIST_ALIASES.get(arguments.section, arguments.section)
+    parameters = {"only": LIST_SECTIONS[section]} if section else None
+    reply = call(arguments.port, "drive/list", parameters)
+    if arguments.json:
+        print(json.dumps(reply, indent=2))
+        return
+    names = [section] if section else list(LIST_SECTIONS)
+    for position, name in enumerate(names):
+        if position > 0:
+            print()
+        if len(names) > 1:
+            print(name.upper())
+        print_list_section(name, reply)
+
+
 def run(arguments):
     """Runs the chosen action."""
     if arguments.action == "send":
@@ -308,6 +407,8 @@ def run(arguments):
         print(json.dumps(call(arguments.port, "drive/status"), indent=2))
     elif arguments.action == "clear":
         print(json.dumps(call(arguments.port, "drive/clear"), indent=2))
+    elif arguments.action == "list":
+        list_offerings(arguments)
     elif arguments.action == "wait":
         finish_wait(arguments)
 

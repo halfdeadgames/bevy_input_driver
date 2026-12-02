@@ -56,7 +56,7 @@ fn main() -> AppExit {
         .init_state::<GameState>()
         .init_resource::<Volume>()
         .register_type::<Volume>()
-        .add_state_check::<GameState>()
+        .add_driver_state::<GameState>()
         .add_systems(Startup, spawn_camera)
         .add_systems(OnEnter(GameState::Menu), spawn_menu)
         .add_systems(OnEnter(GameState::Playing), spawn_playing_text)

@@ -2,7 +2,6 @@
 
 use std::{
     any::TypeId,
-    collections::HashSet,
     fmt::{self, Display},
     marker::PhantomData,
     path::{Path, PathBuf},
@@ -16,8 +15,11 @@ use bevy::{
 use serde_json::Value;
 
 use crate::{
-    checks::{IntoDriverCheck, register_driver_check},
-    reflect_read::{current_state, short_type_name},
+    checks::{
+        DriverChecks, IntoDriverCheck, register_driver_check, register_driver_check_in_world,
+    },
+    discovery::DriverDescribe,
+    reflect_read::{current_state, current_state_text, short_type_name},
     remote::register_remote_method,
     status::DriverStatus,
     targets::{IntoDriverTarget, register_driver_target},
@@ -26,9 +28,20 @@ use crate::{
 /// One-shot system id of a hook that receives the file path from the command.
 pub type StateHandlerId = SystemId<In<PathBuf>, Result<(), String>>;
 
-/// The state types `add_state_check` already registered, so a repeat call is a no-op.
+/// One state type that `add_driver_state` registered.
+pub(crate) struct RegisteredState {
+    /// Used to look the type up in the type registry.
+    pub(crate) type_id: TypeId,
+    /// The short type name, which is also the check name.
+    pub(crate) name: String,
+    /// The `Debug` text of the current state, or none while `State<S>` does not exist.
+    pub(crate) current: fn(&World) -> Option<String>,
+}
+
+/// The state types `add_driver_state` already registered, so a repeat call is a no-op, and what
+/// `drive/list` shows for them.
 #[derive(Resource, Default)]
-struct RegisteredStateChecks(HashSet<TypeId>);
+pub(crate) struct RegisteredStateChecks(pub(crate) Vec<RegisteredState>);
 
 /// Marker for save and load hooks written as one-shot systems that take `In<PathBuf>`.
 #[doc(hidden)]
@@ -281,8 +294,11 @@ pub trait DriverAppExt {
     /// fn player_health(player: Single<&Health, With<Player>>) -> u32 { player.0 }
     /// fn cell_color(In(cell): In<Cell>, grid: Res<Grid>) -> Result<String> { /* ... */ }
     /// app.add_check("player_health", player_health)
-    ///     .add_check("cell_color", cell_color);
+    ///     .add_check("cell_color", cell_color.described("Color name of a board cell"));
     /// ```
+    ///
+    /// [`DriverDescribe::described`] adds a description, which `drive/list` shows next to the
+    /// name.
     ///
     /// A check without `In` fails with "check NAME takes no arguments, got ARGUMENTS" when the
     /// script gives it arguments other than `null`, nothing, or `{}`. Arguments that do not
@@ -306,6 +322,7 @@ pub trait DriverAppExt {
     ///
     /// [`InputDriverPlugin`]: crate::InputDriverPlugin
     /// [`IntoDriverCheck`]: crate::checks::IntoDriverCheck
+    /// [`DriverDescribe::described`]: crate::DriverDescribe::described
     fn add_check<Marker>(
         &mut self,
         name: impl Into<String>,
@@ -314,10 +331,10 @@ pub trait DriverAppExt {
 
     /// Registers a check named after the short name of the `States` type `S` (`GameState` for
     /// `my_game::GameState`) that returns the current state as its `Debug` text, so no check
-    /// system is needed:
+    /// system is needed. It also makes the state appear in the `states` list of `drive/list`.
     ///
     /// ```ignore
-    /// app.add_state_check::<GameState>();
+    /// app.add_driver_state::<GameState>();
     /// // script: {"command":"expect","check":"GameState","equals":"Playing"}
     /// ```
     ///
@@ -334,7 +351,7 @@ pub trait DriverAppExt {
     ///
     /// Panics when a check with the state's short name is already registered by the game, unless
     /// that check came from this method for the same `S`.
-    fn add_state_check<S: States>(&mut self) -> &mut Self;
+    fn add_driver_state<S: States>(&mut self) -> &mut Self;
 
     /// Registers a target that `click`, `mouse_move`, `touch`, `drag`, and `touch_drag` can aim
     /// at by `name`, such as `{"command":"click","at":{"target":"cell","column":3,"row":5}}`.
@@ -346,8 +363,11 @@ pub trait DriverAppExt {
     ///
     /// ```ignore
     /// fn cell(In(cell): In<Cell>, grid: Res<Grid>) -> Result<Vec2> { /* ... */ }
-    /// app.add_target("cell", cell);
+    /// app.add_target("cell", cell.described("Center of a board cell (column, row)"));
     /// ```
+    ///
+    /// [`DriverDescribe::described`] adds a description, which `drive/list` shows next to the
+    /// name.
     ///
     /// A target without `In` fails with `target "NAME" takes no arguments, got ARGUMENTS` when
     /// `at` has keys other than `target`. It runs right before its command's input is sent, so
@@ -364,6 +384,7 @@ pub trait DriverAppExt {
     ///
     /// [`InputDriverPlugin`]: crate::InputDriverPlugin
     /// [`IntoDriverTarget`]: crate::targets::IntoDriverTarget
+    /// [`DriverDescribe::described`]: crate::DriverDescribe::described
     fn add_target<Marker>(
         &mut self,
         name: impl Into<String>,
@@ -392,6 +413,29 @@ pub trait DriverAppExt {
     ) -> &mut Self;
 }
 
+/// Registers the check named after `S` and records `S` for `drive/list`. A repeat call for the
+/// same type does nothing.
+///
+/// # Panics
+///
+/// Panics when the game already registered a check with the state's short name.
+pub(crate) fn register_driver_state_in_world<S: States>(world: &mut World) {
+    let type_id = TypeId::of::<S>();
+    let mut registered = world.get_resource_or_insert_with(RegisteredStateChecks::default);
+    if registered.0.iter().any(|state| state.type_id == type_id) {
+        return;
+    }
+    let name = short_type_name::<S>().to_owned();
+    registered.0.push(RegisteredState {
+        type_id,
+        name: name.clone(),
+        current: current_state_text::<S>,
+    });
+    let described = current_state::<S>.described(format!("current {name}"));
+    register_driver_check_in_world(world, name.clone(), described);
+    world.resource_mut::<DriverChecks>().mark_state(&name);
+}
+
 impl DriverAppExt for App {
     fn add_check<Marker>(
         &mut self,
@@ -402,15 +446,8 @@ impl DriverAppExt for App {
         self
     }
 
-    fn add_state_check<S: States>(&mut self) -> &mut Self {
-        let newly_registered = self
-            .world_mut()
-            .get_resource_or_insert_with(RegisteredStateChecks::default)
-            .0
-            .insert(TypeId::of::<S>());
-        if newly_registered {
-            register_driver_check(self, short_type_name::<S>().to_owned(), current_state::<S>);
-        }
+    fn add_driver_state<S: States>(&mut self) -> &mut Self {
+        register_driver_state_in_world::<S>(self.world_mut());
         self
     }
 
@@ -480,7 +517,7 @@ mod tests {
     #[test]
     fn a_state_check_returns_the_debug_text_of_the_current_state() {
         let mut app = App::new();
-        app.add_state_check::<Phase>();
+        app.add_driver_state::<Phase>();
         app.insert_resource(State::new(Phase::Menu));
         assert_eq!(
             run_check(app.world_mut(), "Phase", Value::Null),
@@ -506,7 +543,7 @@ mod tests {
     #[test]
     fn registering_a_state_check_twice_for_the_same_type_does_nothing() {
         let mut app = App::new();
-        app.add_state_check::<Phase>().add_state_check::<Phase>();
+        app.add_driver_state::<Phase>().add_driver_state::<Phase>();
         assert_eq!(
             app.world().resource::<DriverChecks>().names(),
             vec!["Phase".to_owned()]
@@ -517,8 +554,8 @@ mod tests {
     #[should_panic(expected = "driver check \"Phase\" is registered twice")]
     fn two_state_types_with_the_same_short_name_panic() {
         let mut app = App::new();
-        app.add_state_check::<Phase>()
-            .add_state_check::<other_module::Phase>();
+        app.add_driver_state::<Phase>()
+            .add_driver_state::<other_module::Phase>();
     }
 
     #[test]
@@ -533,7 +570,7 @@ mod tests {
     #[test]
     fn a_state_check_fails_while_the_state_does_not_exist() {
         let mut app = App::new();
-        app.add_state_check::<Phase>();
+        app.add_driver_state::<Phase>();
         assert_eq!(
             run_check(app.world_mut(), "Phase", Value::Null),
             Err(CheckError::Failed(
