@@ -1,0 +1,15 @@
+# on_failure continue_expects for examples/driver_demo.rs, failing case. Run from the crate folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_continue_expects_fail.drive --seed 42
+# expected exit code: 1
+# Expected: both failing expects (lines 9 and 10) are reported and the run goes on, the click on a
+# name that does not exist (line 12) fails and stops the run, the commands after it are skipped
+# (see `results` and `commands_skipped` in drive/status), and the process exits with code 1.
+wait_until_drawn
+on_failure continue_expects
+expect button_is_green == false
+expect button_is_green == true      # fails, the run goes on
+expect square_top_left == [0, 0]    # fails, the run goes on
+expect button_is_green == false
+click "Nothing Like This"           # fails: an action, so the run stops here
+expect button_is_green == false     # skipped
+quit                                # skipped

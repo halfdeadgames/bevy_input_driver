@@ -248,6 +248,8 @@ A screenshot `region` can be:
 
 A non-UI entity or a game-registered target only gives a point, so it fails with `region needs a UI node or [x, y, width, height]` and what was found; a failed Name lookup counts in `targets_failed`, so `quit` exits with code 1. Padding is added on every side, then the region is clipped to the window. A clipped region is reported with `clipped: true` in `screenshot_regions` of `drive/status`, next to the final `region` and the saved file's `image` size. `screenshot_regions` keeps the latest 50 entries; `screenshots_saved` keeps every path. A region fully outside the window, a window resized between the request and the capture, or a capture of 1 by 1 pixels or less (a minimized window) records an error and writes no file. Edges round outward to whole pixels after the scale factor is applied. Without the `ui` feature, a Name region fails with a message saying so, and pixel regions still work.
 
+When a `screenshot` command finishes, its result in `drive/status` and `drive/wait` has a `value`: `{"path": "shots/menu.png", "region": {"x": 0, "y": 0, "width": 320, "height": 120}, "clipped": false}`. `path` is the path as given. `region` is the part kept, in logical window pixels after padding and clipping, and is `null` for a full-window screenshot. `clipped` is true when the region was cut to fit the window. The value is worked out when the command runs, before the file is written, from the window size of the last frame, so a resize earlier in the same frame is not reflected. If the capture fails later, the error is recorded in `errors`.
+
 ### Files and IME
 
 | Command | Positional | Optional | Example text | Equivalent JSON |
@@ -274,7 +276,7 @@ A non-UI entity or a game-registered target only gives a point, so it fails with
 | `real_input` | `blocked` | | `real_input true` | `{"command":"real_input","blocked":true}` |
 | `release_all` | | | `release_all` | `{"command":"release_all"}` |
 | `quit` | | | `quit` | `{"command":"quit"}` |
-| `on_failure` | `action` | | `on_failure continue` | `{"command":"on_failure","action":"continue"}` |
+| `on_failure` | `action` (`stop`, `continue`, or `continue_expects`) | | `on_failure continue` | `{"command":"on_failure","action":"continue"}` |
 | `set_seed` | `seed` | | `set_seed 42` | `{"command":"set_seed","seed":42}` |
 
 #### Stopping on the first failure, and `always`
@@ -287,13 +289,14 @@ A failure is a failed `expect`, a `wait_until` that timed out, a target that cou
 - A launch script then exits with code 1 once those commands are done, even though its `quit` line (or the one added at the end of the script) was skipped. Over BRP a stop drops the queued rest the same way and does not quit, unless a launch script is still queued: a stop that drops or keeps any command from a launch script quits by itself, whoever sent the failing command.
 - Every `quit` first waits until no screenshot is pending, for at most 5 seconds. On the cap it records an error naming the pending paths and exits anyway. A `quit` right after a `screenshot` therefore needs no `wait_frames` before it; existing `wait_frames` lines stay harmless.
 
-`on_failure stop` and `on_failure continue` choose the mode. The command takes effect when it runs, in queue order, and stays until another `on_failure` changes it. Under `continue`, a failure only records its message and counts; every command still runs, and `quit` exits with code 1 if any failure was counted.
+`on_failure stop`, `on_failure continue`, and `on_failure continue_expects` choose the mode. The command takes effect when it runs, in queue order, and stays until another `on_failure` changes it. Under `continue`, a failure only records its message and counts; every command still runs, and `quit` exits with code 1 if any failure was counted. Under `continue_expects`, a failed `expect` or `read` is recorded and counted and the run goes on, so one run reports every wrong value. Any other failed command (a click on a missing target, a timed out `wait_until`, a failed `log`, and so on) stops the run exactly like `stop`: the rest is skipped, and the commands marked `always` still run. A failure stops the run (under `stop` and `continue_expects` alike) only when it is counted against a command. Some errors, such as a missing renderer or a failed input injection, are only recorded in `errors` and stop nothing.
 
 `always` is a marker, not a command. In a `.drive` file it is a word before the command, as in `always screenshot out/after.png`. In JSON it is the top-level key `"always": true` on any command object, as in `{"command":"screenshot","path":"out/after.png","always":true}`; the default is `false`. `always always ...` and a line with only `always` are parse errors.
 
 | Example text | Equivalent JSON |
 | --- | --- |
 | `on_failure stop` | `{"command":"on_failure","action":"stop"}` |
+| `on_failure continue_expects` | `{"command":"on_failure","action":"continue_expects"}` |
 | `always screenshot out/after.png` | `{"command":"screenshot","path":"out/after.png","always":true}` |
 | `always quit` | `{"command":"quit","always":true}` |
 

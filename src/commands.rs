@@ -231,6 +231,9 @@ pub enum FailureMode {
     Stop,
     /// Keep running the queue, so one run reports every failure.
     Continue,
+    /// Keep running after a failed `expect` or `read`, which is recorded as usual. Any other
+    /// failed command stops the queue exactly like `stop`.
+    ContinueExpects,
 }
 
 /// The JSON key that marks a command as running even after a failure.

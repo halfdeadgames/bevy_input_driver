@@ -1,5 +1,9 @@
 """Tests for the launcher parts of tools/drive.py. No game is started. Run: python -I -m unittest discover -s tools -p test_drive.py"""
 
+import argparse
+import contextlib
+import http.client
+import io
 import json
 import os
 import socket
@@ -7,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -141,7 +146,8 @@ class VerdictTests(unittest.TestCase):
 
         self.assertEqual(drive.quit_exit_status(result(0, 0)), 0)
         self.assertEqual(drive.quit_exit_status(result(1, 1)), 1)
-        self.assertEqual(drive.quit_exit_status(result(2, 0)), 2)
+        self.assertEqual(drive.quit_exit_status(result(2, 0)), drive.EXIT_FAILED)
+        self.assertEqual(drive.quit_exit_status(result(101, 1)), drive.EXIT_FAILED)
         self.assertEqual(drive.quit_exit_status(result(None, 1)), 1)
         self.assertEqual(drive.quit_exit_status(result(None, 0)), 0)
         self.assertEqual(drive.quit_exit_status(result(None, None)), 0)
@@ -242,6 +248,503 @@ class GameArgumentTests(unittest.TestCase):
                 "--example", "driver_demo", "--features", "a", "--release",
             ],
         )
+
+
+class ExitCodeTests(unittest.TestCase):
+    def test_constants_follow_the_shared_scheme(self):
+        self.assertEqual(drive.EXIT_TIMEOUT, 1)
+        self.assertEqual(drive.EXIT_FAILED, 1)
+        self.assertEqual(drive.EXIT_UNREACHABLE, 2)
+        self.assertEqual(drive.EXIT_BRP_ERROR, 2)
+
+    def test_wait_reply_mapping(self):
+        ok = {"outcome": "ok"}
+        self.assertEqual(drive.wait_exit_code({"done": True, "results": [ok]}), 0)
+        self.assertEqual(
+            drive.wait_exit_code({"done": True, "results": [ok, {"outcome": "failed"}]}),
+            drive.EXIT_FAILED,
+        )
+        self.assertEqual(
+            drive.wait_exit_code({"done": True, "results": [{"outcome": "skipped"}]}),
+            drive.EXIT_FAILED,
+        )
+        self.assertEqual(
+            drive.wait_exit_code({"done": True, "results": [ok], "missing": [{"id": 9}]}),
+            drive.EXIT_FAILED,
+        )
+        self.assertEqual(drive.wait_exit_code({"done": False, "pending": [3]}), drive.EXIT_TIMEOUT)
+
+    def test_result_lines(self):
+        self.assertEqual(drive.result_line({"outcome": "ok", "text": "click Buy"}), "ok click Buy")
+        self.assertEqual(
+            drive.result_line({"outcome": "failed", "text": "expect a == 1", "message": "got 2"}),
+            "FAIL expect a == 1: got 2",
+        )
+        self.assertEqual(drive.result_line({"outcome": "skipped", "text": "quit"}), "skip quit")
+
+    def test_a_read_is_one_line(self):
+        read = {"outcome": "ok", "text": "read x", "value": 5}
+        self.assertEqual(drive.result_line(read), "ok read x = 5")
+        failed = {"outcome": "failed", "text": "read nope", "message": "no check named nope"}
+        self.assertEqual(drive.result_line(failed), "FAIL read nope: no check named nope")
+        errored = {"outcome": "ok", "text": "read x", "message": "error: not ready"}
+        self.assertEqual(drive.result_line(errored), "ok read x: error: not ready")
+
+    def test_a_state_command_is_one_line(self):
+        saved = {"outcome": "ok", "text": "save_state saves/a.sav"}
+        self.assertEqual(drive.result_line(saved), "ok saved saves/a.sav")
+        loaded = {"outcome": "ok", "text": "load_state saves/a.sav"}
+        self.assertEqual(drive.result_line(loaded), "ok loaded saves/a.sav")
+
+    def test_json_object_has_the_documented_keys(self):
+        reply = {"done": True, "results": [{"outcome": "ok"}]}
+        value = drive.wait_json_object(reply, [4], 0)
+        self.assertEqual(
+            sorted(value),
+            ["done", "ended", "exit_code", "ids", "missing", "ok", "pending", "results"],
+        )
+        self.assertTrue(value["ok"])
+        self.assertEqual(value["ids"], [4])
+
+
+class DurationTests(unittest.TestCase):
+    def test_accepted_forms(self):
+        cases = {"30": 30.0, "1.5": 1.5, "500ms": 0.5, "30s": 30.0, "2m": 120.0, "1.5s": 1.5}
+        for text, seconds in cases.items():
+            self.assertAlmostEqual(drive.parse_duration(text), seconds, msg=text)
+
+    def test_bad_text_names_the_value(self):
+        import argparse
+
+        for text in ["", "abc", "-5", "5h", "1..2s", "ms"]:
+            with self.assertRaises(argparse.ArgumentTypeError) as caught:
+                drive.parse_duration(text)
+            self.assertIn(repr(text), str(caught.exception))
+
+    def test_parser_uses_it(self):
+        arguments = drive.build_parser().parse_args(["wait", "--timeout", "2m"])
+        self.assertEqual(arguments.timeout, 120.0)
+        with self.assertRaises(SystemExit) as caught:
+            drive.build_parser().parse_args(["wait", "--timeout", "soon"])
+        self.assertEqual(caught.exception.code, 2)
+
+
+class RunSummaryTests(unittest.TestCase):
+    ids = [1, 2, 3]
+    source_lines = [7, 8, 9]
+
+    def reply(self, outcomes, done=True, pending=()):
+        results = [
+            {"id": command_id, "text": f"cmd{command_id}", "outcome": outcome, "message": "bad"}
+            for command_id, outcome in zip(self.ids, outcomes)
+        ]
+        return {"done": done, "results": results, "pending": list(pending), "missing": []}
+
+    def summary(self, reply, **keywords):
+        return drive.run_summary(
+            "tests/buy_sword.drive", self.ids, self.source_lines, reply, 600, **keywords
+        )
+
+    def test_passing_run(self):
+        summary = self.summary(self.reply(["ok", "ok", "ok"]))
+        self.assertTrue(summary["ok"])
+        self.assertEqual((summary["passed"], summary["commands"]), (3, 3))
+        self.assertEqual(drive.run_exit_code(summary), 0)
+        self.assertEqual(
+            drive.run_verdict_line(summary, 30), "PASS buy_sword.drive (3 of 3 commands, 0.6 s)"
+        )
+        self.assertEqual(drive.run_result_line(summary["results"][0]), "line 7 ok cmd1")
+
+    def test_failing_run_names_the_first_failure_line(self):
+        summary = self.summary(self.reply(["ok", "failed", "skipped"]))
+        self.assertFalse(summary["ok"])
+        self.assertEqual(drive.run_exit_code(summary), drive.EXIT_FAILED)
+        self.assertEqual(summary["failures"], [{"line": 8, "text": "cmd2", "message": "bad"}])
+        self.assertEqual(drive.run_verdict_line(summary, 30), "FAIL buy_sword.drive line 8: bad")
+        self.assertEqual(
+            [drive.run_result_line(result) for result in summary["results"]],
+            ["line 7 ok cmd1", "line 8 FAIL cmd2: bad", "line 9 skip cmd3"],
+        )
+        self.assertEqual(json.loads(json.dumps(summary))["results"][1]["line"], 8)
+
+    def test_timeout_names_the_pending_lines(self):
+        reply = self.reply(["ok"], done=False, pending=[2, 3])
+        summary = self.summary(reply, ended="timed_out")
+        self.assertEqual(drive.run_exit_code(summary), drive.EXIT_TIMEOUT)
+        self.assertEqual(
+            drive.run_verdict_line(summary, 30),
+            "FAIL buy_sword.drive: timed out after 30 seconds; lines still pending: 8, 9",
+        )
+
+    def test_game_exit_uses_its_code(self):
+        passed = self.summary(None, ended="game_exited", exit_code=0)
+        self.assertEqual(drive.run_exit_code(passed), 0)
+        self.assertEqual(passed["unread"], 3)
+        self.assertIn("PASS", drive.run_verdict_line(passed, 30))
+        failed = self.summary(None, ended="game_exited", exit_code=101)
+        self.assertEqual(drive.run_exit_code(failed), drive.EXIT_FAILED)
+        self.assertIn("exited with code 101", drive.run_verdict_line(failed, 30))
+        unknown = self.summary(None, ended="game_exited")
+        self.assertEqual(drive.run_exit_code(unknown), drive.EXIT_FAILED)
+        self.assertIn("without quit", drive.run_verdict_line(unknown, 30))
+
+    def test_error_reply_maps_to_the_file_line(self):
+        line, message = drive.split_script_error("command 1: unknown check", [7, 8, 9])
+        self.assertEqual((line, message), (8, "unknown check"))
+        self.assertEqual(drive.split_script_error("odd", [7]), (None, "odd"))
+
+
+class LaunchHelperTests(unittest.TestCase):
+    def test_port_in_use_names_the_pid(self):
+        self.assertEqual(
+            drive.port_in_use_message(15702, {"pid": 9120}),
+            "port 15702 is already used by pid 9120 (a game with the driver); run drive.py quit "
+            "--port 15702 first, or pick another port",
+        )
+        self.assertEqual(
+            drive.port_in_use_message(15702, None),
+            "port 15702 is already in use by another program; pick another port",
+        )
+
+    def test_check_port_free(self):
+        drive.check_port_free(5000, accepts=lambda port: False)
+        with self.assertRaises(drive.LaunchError) as caught:
+            drive.check_port_free(5000, accepts=lambda port: True, status_of=lambda port: None)
+        self.assertEqual(caught.exception.code, "port_in_use")
+
+    def test_launch_error_default_code(self):
+        self.assertEqual(drive.LaunchError("x").code, "not_ready")
+        self.assertEqual(drive.PortNeverOpened("x").code, "not_ready")
+
+
+class SessionPathTests(unittest.TestCase):
+    def test_precedence_of_option_environment_and_default(self):
+        environment = {drive.SESSION_ENVIRONMENT_VARIABLE: "/env/session.json"}
+        self.assertEqual(
+            drive.resolve_session_path("/opt/session.json", environment), Path("/opt/session.json")
+        )
+        self.assertEqual(drive.resolve_session_path(None, environment), Path("/env/session.json"))
+        self.assertEqual(drive.resolve_session_path(None, {}), drive.SESSION_PATH)
+        self.assertEqual(
+            drive.resolve_session_path(None, {drive.SESSION_ENVIRONMENT_VARIABLE: ""}),
+            drive.SESSION_PATH,
+        )
+
+    def test_log_sits_beside_the_session(self):
+        self.assertEqual(
+            drive.log_path_beside(Path("/work/.drive/session.json")), Path("/work/.drive/game.log")
+        )
+
+    def test_explicit_port_beats_the_session_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "session.json"
+            drive.write_session(drive.session_record(10, 5000, None, "g", [], "l", "c"), path)
+            self.assertEqual(drive.resolve_port(4242, path), 4242)
+            port = drive.resolve_port(
+                None, path, alive=lambda pid: True, status_of=lambda port: {"pid": 10}
+            )
+            self.assertEqual(port, 5000)
+
+    def test_unreachable_hint_names_the_path(self):
+        hint = drive.unreachable_hint(None, False, "/w", Path("/x/session.json"))
+        self.assertIn("/x/session.json", hint)
+
+    def test_global_option_and_split(self):
+        arguments = drive.build_parser().parse_args(["--session", "/x/s.json", "status"])
+        self.assertEqual(arguments.session, "/x/s.json")
+        self.assertEqual(
+            drive.split_extra_arguments(["--session", "/x/s.json", "launch", "--", "-x"]),
+            (["--session", "/x/s.json", "launch"], ["-x"]),
+        )
+
+
+class QuitMessageTests(unittest.TestCase):
+    def test_dead_game_message(self):
+        self.assertEqual(
+            drive.no_game_message(
+                {"pid": 18244},
+                Path(".drive/session.json"),
+                101,
+                "thread 'main' panicked at src/shop.rs:57",
+            ),
+            "no game is running: pid 18244 (from .drive/session.json) has exited with code 101. "
+            "Last log line: thread 'main' panicked at src/shop.rs:57",
+        )
+
+    def test_dead_game_without_code_or_log(self):
+        self.assertEqual(
+            drive.no_game_message({"pid": 7}, Path(".drive/session.json"), None, ""),
+            "no game is running: pid 7 (from .drive/session.json) has exited.",
+        )
+
+
+def invoke(function, *positional):
+    """Calls function, returning (exit code or None, standard output, standard error)."""
+    output, errors = io.StringIO(), io.StringIO()
+    code = None
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+        try:
+            function(*positional)
+        except SystemExit as stop:
+            code = stop.code
+    return code, output.getvalue(), errors.getvalue()
+
+
+def only_object(test, text):
+    """Asserts that text is exactly one JSON object line and returns it."""
+    lines = text.strip().splitlines()
+    test.assertEqual(len(lines), 1, text)
+    return json.loads(lines[0])
+
+
+class JsonOutputTestCase(unittest.TestCase):
+    def tearDown(self):
+        drive.set_json_output(False)
+
+    def write_file(self, name, content):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / name
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+        return str(path)
+
+    def run_arguments(self, path, as_json=False):
+        return argparse.Namespace(
+            path=path,
+            action="run",
+            json=as_json,
+            timeout=5.0,
+            port=5000,
+            session_path=Path("/nonexistent/session.json"),
+        )
+
+
+class RunRefusalTests(JsonOutputTestCase):
+    def test_empty_file_is_refused_before_sending(self):
+        path = self.write_file("empty.drive", "# only a comment\n\n")
+        sent = []
+        with mock.patch.object(drive, "call_raw", side_effect=lambda *a, **k: sent.append(a)):
+            code, output, _ = invoke(drive.run_script, self.run_arguments(path))
+            self.assertEqual(code, drive.EXIT_NOT_RUN)
+            self.assertEqual(output.strip(), f"{path}: nothing to run (no commands)")
+            code, output, _ = invoke(drive.run_script, self.run_arguments(path, True))
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        self.assertEqual(sent, [])
+        reply = only_object(self, output)
+        self.assertEqual((reply["ok"], reply["error"]), (False, "no_commands"))
+
+    def test_wrong_number_of_ids_is_never_a_pass(self):
+        path = self.write_file("two.drive", "key_tap A\nkey_tap B\n")
+        with mock.patch.object(drive, "call_raw", return_value={"ids": [1]}) as call:
+            code, output, _ = invoke(drive.run_script, self.run_arguments(path))
+            self.assertEqual(call.call_count, 1)
+            self.assertEqual(code, drive.EXIT_NOT_RUN)
+            self.assertIn("the game queued 1 of 2 commands", output)
+            code, output, _ = invoke(drive.run_script, self.run_arguments(path, True))
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        self.assertEqual(only_object(self, output)["error"], "queue_mismatch")
+
+
+class FileProblemTests(JsonOutputTestCase):
+    def test_unreadable_files_exit_2_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cases = {
+                "missing": str(Path(folder) / "nope.drive"),
+                "folder": folder,
+                "bytes": self.write_file("bad.drive", b"\xff\xfe\x00\xff"),
+            }
+            for name, path in cases.items():
+                for action in ("run", "send-file"):
+                    arguments = self.run_arguments(path)
+                    arguments.action = action
+                    code, _, errors = invoke(drive.load_commands, arguments)
+                    self.assertEqual(code, drive.EXIT_NOT_RUN, name)
+                    self.assertIn(path, errors, name)
+
+    def test_bad_jsonl_line_under_run_is_a_rejection_with_its_line(self):
+        path = self.write_file("bad.jsonl", '{"command":"quit"}\nnot json\n')
+        code, output, _ = invoke(drive.load_commands, self.run_arguments(path, True))
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        reply = only_object(self, output)
+        self.assertEqual((reply["error"], reply["line"]), ("script_rejected", 2))
+        code, output, _ = invoke(drive.load_commands, self.run_arguments(path))
+        self.assertIn(f"{path} line 2:", output)
+        self.assertIn("(nothing was run)", output)
+
+    def test_bad_jsonl_line_under_send_file_is_a_bad_file(self):
+        path = self.write_file("bad.jsonl", "not json\n")
+        arguments = self.run_arguments(path, True)
+        arguments.action = "send-file"
+        drive.set_json_output(True)
+        code, output, errors = invoke(drive.load_commands, arguments)
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        self.assertEqual(only_object(self, output)["error"], "bad_file")
+        self.assertIn("line 1", errors)
+
+    def test_reply_that_is_not_json_is_a_bad_reply(self):
+        with mock.patch.object(
+            drive.urllib.request, "urlopen", return_value=io.BytesIO(b"<html>hi</html>")
+        ):
+            with self.assertRaises(drive.DriverBadReply):
+                drive.call_raw(5000, "drive/status")
+        with mock.patch.object(
+            drive.urllib.request, "urlopen", return_value=io.BytesIO(b"[1, 2]")
+        ):
+            with self.assertRaises(drive.DriverBadReply):
+                drive.call_raw(5000, "drive/status")
+
+
+class LostConnectionTests(JsonOutputTestCase):
+    lost = [
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ConnectionResetError("reset"),
+        ConnectionAbortedError("aborted"),
+        http.client.IncompleteRead(b"par"),
+    ]
+    send_reply = b'{"jsonrpc":"2.0","id":1,"result":{"queued":1,"ids":[1]}}'
+
+    def test_a_closed_connection_is_unreachable_not_a_bad_reply(self):
+        for problem in self.lost:
+            with mock.patch.object(drive.urllib.request, "urlopen", side_effect=problem):
+                with self.assertRaises(drive.DriverUnreachable, msg=repr(problem)):
+                    drive.call_raw(5000, "drive/wait")
+
+    def test_send_wait_treats_a_lost_connection_as_the_game_exiting(self):
+        for problem in self.lost:
+            arguments = argparse.Namespace(
+                port=5000,
+                timeout=5.0,
+                json=False,
+                wait=True,
+                session_path=Path("/nonexistent/session.json"),
+            )
+            replies = [io.BytesIO(self.send_reply), problem]
+            with mock.patch.object(drive.urllib.request, "urlopen", side_effect=replies):
+                with mock.patch.object(drive, "exit_code_after_game_ended", return_value=0):
+                    code, output, _ = invoke(drive.send_commands, arguments, ["quit"])
+            self.assertIsNone(code, repr(problem))
+            self.assertEqual(output.strip(), "ok the game exited with code 0")
+
+    def test_run_treats_a_lost_connection_as_the_game_exiting(self):
+        path = self.write_file("quit.drive", "quit\n")
+        for problem in self.lost:
+            for exit_code, expected in ((0, None), (101, drive.EXIT_FAILED)):
+                replies = [io.BytesIO(self.send_reply), problem]
+                with mock.patch.object(drive.urllib.request, "urlopen", side_effect=replies):
+                    with mock.patch.object(
+                        drive, "exit_code_after_game_ended", return_value=exit_code
+                    ):
+                        code, output, _ = invoke(drive.run_script, self.run_arguments(path))
+                self.assertEqual(code, expected, repr(problem))
+                self.assertIn(f"the game exited with code {exit_code}", output)
+
+
+class JsonErrorObjectTests(JsonOutputTestCase):
+    def run_main(self, *argv, problem):
+        with mock.patch.object(sys, "argv", ["drive.py", *argv]):
+            with mock.patch.object(drive, "call_raw", side_effect=problem):
+                return invoke(drive.main)
+
+    def test_each_error_path_prints_one_object_under_json(self):
+        cases = [
+            (drive.DriverUnreachable("cannot reach"), drive.EXIT_UNREACHABLE, "unreachable"),
+            (drive.DriverReplyError({"code": -1, "message": "bad"}), 2, "error_reply"),
+            (drive.DriverTimeout(3), drive.EXIT_TIMEOUT, "timeout"),
+            (drive.DriverBadReply("not json"), drive.EXIT_BRP_ERROR, "bad_reply"),
+        ]
+        for problem, expected_code, error in cases:
+            code, output, errors = self.run_main(
+                "--port", "5000", "send", "key_tap Space", "--json", problem=problem
+            )
+            self.assertEqual(code, expected_code, error)
+            reply = only_object(self, output)
+            self.assertEqual((reply["ok"], reply["error"]), (False, error))
+            self.assertTrue(errors.strip(), error)
+
+    def test_text_mode_prints_nothing_on_standard_output(self):
+        code, output, _ = self.run_main(
+            "--port", "5000", "send", "key_tap Space", problem=drive.DriverUnreachable("x")
+        )
+        self.assertEqual((code, output), (drive.EXIT_UNREACHABLE, ""))
+
+    def test_interrupt_exits_130(self):
+        code, output, _ = self.run_main(
+            "--port", "5000", "send", "x", "--json", problem=KeyboardInterrupt()
+        )
+        self.assertEqual(code, 130)
+        self.assertEqual(only_object(self, output)["error"], "interrupted")
+
+
+class GameExitDuringWaitTests(JsonOutputTestCase):
+    def finish(self, exit_code, as_json):
+        arguments = argparse.Namespace(port=5000, timeout=5.0, json=as_json)
+        with mock.patch.object(drive, "call", side_effect=drive.DriverUnreachable("gone")):
+            with mock.patch.object(drive, "exit_code_after_game_ended", return_value=exit_code):
+                return invoke(
+                    lambda: drive.finish_wait(
+                        arguments, game_was_reachable=True, sent_ids=[1, 2], exit_handle=object()
+                    )
+                )
+
+    def test_code_zero_is_ok(self):
+        code, output, _ = self.finish(0, False)
+        self.assertIsNone(code)
+        self.assertEqual(output.strip(), "ok the game exited with code 0")
+
+    def test_other_code_fails_and_names_it(self):
+        code, output, _ = self.finish(101, False)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(output.strip(), "FAIL the game exited with code 101")
+
+    def test_unreadable_code_fails_with_the_hint(self):
+        code, output, _ = self.finish(None, False)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(output.strip(), "FAIL the game exited before its results were read")
+
+    def test_json_object_has_ended_and_exit_code(self):
+        for exit_code, expected_ok in ((0, True), (3, False), (None, False)):
+            code, output, _ = self.finish(exit_code, True)
+            reply = only_object(self, output)
+            self.assertEqual(reply["ended"], "game_exited")
+            self.assertEqual(reply["exit_code"], exit_code)
+            self.assertEqual(reply["ok"], expected_ok)
+            self.assertNotIn("game_exited", reply.keys() - {"ended"})
+            self.assertEqual(code, None if expected_ok else drive.EXIT_FAILED)
+
+    def test_wait_without_a_prior_answer_still_raises(self):
+        arguments = argparse.Namespace(port=5000, timeout=5.0)
+        with mock.patch.object(drive, "call", side_effect=drive.DriverUnreachable("gone")):
+            with self.assertRaises(drive.DriverUnreachable):
+                drive.finish_wait(arguments)
+
+
+class QuitWithoutSessionTests(JsonOutputTestCase):
+    def arguments(self):
+        return argparse.Namespace(
+            port=5000, session_path=Path("/nonexistent/session.json"), json=True, timeout=1.0
+        )
+
+    def test_json_object_when_the_quit_was_sent(self):
+        with mock.patch.object(drive, "try_status", return_value={"pid": 1}):
+            with mock.patch.object(drive, "send_quit"):
+                code, output, _ = invoke(drive.quit_game, self.arguments())
+        self.assertIsNone(code)
+        reply = only_object(self, output)
+        self.assertEqual(
+            {key: reply[key] for key in ("ok", "sent", "port", "tracked")},
+            {"ok": True, "sent": True, "port": 5000, "tracked": False},
+        )
+        self.assertIn("elapsed_ms", reply)
+
+    def test_json_object_when_nothing_answers(self):
+        with mock.patch.object(drive, "try_status", return_value=None):
+            code, output, _ = invoke(drive.quit_game, self.arguments())
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        reply = only_object(self, output)
+        self.assertEqual((reply["ok"], reply["error"]), (False, "no_game"))
 
 
 if __name__ == "__main__":

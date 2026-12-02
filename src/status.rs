@@ -214,7 +214,8 @@ pub struct DriverStatus {
     /// not run, or the hook returned an error such as a missing file. Never capped, and
     /// `drive/clear` does not reset it, because a `quit` turns any failure into exit code 1.
     pub state_operations_failed: u64,
-    /// The latest 200 command results, oldest first. `drive/clear` adds a `skipped` result, with
+    /// The latest 200 command results, oldest first. A `screenshot` result carries a `value` of
+    /// `{"path", "region", "clipped"}`; see [`crate::screenshot::screenshot_result_value`]. `drive/clear` adds a `skipped` result, with
     /// the message `dropped by drive/clear`, for each command it drops and for the one that was
     /// running.
     pub results: Vec<CommandResult>,
@@ -225,6 +226,9 @@ pub struct DriverStatus {
     /// What a failure does, set by `on_failure`.
     #[serde(skip)]
     pub(crate) failure_mode: FailureMode,
+    /// The primary window's logical size as of the last frame, for the `screenshot` result value.
+    #[serde(skip)]
+    pub(crate) window_logical_size: Option<[f32; 2]>,
     #[serde(skip)]
     pub(crate) active_command: Option<ActiveCommand>,
     #[serde(skip)]
@@ -343,7 +347,7 @@ impl DriverStatus {
         let error = (!result.passed).then(|| {
             let reason = result.message.as_deref().unwrap_or("failed");
             let plain = format!("expect {}: {reason}", result.check);
-            self.note_command_failure(plain, reason)
+            self.note_failure_of_kind(plain, reason, true)
         });
         self.store_check_result(result, error);
     }
@@ -442,7 +446,7 @@ impl DriverStatus {
     /// [`DriverStatus::checks_failed`].
     pub(crate) fn note_read_failure(&mut self, reason: &str) {
         self.reads_failed += 1;
-        let error = self.note_command_failure(format!("read: {reason}"), reason);
+        let error = self.note_failure_of_kind(format!("read: {reason}"), reason, true);
         self.record_error(error);
     }
 
@@ -526,6 +530,14 @@ impl DriverStatus {
         });
     }
 
+    /// Sets the value the running command carries into its result, as a `read` does. The
+    /// `screenshot` command uses it to report its path and region.
+    pub(crate) fn note_command_value(&mut self, value: Value) {
+        if let Some(active) = self.active_command.as_mut() {
+            active.read_value = Some(value);
+        }
+    }
+
     /// Ends the current command, recording it as ok unless a failure was reported against it.
     /// A `read` carries the value it read, or why it has none, into the result.
     pub(crate) fn finish_command(&mut self) {
@@ -577,6 +589,17 @@ impl DriverStatus {
     /// also records its result and, while the failure mode is `stop`, asks the executor to drop
     /// the commands queued after it.
     fn note_command_failure(&mut self, plain: String, reason: &str) -> String {
+        self.note_failure_of_kind(plain, reason, false)
+    }
+
+    // Like `note_command_failure`. `is_expect_or_read` marks a failed `expect` or `read`, which the
+    // failure mode `continue_expects` lets the run survive.
+    fn note_failure_of_kind(
+        &mut self,
+        plain: String,
+        reason: &str,
+        is_expect_or_read: bool,
+    ) -> String {
         let Some(active) = self.active_command.as_mut() else {
             return plain;
         };
@@ -593,7 +616,12 @@ impl DriverStatus {
                 None,
                 elapsed,
             );
-            if self.failure_mode == FailureMode::Stop && self.stop_request.is_none() {
+            let stops = match self.failure_mode {
+                FailureMode::Stop => true,
+                FailureMode::ContinueExpects => !is_expect_or_read,
+                FailureMode::Continue => false,
+            };
+            if stops && self.stop_request.is_none() {
                 self.stop_request = Some(StopRequest {
                     location: origin.location(),
                     from_script: origin.line.is_some(),

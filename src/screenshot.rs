@@ -169,6 +169,55 @@ pub fn plan_crop(
     })
 }
 
+/// What a finished `screenshot` command reports as its result value: `{"path": <path as given>,
+/// "region": {"x", "y", "width", "height"} or null, "clipped": bool}`.
+///
+/// The region is in logical window pixels after padding and clipping, like
+/// [`DriverStatus::screenshot_regions`], and null for a full-window capture. With no window size
+/// (no primary window) the padded rectangle is reported unclipped.
+#[must_use]
+pub fn screenshot_result_value(
+    path: &str,
+    crop: Option<&ScreenshotCrop>,
+    window_size: Option<[f32; 2]>,
+) -> serde_json::Value {
+    let Some(crop) = crop else {
+        return serde_json::json!({"path": path, "region": null, "clipped": false});
+    };
+    let [x, y, width, height] = crop.rectangle;
+    let left = x - crop.padding;
+    let top = y - crop.padding;
+    let right = x + width + crop.padding;
+    let bottom = y + height + crop.padding;
+    let (kept, clipped) = match window_size {
+        Some([window_width, window_height]) => {
+            let kept = [
+                left.max(0.0),
+                top.max(0.0),
+                right.min(window_width),
+                bottom.min(window_height),
+            ];
+            let clipped = left < 0.0 || top < 0.0 || right > window_width || bottom > window_height;
+            if kept[2] <= kept[0] || kept[3] <= kept[1] {
+                ([left, top, right, bottom], true)
+            } else {
+                (kept, clipped)
+            }
+        }
+        None => ([left, top, right, bottom], false),
+    };
+    serde_json::json!({
+        "path": path,
+        "region": {
+            "x": kept[0],
+            "y": kept[1],
+            "width": kept[2] - kept[0],
+            "height": kept[3] - kept[1],
+        },
+        "clipped": clipped,
+    })
+}
+
 /// Queues a primary window capture and records it as pending.
 ///
 /// When the capture arrives, the image is saved to `path` (the format follows the file
@@ -406,6 +455,38 @@ mod tests {
         let minimized = snapshot.mismatch([1, 1]).expect("a 1 by 1 capture");
         assert!(minimized.contains("minimized"), "{minimized}");
         assert!(snapshot.mismatch([0, 0]).is_some());
+    }
+
+    #[test]
+    fn the_result_value_names_the_path_and_the_kept_region() {
+        let full = screenshot_result_value("shot.png", None, Some([200.0, 100.0]));
+        assert_eq!(
+            full,
+            serde_json::json!({"path": "shot.png", "region": null, "clipped": false})
+        );
+        let crop = ScreenshotCrop {
+            rectangle: [10.0, 10.0, 50.0, 20.0],
+            padding: 0.0,
+        };
+        let inside = screenshot_result_value("a.png", Some(&crop), Some([200.0, 100.0]));
+        assert_eq!(
+            inside,
+            serde_json::json!({
+                "path": "a.png",
+                "region": {"x": 10.0, "y": 10.0, "width": 50.0, "height": 20.0},
+                "clipped": false,
+            })
+        );
+        let edge = ScreenshotCrop {
+            rectangle: [180.0, 10.0, 40.0, 20.0],
+            padding: 0.0,
+        };
+        let clipped = screenshot_result_value("b.png", Some(&edge), Some([200.0, 100.0]));
+        assert_eq!(
+            clipped["region"],
+            serde_json::json!({"x": 180.0, "y": 10.0, "width": 20.0, "height": 20.0})
+        );
+        assert_eq!(clipped["clipped"], true);
     }
 
     #[test]

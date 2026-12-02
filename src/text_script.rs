@@ -458,7 +458,7 @@ static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "on_failure",
         example: "on_failure continue",
-        fields: &[required("action", Kind::Text).hinted("stop or continue")],
+        fields: &[required("action", Kind::Text).hinted("stop, continue, or continue_expects")],
         positional: 1,
     },
     CommandSpec {
@@ -1904,6 +1904,11 @@ mod tests {
         assert_eq!(
             parse("on_failure continue"),
             parse_command_text(r#"{"command":"on_failure","action":"continue"}"#)
+                .expect("JSON should parse")
+        );
+        assert_eq!(
+            parse("on_failure continue_expects"),
+            parse_command_text(r#"{"command":"on_failure","action":"continue_expects"}"#)
                 .expect("JSON should parse")
         );
         assert!(parse_text_line("on_failure").is_err());

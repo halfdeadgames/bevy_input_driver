@@ -2,6 +2,7 @@
 """Command line helper for the bevy_input_driver BRP methods (Python 3 standard library only)."""
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -14,12 +15,21 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Exit codes: 0 passed; 1 something ran and failed (a failed or skipped command, a missing id, or
+# a timeout); 2 nothing could run (bad usage, the game unreachable, an error reply, or a launch
+# failure).
 EXIT_TIMEOUT = 1
+EXIT_FAILED = 1
 EXIT_UNREACHABLE = 2
-EXIT_BRP_ERROR = 3
+EXIT_BRP_ERROR = 2
+EXIT_NOT_RUN = 2
+# The shell convention for Ctrl-C.
+EXIT_INTERRUPTED = 130
 DEFAULT_PORT = 15702
 SESSION_PATH = Path(".drive") / "session.json"
 LOG_PATH = Path(".drive") / "game.log"
+# The environment variable that names the session file when --session is not given.
+SESSION_ENVIRONMENT_VARIABLE = "DRIVE_SESSION"
 # Seconds a freshly started game gets to open its port before launch kills it and tries once more.
 PORT_OPEN_SECONDS = 15.0
 WINDOWS = sys.platform == "win32"
@@ -49,21 +59,126 @@ class DriverTimeout(Exception):
         super().__init__(f"no reply from the game within {seconds} seconds")
 
 
+class DriverReplyError(Exception):
+    """Raised when the game answers a request with a JSON-RPC error object."""
+
+    def __init__(self, error):
+        message = error.get("message", "") if isinstance(error, dict) else str(error)
+        super().__init__(str(message))
+        self.error = error
+
+
+class DriverBadReply(ValueError):
+    """Raised when the game's reply is not a JSON-RPC object."""
+
+
+class ScriptFileError(Exception):
+    """Raised when a script file cannot be read or has a bad .jsonl line.
+
+    `line` is the file line of a bad .jsonl line, else None.
+    """
+
+    def __init__(self, path, message, line=None):
+        super().__init__(message)
+        self.path = path
+        self.message = message
+        self.line = line
+
+    def describe(self):
+        """Returns the plain message, naming the file and line."""
+        if self.line is None:
+            return f"{self.path}: {self.message}"
+        return f"{self.path} line {self.line}: {self.message}"
+
+
+# True under --json: every error exit then also prints one JSON object on standard output.
+JSON_OUTPUT = False
+
+
+def set_json_output(enabled):
+    """Turns the JSON error objects on or off."""
+    global JSON_OUTPUT
+    JSON_OUTPUT = bool(enabled)
+
+
+def emit_error(code, message, **extra):
+    """Prints a diagnostic on standard error and, under --json, one error object on stdout.
+
+    The object is {"ok": false, "error": <code>, "message": <message>} plus any `extra` keys.
+    """
+    print(message, file=sys.stderr)
+    if JSON_OUTPUT:
+        print(json.dumps(dict({"ok": False, "error": code, "message": message}, **extra)))
+
+
+def exit_for_reply_error(error, origin=None):
+    """Reports an error reply from the game and exits EXIT_BRP_ERROR."""
+    print(json.dumps(error, indent=2), file=sys.stderr)
+    if origin:
+        report_script_line(error, origin)
+    if JSON_OUTPUT:
+        message = error.get("message", "") if isinstance(error, dict) else str(error)
+        print(
+            json.dumps(
+                {"ok": False, "error": "error_reply", "message": str(message), "details": error}
+            )
+        )
+    sys.exit(EXIT_BRP_ERROR)
+
+
+DURATION_PATTERN = re.compile(r"\s*(\d+(?:\.\d*)?|\.\d+)\s*(ms|s|m)?\s*")
+DURATION_UNIT_SECONDS = {None: 1.0, "s": 1.0, "ms": 0.001, "m": 60.0}
+
+
+def parse_duration(text):
+    """Returns seconds for a plain number of seconds or a duration such as 500ms, 30s, 2m, 1.5s.
+
+    Raises argparse.ArgumentTypeError naming the text when it is neither.
+    """
+    found = DURATION_PATTERN.fullmatch(str(text))
+    if found is None:
+        raise argparse.ArgumentTypeError(
+            f"invalid duration {text!r}: write a number of seconds or a number with ms, s, or m, "
+            "such as 500ms, 30s, 2m, or 1.5s"
+        )
+    return float(found.group(1)) * DURATION_UNIT_SECONDS[found.group(2)]
+
+
+def split_script_error(message, source_lines):
+    """Splits a "command N: ..." error message into (file line, message without the prefix).
+
+    The line is None when the message has no command number or the number is out of range.
+    """
+    found = re.match(r"command (\d+): (.*)", str(message), re.DOTALL)
+    if found is None:
+        return None, str(message)
+    position = int(found.group(1))
+    line = source_lines[position] if position < len(source_lines) else None
+    return line, found.group(2)
+
+
 def report_script_line(error, origin):
     """Maps a "command N: ..." error back to a line of the file the commands came from."""
     path, source_lines = origin
-    found = re.match(r"command (\d+): (.*)", str(error.get("message", "")), re.DOTALL)
-    if found and int(found.group(1)) < len(source_lines):
-        line = source_lines[int(found.group(1))]
-        print(f"{path} line {line}: {found.group(2)}", file=sys.stderr)
+    line, message = split_script_error(error.get("message", ""), source_lines)
+    if line is not None:
+        print(f"{path} line {line}: {message}", file=sys.stderr)
 
 
 def call(port, method, parameters=None, origin=None, timeout=10):
-    """Sends one JSON-RPC 2.0 request and returns the `result`, or exits 3 on a BRP error.
+    """Sends one JSON-RPC 2.0 request and returns the `result`, or exits 2 on a BRP error.
 
     `origin` is an optional (path, source_lines) pair that lets a "command N: ..." error name the
     file line it came from. `timeout` is how many seconds to wait for the game's reply.
     """
+    try:
+        return call_raw(port, method, parameters, timeout)
+    except DriverReplyError as problem:
+        exit_for_reply_error(problem.error, origin)
+
+
+def call_raw(port, method, parameters=None, timeout=10):
+    """Like call, but raises DriverReplyError for an error reply instead of exiting."""
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
     if parameters is not None:
         body["params"] = parameters
@@ -78,7 +193,14 @@ def call(port, method, parameters=None, origin=None, timeout=10):
             reply = json.load(response)
     except (TimeoutError, socket.timeout) as problem:
         raise DriverTimeout(timeout) from problem
-    except (urllib.error.URLError, ConnectionError) as problem:
+    # A connection closed or reset before a full response is a lost connection, not a bad reply:
+    # it is what a game that exits during a wait looks like.
+    except (
+        urllib.error.URLError,
+        ConnectionError,
+        http.client.RemoteDisconnected,
+        http.client.IncompleteRead,
+    ) as problem:
         if isinstance(getattr(problem, "reason", None), (TimeoutError, socket.timeout)):
             raise DriverTimeout(timeout) from problem
         raise DriverUnreachable(
@@ -86,11 +208,17 @@ def call(port, method, parameters=None, origin=None, timeout=10):
             "Is it running with the input driver active (launch it with --drive-port "
             f"{port})?"
         ) from problem
+    except (ValueError, http.client.HTTPException) as problem:
+        raise DriverBadReply(
+            f"the game on 127.0.0.1:{port} did not answer with JSON ({problem}); is another "
+            "program using this port?"
+        ) from problem
+    if not isinstance(reply, dict):
+        raise DriverBadReply(
+            f"the game on 127.0.0.1:{port} answered with something that is not a JSON-RPC object"
+        )
     if "error" in reply:
-        print(json.dumps(reply["error"], indent=2), file=sys.stderr)
-        if origin:
-            report_script_line(reply["error"], origin)
-        sys.exit(EXIT_BRP_ERROR)
+        raise DriverReplyError(reply["error"])
     return reply.get("result")
 
 
@@ -100,34 +228,69 @@ def read_commands_from_file(path):
     A `.drive` file gives its non-blank, non-comment lines as text strings, which the game
     parses. Any other file is JSON Lines: blank lines and lines starting with // or # are skipped
     and each remaining line is decoded. `source_lines[n]` is the file line of `commands[n]`.
+
+    Raises ScriptFileError when the file cannot be read or decoded, or a .jsonl line is not JSON.
     """
     is_text = path.lower().endswith(".drive")
     commands = []
     source_lines = []
-    with open(path, encoding="utf-8-sig") as handle:
-        for number, raw_line in enumerate(handle, start=1):
-            line = raw_line.strip()
-            if not line or line.startswith("#") or (not is_text and line.startswith("//")):
-                continue
-            if is_text:
-                commands.append(line)
-            else:
-                try:
-                    commands.append(json.loads(line))
-                except json.JSONDecodeError as problem:
-                    print(f"{path} line {number}: {problem}", file=sys.stderr)
-                    sys.exit(EXIT_TIMEOUT)
-            source_lines.append(number)
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            for number, raw_line in enumerate(handle, start=1):
+                line = raw_line.strip()
+                if not line or line.startswith("#") or (not is_text and line.startswith("//")):
+                    continue
+                if is_text:
+                    commands.append(line)
+                else:
+                    try:
+                        commands.append(json.loads(line))
+                    except json.JSONDecodeError as problem:
+                        raise ScriptFileError(path, str(problem), number) from problem
+                source_lines.append(number)
+    except UnicodeDecodeError as problem:
+        raise ScriptFileError(path, f"it is not valid UTF-8 text ({problem})") from problem
+    except OSError as problem:
+        raise ScriptFileError(path, f"cannot read it ({problem.strerror or problem})") from problem
     return commands, source_lines
 
 
+def load_commands(arguments):
+    """Reads the file named by `arguments.path`, or reports the problem and exits EXIT_NOT_RUN.
+
+    Under `run`, a bad .jsonl line is reported like a rejected script, with its line.
+    """
+    try:
+        return read_commands_from_file(arguments.path)
+    except ScriptFileError as problem:
+        if arguments.action == "run" and problem.line is not None:
+            report_rejection(arguments, problem.line, problem.message)
+        emit_error("bad_file", problem.describe(), line=problem.line)
+        sys.exit(EXIT_NOT_RUN)
+
+
 def send_commands(arguments, commands, origin=None):
-    """Sends commands as one array, then optionally waits."""
-    reply = call(arguments.port, "drive/send", commands, origin)
-    print(json.dumps(reply, indent=2))
+    """Sends commands as one array, then optionally waits.
+
+    Without --wait it prints `ok queued N` (with --json, the drive/send reply as one object).
+    """
+    # Opened before the send, so the game's exit code stays readable if it quits while we wait.
+    handle = open_session_exit_handle(arguments) if arguments.wait else None
+    try:
+        reply = call(arguments.port, "drive/send", commands, origin)
+        if arguments.wait:
+            sent_ids = reply.get("ids", []) if isinstance(reply, dict) else []
+            finish_wait(
+                arguments, game_was_reachable=True, sent_ids=sent_ids, exit_handle=handle
+            )
+    finally:
+        close_exit_handle(handle)
     if arguments.wait:
-        sent_ids = reply.get("ids", []) if isinstance(reply, dict) else []
-        finish_wait(arguments, game_was_reachable=True, sent_ids=sent_ids)
+        return
+    if arguments.json:
+        print(json.dumps(reply))
+    else:
+        print(f"ok queued {len(commands)}")
 
 
 def print_read_results(results):
@@ -226,13 +389,114 @@ def print_state_results(results):
             print(f"failed to {verb} {path}: {result.get('message')}", file=sys.stderr)
 
 
-def finish_wait(arguments, game_was_reachable=False, sent_ids=()):
-    """Calls drive/wait, prints its reply, and exits 1 when it timed out.
+def wait_exit_code(reply):
+    """Returns drive.py's exit code for a drive/wait reply.
+
+    EXIT_TIMEOUT when the wait did not finish, EXIT_FAILED when a command failed or was skipped or
+    an id is missing, else 0.
+    """
+    if not reply.get("done"):
+        return EXIT_TIMEOUT
+    if reply.get("missing"):
+        return EXIT_FAILED
+    outcomes = [result.get("outcome") for result in reply.get("results", [])]
+    if "failed" in outcomes or "skipped" in outcomes:
+        return EXIT_FAILED
+    return 0
+
+
+def result_line(result):
+    """Returns the one line for a command result, so nothing is printed twice.
+
+    `FAIL <text>: <message>`, `skip <text>`, or an ok line: `ok <text> = <value>` for a read,
+    `ok saved <path>` or `ok loaded <path>` for a state command, else `ok <text>`.
+    """
+    text = result.get("text", "")
+    outcome = result.get("outcome")
+    if outcome == "failed":
+        return f"FAIL {text}: {result.get('message')}"
+    if outcome == "skipped":
+        return f"skip {text}"
+    if "value" in result:
+        value = json.dumps(result["value"], separators=(",", ":"), ensure_ascii=False)
+        return f"ok {text} = {value}"
+    state = state_command_path(text)
+    if state is not None:
+        return f"ok {PAST_TENSE[state[0]]} {state[1]}"
+    if result.get("message") and is_read_text(text):
+        return f"ok {text}: {result['message']}"
+    return f"ok {text}"
+
+
+def wait_json_object(reply, sent_ids, code):
+    """Returns the one JSON object that `send --wait --json` prints."""
+    return {
+        "ok": code == 0,
+        "ids": list(sent_ids),
+        "done": bool(reply.get("done")),
+        "ended": "finished" if reply.get("done") else "timed_out",
+        "exit_code": None,
+        "results": reply.get("results", []),
+        "pending": reply.get("pending", []),
+        "missing": reply.get("missing", []),
+    }
+
+
+def open_session_exit_handle(arguments):
+    """Opens the exit handle of the session's game when the session names the port in use."""
+    session = read_session(arguments.session_path)
+    if session is not None and session["port"] == arguments.port:
+        return open_exit_handle(session["pid"])
+    return None
+
+
+def game_exit_status(exit_code):
+    """Returns 0 when the game exited with code 0, else EXIT_FAILED (also when unreadable)."""
+    return 0 if exit_code == 0 else EXIT_FAILED
+
+
+def report_game_exit(as_json, sent_ids, exit_code):
+    """Prints that the game exited during a wait and returns the exit status.
+
+    `exit_code` is the game's exit code, or None when it could not be read. Text is one line;
+    with --json it is the wait object with `ended` "game_exited".
+    """
+    status = game_exit_status(exit_code)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": status == 0,
+                    "ids": list(sent_ids),
+                    "done": False,
+                    "ended": "game_exited",
+                    "exit_code": exit_code,
+                    "results": [],
+                    "pending": list(sent_ids),
+                    "missing": [],
+                }
+            )
+        )
+    elif exit_code is None:
+        print("FAIL the game exited before its results were read")
+    elif exit_code == 0:
+        print("ok the game exited with code 0")
+    else:
+        print(f"FAIL the game exited with code {exit_code}")
+    return status
+
+
+def finish_wait(arguments, game_was_reachable=False, sent_ids=(), exit_handle=None):
+    """Calls drive/wait, prints the outcome, and exits 1 when it timed out or anything failed.
 
     With ids it waits for those commands, otherwise for an idle driver. Once the game has
     answered at least once (in the call that sent the commands), a later loss of the connection
-    means it exited, for example after a quit command. That prints {"game_exited": true} and
-    exits 0.
+    means it exited, for example after a quit command. The game's exit code is then read through
+    `exit_handle` (see open_session_exit_handle): code 0 exits 0, any other code or no readable
+    code exits 1, with one line saying so.
+
+    Text output is one line per finished command; with --json it is one JSON object. The `wait`
+    subcommand has no --json option and prints the whole reply.
     """
     parameters = {"timeout_seconds": arguments.timeout}
     if sent_ids:
@@ -243,19 +507,32 @@ def finish_wait(arguments, game_was_reachable=False, sent_ids=()):
     except DriverUnreachable:
         if not game_was_reachable:
             raise
-        print(json.dumps({"game_exited": True}))
-        sys.exit(0)
-    print(json.dumps(reply, indent=2))
+        exit_code, _ = game_exit_after_lost_connection(exit_handle)
+        status = report_game_exit(getattr(arguments, "json", False), sent_ids, exit_code)
+        if status:
+            sys.exit(status)
+        return
+    code = wait_exit_code(reply)
     results = reply.get("results", [])
-    print_read_results(results)
-    print_state_results(results)
+    style = getattr(arguments, "json", None)
+    if style is None:
+        print(json.dumps(reply, indent=2))
+    elif style:
+        print(json.dumps(wait_json_object(reply, sent_ids, code)))
+    else:
+        for result in results:
+            print(result_line(result))
+    if style is None:
+        print_read_results(results)
+        print_state_results(results)
     for missing in reply.get("missing", []):
         print(f"command {missing.get('id')}: {missing.get('reason')}", file=sys.stderr)
     if not reply.get("done"):
         pending = reply.get("pending", [])
         what = f"commands still pending: {pending}" if pending else "the driver was not idle"
-        print(f"timed out after {arguments.timeout} seconds; {what}", file=sys.stderr)
-        sys.exit(EXIT_TIMEOUT)
+        print(f"timed out after {arguments.timeout:g} seconds; {what}", file=sys.stderr)
+    if code:
+        sys.exit(code)
 
 
 def build_parser():
@@ -266,16 +543,25 @@ def build_parser():
             "--drive-port <port> (matching --port here), or the driver stays idle."
         ),
         epilog=(
-            "exit codes: 0 success (also when the game exited while waiting, after printing "
-            '{"game_exited": true}), 1 timeout or bad input, 2 game unreachable at start, '
-            "3 error reply from the game"
+            "exit codes: 0 passed (also when the game exits with code 0 while send or run is "
+            "waiting); 1 something ran and failed (a failed or skipped command, a missing id, "
+            "a timeout, or a game that exited with another code or an unreadable one while "
+            "waiting); 2 nothing could run (bad usage, the game "
+            "unreachable, an error reply from the game, or a launch failure). Durations "
+            "(--timeout) are seconds or a number with ms, s, or m, such as 500ms, 30s, 2m."
         ),
     )
     parser.add_argument(
         "--port",
         type=int,
         default=None,
-        help="the game's drive port (default: the port in .drive/session.json, else 15702)",
+        help="the game's drive port (default: the port in the session file, else 15702)",
+    )
+    parser.add_argument(
+        "--session",
+        default=None,
+        help="the session file to use (default: $DRIVE_SESSION, else ./.drive/session.json); "
+        "launch writes it and the game log (game.log) in the same folder",
     )
     commands = parser.add_subparsers(dest="action", required=True)
 
@@ -289,14 +575,30 @@ def build_parser():
     send.add_argument(
         "--wait", action="store_true", help="wait until the sent commands finish (drive/wait)"
     )
-    send.add_argument("--timeout", type=float, default=30.0)
+    send.add_argument("--timeout", type=parse_duration, default=30.0)
+    send.add_argument("--json", action="store_true", help="print the result as one JSON object")
 
     send_file = commands.add_parser("send-file", help="send a .jsonl or .drive file")
     send_file.add_argument("path")
     send_file.add_argument(
         "--wait", action="store_true", help="wait until the sent commands finish (drive/wait)"
     )
-    send_file.add_argument("--timeout", type=float, default=30.0)
+    send_file.add_argument("--timeout", type=parse_duration, default=30.0)
+    send_file.add_argument(
+        "--json", action="store_true", help="print the result as one JSON object"
+    )
+
+    run_file = commands.add_parser(
+        "run",
+        help="send a .drive or .jsonl file, wait for every command, and print PASS or FAIL",
+    )
+    run_file.add_argument("path")
+    run_file.add_argument(
+        "--timeout", type=parse_duration, default=30.0, help="how long to wait for the commands"
+    )
+    run_file.add_argument(
+        "--json", action="store_true", help="print the result as one JSON object"
+    )
 
     status = commands.add_parser("status", help="print driver status as short text")
     status.add_argument("--json", action="store_true", help="print the raw drive/status JSON")
@@ -320,7 +622,7 @@ def build_parser():
     )
 
     wait = commands.add_parser("wait", help="wait until the driver is idle (drive/wait)")
-    wait.add_argument("--timeout", type=float, default=30.0)
+    wait.add_argument("--timeout", type=parse_duration, default=30.0)
     add_launcher_parsers(commands)
     return parser
 
@@ -339,8 +641,8 @@ def collect_send_commands(raw_arguments):
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as problem:
-            print(f"invalid JSON argument {raw!r}: {problem}", file=sys.stderr)
-            sys.exit(EXIT_TIMEOUT)
+            emit_error("bad_input", f"invalid JSON argument {raw!r}: {problem}")
+            sys.exit(EXIT_NOT_RUN)
         commands.extend(parsed if isinstance(parsed, list) else [parsed])
     return commands
 
@@ -587,7 +889,14 @@ def show_status(arguments) -> None:
 
 
 class LaunchError(Exception):
-    """Raised when the game cannot be started or never became ready."""
+    """Raised when the game cannot be started or never became ready.
+
+    `code` is one of "already_running", "build_failed", "port_in_use", or "not_ready".
+    """
+
+    def __init__(self, message, code="not_ready"):
+        super().__init__(message)
+        self.code = code
 
 
 class PortNeverOpened(LaunchError):
@@ -616,7 +925,10 @@ def add_launcher_parsers(commands):
         "--drive-on-screen either; add that after -- if the game needs it)",
     )
     launch.add_argument(
-        "--timeout", type=float, default=60.0, help="seconds to wait for the game to be ready"
+        "--timeout",
+        type=parse_duration,
+        default=60.0,
+        help="how long to wait for the game to be ready",
     )
     launch.add_argument(
         "--replace", action="store_true", help="quit a game that is already in the session first"
@@ -624,11 +936,14 @@ def add_launcher_parsers(commands):
     launch.add_argument("--json", action="store_true", help="print the result as one JSON object")
     quitting = commands.add_parser(
         "quit",
-        help="quit the launched game; exits with the game's exit code (else its verdict), "
-        "or 1 if it had to be killed",
+        help="quit the launched game; exits 0 when it exited with code 0, 1 when it exited with "
+        "another code or had to be killed, and 2 when there is no game to quit",
     )
     quitting.add_argument(
-        "--timeout", type=float, default=10.0, help="seconds to wait before killing the game"
+        "--timeout",
+        type=parse_duration,
+        default=10.0,
+        help="how long to wait before killing the game",
     )
     quitting.add_argument("--json", action="store_true", help="print the result as JSON")
 
@@ -853,14 +1168,28 @@ def remove_session(path=SESSION_PATH):
         pass
 
 
-def check_session(session, alive, status_of):
+def resolve_session_path(option, environment):
+    """Returns the session file to use: --session, else $DRIVE_SESSION, else .drive/session.json.
+
+    `environment` is a mapping such as os.environ. An empty value counts as not set.
+    """
+    chosen = option or environment.get(SESSION_ENVIRONMENT_VARIABLE)
+    return Path(chosen) if chosen else SESSION_PATH
+
+
+def log_path_beside(session_path):
+    """Returns game.log in the same folder as the session file."""
+    return Path(session_path).parent / "game.log"
+
+
+def check_session(session, alive, status_of, path=SESSION_PATH):
     """Returns ("ok", ""), ("stale", why), or ("silent", why) for a session record.
 
     Stale means the game is gone or the port now belongs to another process. Silent means the
     process is alive but its port does not answer (it may be busy or still starting).
     """
     pid, port = session["pid"], session["port"]
-    name = f"the game from {SESSION_PATH.as_posix()} (pid {pid})"
+    name = f"the game from {Path(path).as_posix()} (pid {pid})"
     if not alive(pid):
         return "stale", f"{name} is gone"
     status = status_of(port)
@@ -882,10 +1211,10 @@ def resolve_port(explicit, path=SESSION_PATH, alive=is_process_alive, status_of=
     session = read_session(path)
     if session is None:
         return DEFAULT_PORT
-    kind, why = check_session(session, alive, status_of or try_status)
+    kind, why = check_session(session, alive, status_of or try_status, path)
     if kind == "stale":
         remove_session(path)
-        print(f"{why}; run drive.py launch again", file=sys.stderr)
+        emit_error("stale_session", f"{why}; run drive.py launch again")
         sys.exit(EXIT_UNREACHABLE)
     return session["port"]
 
@@ -902,8 +1231,8 @@ def log_tail(path, count=20):
 def try_status(port, timeout=2.0):
     """Returns the drive/status reply, or None when the game does not answer properly."""
     try:
-        reply = call(port, "drive/status", timeout=timeout)
-    except (DriverUnreachable, DriverTimeout, ValueError, SystemExit):
+        reply = call_raw(port, "drive/status", timeout=timeout)
+    except (DriverUnreachable, DriverTimeout, DriverReplyError, ValueError, SystemExit):
         return None
     return reply if isinstance(reply, dict) else None
 
@@ -945,18 +1274,23 @@ def build_game(arguments):
             errors="replace",
         )
     except OSError as problem:
-        raise LaunchError(f"cannot run cargo ({problem}); is it installed and on PATH?") from problem
+        raise LaunchError(
+            f"cannot run cargo ({problem}); is it installed and on PATH?", "build_failed"
+        ) from problem
     lines = list(process.stdout)
     code = process.wait()
     if code != 0:
-        raise LaunchError(f"cargo build failed with exit code {code}; the messages are above")
+        raise LaunchError(
+            f"cargo build failed with exit code {code}; the messages are above", "build_failed"
+        )
     kind = "example" if arguments.example else "bin"
     name = arguments.example or arguments.bin
     found = find_executables(lines, kind, name)
     if len(found) != 1:
         raise LaunchError(
             f"cargo build made {len(found)} executables, so I cannot tell which one is the game; "
-            "choose one with --bin or --example, or give a path with --game"
+            "choose one with --bin or --example, or give a path with --game",
+            "build_failed",
         )
     return Path(found[0])
 
@@ -1038,11 +1372,11 @@ def send_quit(port):
         pass
 
 
-def stop_game(session, timeout):
+def stop_game(session, timeout, path=SESSION_PATH):
     """Quits the session's game and returns {"pid", "exit_code", "verdict", "killed"}.
 
     The exit code is read on Windows only. Elsewhere it is None and `verdict` (0 or 1, from the
-    last status) stands in for it. The session file is removed at the end.
+    last status) stands in for it. The session file at `path` is removed at the end.
     """
     pid, port = session["pid"], session["port"]
     status = try_status(port)
@@ -1060,24 +1394,83 @@ def stop_game(session, timeout):
             kill_process(pid)
     finally:
         close_exit_handle(handle)
-        remove_session()
+        remove_session(path)
     if exit_code is not None:
         verdict = 1 if exit_code else 0
     return {"pid": pid, "exit_code": exit_code, "verdict": verdict, "killed": not exited}
 
 
+def read_finished_exit_code(pid):
+    """Returns the exit code of a process that has already ended, or None when it is unreadable."""
+    handle = open_exit_handle(pid)
+    if not handle:
+        return None
+    try:
+        return wait_for_exit_code(handle, 0)
+    finally:
+        close_exit_handle(handle)
+
+
+def no_game_message(session, path, exit_code, last_log_line):
+    """Returns the message for a session whose game has already exited."""
+    text = f"no game is running: pid {session['pid']} (from {Path(path).as_posix()}) has exited"
+    if exit_code is not None:
+        text += f" with code {exit_code}"
+    text += "."
+    if last_log_line:
+        text += f" Last log line: {last_log_line}"
+    return text
+
+
+def quit_without_game(arguments, message, started):
+    """Prints why there is no game to quit and exits with EXIT_NOT_RUN."""
+    if arguments.json:
+        elapsed = elapsed_milliseconds(started)
+        reply = {"ok": False, "error": "no_game", "message": message, "elapsed_ms": elapsed}
+        print(json.dumps(reply))
+    print(message, file=sys.stderr)
+    sys.exit(EXIT_NOT_RUN)
+
+
+def elapsed_milliseconds(started):
+    """Returns the whole milliseconds since a time.monotonic() reading."""
+    return int((time.monotonic() - started) * 1000)
+
+
 def quit_game(arguments):
     """The `quit` subcommand."""
-    session = None if arguments.port is not None else read_session()
-    port = resolve_port(arguments.port)
-    if session is None:
+    started = time.monotonic()
+    path = arguments.session_path
+    session = None if arguments.port is not None else read_session(path)
+    if session is not None:
+        kind, why = check_session(session, is_process_alive, try_status, path)
+        if kind == "stale":
+            if is_process_alive(session["pid"]):
+                message = f"no game is running: {why}"
+            else:
+                last_line = log_tail(session.get("log", ""), 1) if session.get("log") else ""
+                message = no_game_message(
+                    session, path, read_finished_exit_code(session["pid"]), last_line
+                )
+            remove_session(path)
+            quit_without_game(arguments, message, started)
+    else:
+        port = resolve_port(arguments.port, path)
+        if try_status(port) is None:
+            quit_without_game(
+                arguments, f"no game is running: nothing answers on port {port}", started
+            )
         send_quit(port)
-        print(f"ok quit sent to port {port} (no session, so the exit was not tracked)")
+        if arguments.json:
+            sent = {"ok": True, "sent": True, "port": port, "tracked": False}
+            print(json.dumps(dict(sent, elapsed_ms=elapsed_milliseconds(started))))
+        else:
+            print(f"ok quit sent to port {port} (no session, so the exit was not tracked)")
         return
-    result = stop_game(session, arguments.timeout)
+    result = stop_game(session, arguments.timeout, path)
     code = quit_exit_status(result)
     if arguments.json:
-        print(json.dumps(dict(result, ok=code == 0)))
+        print(json.dumps(dict(result, ok=code == 0, elapsed_ms=elapsed_milliseconds(started))))
     else:
         print(quit_message(result, arguments.timeout))
     if code:
@@ -1098,43 +1491,74 @@ def quit_message(result, timeout):
     return f"quit verdict={verdict} (exit code not readable on this OS; the driver's verdict)"
 
 
-def unreachable_hint(explicit_port, session_exists, cwd):
-    """Returns a hint for the unreachable message when the default port was used without a session."""
+def unreachable_hint(explicit_port, session_exists, cwd, path=SESSION_PATH):
+    """Returns a hint for the unreachable message when the default port was used without a session.
+
+    The hint names the session file that was looked at.
+    """
     if explicit_port is not None or session_exists:
         return ""
-    return f"\nno {SESSION_PATH.as_posix()} in {cwd}; run drive.py launch here, or pass --port"
+    if Path(path) == SESSION_PATH:
+        return f"\nno {SESSION_PATH.as_posix()} in {cwd}; run drive.py launch here, or pass --port"
+    return (
+        f"\nno session file at {Path(path).as_posix()}; run drive.py launch --session "
+        f"{Path(path).as_posix()}, or pass --port"
+    )
 
 
 def quit_exit_status(result):
     """Returns drive.py's exit code for a stop_game result.
 
-    1 when the game had to be killed. Else the game's own exit code when it was read, else the
-    verdict from the last status (0 when unknown).
+    EXIT_FAILED when the game had to be killed or exited with a code other than 0. 0 when its
+    exit code was 0. When the code was not readable, the verdict from the last status decides
+    (0 when unknown).
     """
     if result["killed"]:
-        return 1
+        return EXIT_FAILED
     if result["exit_code"] is not None:
-        return result["exit_code"]
-    return result["verdict"] or 0
+        return 0 if result["exit_code"] == 0 else EXIT_FAILED
+    return EXIT_FAILED if result["verdict"] else 0
 
 
 def clear_old_session(arguments):
     """Handles a session file left from an earlier launch: removes it, refuses, or replaces it."""
-    session = read_session()
+    path = arguments.session_path
+    session = read_session(path)
     if session is None:
         return
-    kind, why = check_session(session, is_process_alive, try_status)
+    kind, why = check_session(session, is_process_alive, try_status, path)
     if kind == "stale":
-        remove_session()
+        remove_session(path)
         print(f"removed the old session file: {why}", file=sys.stderr)
         return
     if not arguments.replace:
         raise LaunchError(
             f"a game is already running (pid {session['pid']}, port {session['port']}); "
-            "run drive.py quit first, or launch again with --replace"
+            "run drive.py quit first, or launch again with --replace",
+            "already_running",
         )
-    stop_game(session, 10.0)
+    stop_game(session, 10.0, path)
     print(f"stopped the old game (pid {session['pid']})", file=sys.stderr)
+
+
+def port_in_use_message(port, status):
+    """Returns why a port the caller asked for cannot be used.
+
+    `status` is the drive/status reply from that port, or None.
+    """
+    pid = status.get("pid") if status else None
+    if pid is not None:
+        return (
+            f"port {port} is already used by pid {pid} (a game with the driver); run drive.py "
+            f"quit --port {port} first, or pick another port"
+        )
+    return f"port {port} is already in use by another program; pick another port"
+
+
+def check_port_free(port, accepts=port_accepts_connections, status_of=try_status):
+    """Raises LaunchError("port_in_use") when something already accepts connections on the port."""
+    if accepts(port):
+        raise LaunchError(port_in_use_message(port, status_of(port)), "port_in_use")
 
 
 def start_game(arguments, exe):
@@ -1143,12 +1567,13 @@ def start_game(arguments, exe):
     Returns (record, ready_after_seconds). Kills the game when it does not become ready.
     """
     picked = arguments.game_port is None
+    log_path = arguments.log_path
     for attempt in (1, 2):
         port = pick_free_port() if picked else arguments.game_port
         args = build_game_args(port, arguments.seed, arguments.on_screen, arguments.extra)
-        process = spawn_game(exe, args, LOG_PATH)
+        process = spawn_game(exe, args, log_path)
         try:
-            ready_after = wait_until_ready(process, port, arguments.timeout, LOG_PATH, picked)
+            ready_after = wait_until_ready(process, port, arguments.timeout, log_path, picked)
         except PortNeverOpened as problem:
             stop_process(process)
             if picked and attempt == 1:
@@ -1159,36 +1584,299 @@ def start_game(arguments, exe):
             stop_process(process)
             raise
         record = session_record(
-            process.pid, port, arguments.seed, exe, args, LOG_PATH.resolve(), Path.cwd()
+            process.pid, port, arguments.seed, exe, args, log_path.resolve(), Path.cwd()
         )
         return record, ready_after
     raise LaunchError("the game never opened its port")  # not reached
 
 
 def launch_game(arguments):
-    """The `launch` subcommand."""
+    """The `launch` subcommand. Every failure exits EXIT_NOT_RUN."""
+    started = time.monotonic()
+    path = arguments.session_path
     try:
         clear_old_session(arguments)
+        if arguments.game_port is not None:
+            check_port_free(arguments.game_port)
     except LaunchError as problem:
         print(f"launch refused: {problem}", file=sys.stderr)
-        sys.exit(1)
+        fail_launch(arguments, problem)
     try:
         exe = Path(arguments.game).resolve() if arguments.game else build_game(arguments)
         record, ready_after = start_game(arguments, exe)
+    except OSError as problem:
+        remove_session(path)
+        failure = LaunchError(f"cannot start the game ({problem})", "not_ready")
+        print(f"launch failed: {failure}", file=sys.stderr)
+        fail_launch(arguments, failure)
     except LaunchError as problem:
-        remove_session()
+        remove_session(path)
         print(f"launch failed: {problem}", file=sys.stderr)
-        sys.exit(1)
-    write_session_or_kill(record)
+        fail_launch(arguments, problem)
+    try:
+        write_session_or_kill(
+            record,
+            writer=lambda session: write_session(session, path),
+            remover=lambda: remove_session(path),
+        )
+    except OSError as problem:
+        failure = LaunchError(
+            f"cannot write the session file {path.as_posix()} ({problem}); the game was stopped",
+            "session_failed",
+        )
+        print(f"launch failed: {failure}", file=sys.stderr)
+        fail_launch(arguments, failure)
     if arguments.json:
-        result = dict(record, ready_after=round(ready_after, 1), session=SESSION_PATH.as_posix())
+        result = dict(
+            record,
+            ok=True,
+            ready_after=round(ready_after, 1),
+            elapsed_ms=elapsed_milliseconds(started),
+            session=path.as_posix(),
+        )
         print(json.dumps(result))
     else:
         seed = "none" if record["seed"] is None else record["seed"]
         print(
             f"ok launched pid={record['pid']} port={record['port']} seed={seed} "
-            f"ready_after={ready_after:.1f}s session={SESSION_PATH.as_posix()}"
+            f"ready_after={ready_after:.1f}s session={path.as_posix()}"
         )
+
+
+def fail_launch(arguments, problem):
+    """With --json prints {"ok": false, "error": <code>, "message": ...}, then exits.
+
+    The exit code is EXIT_NOT_RUN.
+    """
+    if arguments.json:
+        print(json.dumps({"ok": False, "error": problem.code, "message": str(problem)}))
+    sys.exit(EXIT_NOT_RUN)
+
+
+# The `run` subcommand: send a file, wait for it, and say PASS or FAIL.
+
+
+def run_summary(path, ids, source_lines, reply, elapsed_ms, ended="finished", exit_code=None):
+    """Builds the result of a `run` from the ids drive/send returned and a drive/wait reply.
+
+    The n-th id is the n-th command, so `source_lines[n]` is its file line. `reply` is the
+    drive/wait reply, or None when the game exited before the results were read. `ended` is
+    "finished", "timed_out", or "game_exited"; `exit_code` is the game's exit code when known.
+    """
+    line_of = {
+        command_id: source_lines[position]
+        for position, command_id in enumerate(ids)
+        if position < len(source_lines)
+    }
+    results = [
+        dict(result, line=line_of.get(result.get("id")))
+        for result in (reply or {}).get("results", [])
+    ]
+
+    def count(outcome):
+        return sum(1 for result in results if result.get("outcome") == outcome)
+
+    failures = [
+        {"line": result["line"], "text": result.get("text", ""), "message": result.get("message")}
+        for result in results
+        if result.get("outcome") == "failed"
+    ]
+    pending_lines = [
+        line_of[command_id]
+        for command_id in (reply or {}).get("pending", [])
+        if command_id in line_of
+    ]
+    if ended == "game_exited":
+        passed_overall = game_exit_status(exit_code) == 0
+    else:
+        passed_overall = ended == "finished" and wait_exit_code(reply or {}) == 0
+    return {
+        "ok": passed_overall,
+        "script": Path(path).name,
+        "commands": len(ids),
+        "passed": count("ok"),
+        "failed": count("failed"),
+        "skipped": count("skipped"),
+        "unread": len(ids) - len(results),
+        "elapsed_ms": elapsed_ms,
+        "failures": failures,
+        "results": results,
+        "ended": ended,
+        "pending_lines": pending_lines,
+        "exit_code": exit_code,
+    }
+
+
+def run_exit_code(summary):
+    """Returns 0 when a run passed, else EXIT_FAILED."""
+    return 0 if summary["ok"] else EXIT_FAILED
+
+
+def run_result_line(result):
+    """Returns one command's line in a run, such as `line 7 ok click "Buy"`."""
+    line = result.get("line")
+    text = result_line(result)
+    return text if line is None else f"line {line} {text}"
+
+
+def run_verdict_line(summary, timeout):
+    """Returns the last line of a run: PASS or FAIL, and why."""
+    name = summary["script"]
+    commands = summary["commands"]
+    if summary["ended"] == "game_exited":
+        unread = f"{summary['unread']} of {commands} commands had no result read"
+        code = summary["exit_code"]
+        if code == 0:
+            return f"PASS {name} (the game exited with code 0; {unread})"
+        if code is None:
+            return (
+                f"FAIL {name}: the game exited before its results were read ({unread}); "
+                "end scripts sent with run without quit"
+            )
+        return f"FAIL {name}: the game exited with code {code} ({unread})"
+    if summary["ended"] == "timed_out":
+        lines = ", ".join(str(line) for line in summary["pending_lines"])
+        where = f"; lines still pending: {lines}" if lines else ""
+        return f"FAIL {name}: timed out after {timeout:g} seconds{where}"
+    if summary["ok"]:
+        seconds = summary["elapsed_ms"] / 1000
+        return f"PASS {name} ({summary['passed']} of {commands} commands, {seconds:.1f} s)"
+    if summary["failures"]:
+        first = summary["failures"][0]
+        return f"FAIL {name} line {first['line']}: {first['message']}"
+    return (
+        f"FAIL {name}: {summary['passed']} of {commands} commands passed "
+        f"({summary['skipped']} skipped, {summary['unread']} with no result)"
+    )
+
+
+def print_run_summary(summary, timeout, as_json):
+    """Prints a run's result as one JSON object, or as one line per command and the verdict."""
+    if as_json:
+        print(json.dumps(summary))
+        return
+    for result in summary["results"]:
+        print(run_result_line(result))
+    print(run_verdict_line(summary, timeout))
+
+
+def print_script_rejected(arguments, error, source_lines):
+    """Reports a drive/send error reply for a `run` file (nothing ran) and exits EXIT_NOT_RUN."""
+    line, message = split_script_error(
+        error.get("message", "") if isinstance(error, dict) else error, source_lines
+    )
+    report_rejection(arguments, line, message)
+
+
+def report_rejection(arguments, line, message):
+    """Prints that a `run` file was rejected (nothing ran) and exits EXIT_NOT_RUN.
+
+    `line` is the file line of the problem, or None when it is not known.
+    """
+    if arguments.json:
+        print(
+            json.dumps(
+                {"ok": False, "error": "script_rejected", "line": line, "message": message}
+            )
+        )
+    elif line is None:
+        print(f"{arguments.path}: {message} (nothing was run)")
+    else:
+        print(f"{arguments.path} line {line}: {message} (nothing was run)")
+    sys.exit(EXIT_NOT_RUN)
+
+
+def report_run_problem(arguments, code, message):
+    """Prints a `run` problem that is not a rejected script and exits EXIT_NOT_RUN.
+
+    Text is `<file>: <message>`; with --json it is {"ok": false, "error": <code>, "message": ...}.
+    """
+    if arguments.json:
+        print(json.dumps({"ok": False, "error": code, "message": message}))
+    else:
+        print(f"{arguments.path}: {message}")
+    sys.exit(EXIT_NOT_RUN)
+
+
+def exit_code_after_game_ended(handle, seconds=10.0):
+    """Returns the exit code behind a handle from open_exit_handle, or None when unreadable."""
+    if not handle:
+        return None
+    return wait_for_exit_code(handle, seconds)
+
+
+def game_exit_after_lost_connection(handle):
+    """Returns (exit code or None, verdict status) once the connection was lost after a send.
+
+    Both `send --wait` and `run` decide a game that exited during the wait with this, so they
+    cannot drift apart. The verdict is game_exit_status of the code read through `handle`.
+    """
+    exit_code = exit_code_after_game_ended(handle)
+    return exit_code, game_exit_status(exit_code)
+
+
+def run_script(arguments):
+    """The `run` subcommand: send the whole file, wait for its commands, and print PASS or FAIL.
+
+    Exits 0 on a pass, EXIT_FAILED when a command failed or was skipped, the wait timed out, or
+    the game exited with another code, and EXIT_NOT_RUN when the game rejected the script.
+    """
+    commands, source_lines = load_commands(arguments)
+    if not commands:
+        report_run_problem(arguments, "no_commands", "nothing to run (no commands)")
+    handle = open_session_exit_handle(arguments)
+    started = time.monotonic()
+    missing_ids = []
+    try:
+        try:
+            sent = call_raw(arguments.port, "drive/send", commands)
+        except DriverReplyError as problem:
+            print_script_rejected(arguments, problem.error, source_lines)
+        ids = sent.get("ids", []) if isinstance(sent, dict) else []
+        if len(ids) != len(commands):
+            report_run_problem(
+                arguments,
+                "queue_mismatch",
+                f"the game queued {len(ids)} of {len(commands)} commands",
+            )
+        parameters = {"timeout_seconds": arguments.timeout, "ids": list(ids)}
+        try:
+            # The game holds the reply until the wait ends, so the connection must outlast it.
+            reply = call_raw(
+                arguments.port, "drive/wait", parameters, timeout=arguments.timeout + 5
+            )
+        except DriverReplyError as problem:
+            exit_for_reply_error(problem.error)
+        except DriverUnreachable:
+            exit_code, _ = game_exit_after_lost_connection(handle)
+            summary = run_summary(
+                arguments.path,
+                ids,
+                source_lines,
+                None,
+                elapsed_milliseconds(started),
+                "game_exited",
+                exit_code,
+            )
+        else:
+            missing_ids = reply.get("missing", [])
+            ended = "finished" if reply.get("done") else "timed_out"
+            summary = run_summary(
+                arguments.path,
+                ids,
+                source_lines,
+                reply,
+                elapsed_milliseconds(started),
+                ended,
+            )
+    finally:
+        close_exit_handle(handle)
+    for missing in missing_ids:
+        print(f"command {missing.get('id')}: {missing.get('reason')}", file=sys.stderr)
+    print_run_summary(summary, arguments.timeout, arguments.json)
+    code = run_exit_code(summary)
+    if code:
+        sys.exit(code)
 
 
 def run(arguments):
@@ -1196,8 +1884,10 @@ def run(arguments):
     if arguments.action == "send":
         send_commands(arguments, collect_send_commands(arguments.commands))
     elif arguments.action == "send-file":
-        commands, source_lines = read_commands_from_file(arguments.path)
+        commands, source_lines = load_commands(arguments)
         send_commands(arguments, commands, (arguments.path, source_lines))
+    elif arguments.action == "run":
+        run_script(arguments)
     elif arguments.action == "status":
         show_status(arguments)
     elif arguments.action == "clear":
@@ -1220,7 +1910,7 @@ def split_extra_arguments(argv):
     """
     index = 0
     while index < len(argv) and argv[index].startswith("-") and argv[index] != "--":
-        index += 2 if argv[index] == "--port" else 1
+        index += 2 if argv[index] in ("--port", "--session") else 1
     if index < len(argv) and argv[index] == "launch" and "--" in argv[index:]:
         cut = argv.index("--", index)
         return argv[:cut], argv[cut + 1 :]
@@ -1251,21 +1941,29 @@ def main():
     arguments = build_parser().parse_args(own)
     arguments.extra = extra
     apply_global_port(arguments)
+    arguments.session_path = resolve_session_path(arguments.session, os.environ)
+    arguments.log_path = log_path_beside(arguments.session_path)
+    set_json_output(getattr(arguments, "json", False))
     hint = ""
     try:
         if arguments.action not in ("launch", "quit"):
-            hint = unreachable_hint(arguments.port, SESSION_PATH.exists(), Path.cwd())
-            arguments.port = resolve_port(arguments.port)
+            hint = unreachable_hint(
+                arguments.port, arguments.session_path.exists(), Path.cwd(), arguments.session_path
+            )
+            arguments.port = resolve_port(arguments.port, arguments.session_path)
         run(arguments)
     except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
-        sys.exit(130)
+        emit_error("interrupted", "interrupted")
+        sys.exit(EXIT_INTERRUPTED)
     except DriverTimeout as problem:
-        print(str(problem), file=sys.stderr)
+        emit_error("timeout", str(problem))
         sys.exit(EXIT_TIMEOUT)
     except DriverUnreachable as problem:
-        print(f"{problem}{hint}", file=sys.stderr)
+        emit_error("unreachable", f"{problem}{hint}")
         sys.exit(EXIT_UNREACHABLE)
+    except DriverBadReply as problem:
+        emit_error("bad_reply", str(problem))
+        sys.exit(EXIT_BRP_ERROR)
 
 
 if __name__ == "__main__":

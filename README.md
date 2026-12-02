@@ -114,7 +114,7 @@ Reply:
 {"done": true, "results": [], "pending": [], "missing": []}
 ```
 
-- `results`: the `drive/status` results of the asked ids, in id order. It is empty without `ids`.
+- `results`: the `drive/status` results of the asked ids, in id order. It is empty without `ids`. A finished `screenshot` has a `value` of `{"path": "shots/a.png", "region": {"x": 0, "y": 0, "width": 320, "height": 120}, "clipped": false}`: `path` as given, `region` in logical window pixels after padding and clipping (`null` for a full-window screenshot), and `clipped` true when the region was cut to fit the window. It is worked out when the command runs, before the file is written, from the window size of the last frame, so a resize earlier in the same frame is not reflected.
 - `pending`: asked ids still queued or running when the time ran out.
 - `missing`: asked ids that are not queued, not running, and not in the kept results, as `{"id": 4, "reason": "..."}`. The reason is either `no command with this id was sent yet` or `its result is no longer kept (drive/status keeps the latest 200)`. A missing id does not block the wait.
 - `done` is `false` when the time ran out. That is a normal reply, not an error. A bad param is an error that names the problem.
@@ -127,12 +127,13 @@ Every command is visible to game systems for at least one frame of its own. `key
 
 BRP methods: `drive/send` (one command object or an array; all are parsed before any is queued; it replies `{"queued":N,"queue_length":M,"ids":[...]}` with the ids of the new commands in order), `drive/status`, and `drive/clear` (empties the queue and releases everything the driver holds). `drive/status` reports `frame_count`, `queue_length`, `idle`, `waiting` (the wait that holds the queue, or null; see [Reading the active wait](#reading-the-active-wait)), `cursor_position`, `held_keys`, `held_buttons`, `held_touches`, `pending_screenshots`, `screenshots_saved`, `errors` (last 50), and `script_loaded`, `seed`, `paused`, `speed`, `fixed_step_milliseconds` (null under real time), `virtual_elapsed_seconds`, `state_operations` (last 50 entries such as `saved saves/slot1.txt`), `checks` (last 50 check results), `notes` (the latest 50 notes from `log` commands, oldest first, each `{"id","source","line","text"}`; see [Log notes](#log-notes)), `checks_failed` (every failed check since launch), `targets_failed` (every failed target since launch; see [Targets](#targets)), `remote_calls_failed` (every failed `remote` command since launch; see [Remote calls](#remote-calls)), `drawn_waits_failed` (every `wait_until_drawn` that timed out since launch), `logs_failed` (every `log` command that named an unknown check since launch), `reads_failed` (every `read` command that named an unknown check since launch), `results` (the latest 200 commands, oldest first, each `{"id","source","line","text","outcome","message"}`, plus `value` for a `read`, with `outcome` `ok`, `failed`, or `skipped`; see [Stopping on the first failure](#stopping-on-the-first-failure)), `commands_skipped` (commands dropped after a failure since launch), `render_ready`, `pipelines_pending`, `failed_pipelines` (each entry has `label`, `shader_paths`, and `error`), `render_frame_count` (runs of Bevy's `Render` schedule, or null without a renderer), `window_size` (the primary window's `[width, height]` in physical pixels, or null without a primary window), `window_minimized`, `window_os_minimized` (see [Minimized windows](#minimized-windows)), `window_os_focused` (see [Blocking real input](#blocking-real-input)), `real_input_blocked` (see [Blocking real input](#blocking-real-input)), and `pid` (the game's process id; it is 0 until the first frame has run; the launcher uses it to find the game again, see [Launcher](#launcher)). The time, render, and window fields are refreshed once per frame, and `speed` reads 0 until the first frame finishes. `render_frame_count` usually runs 1 or 2 behind `frame_count`, because a frame is drawn while the next one runs. It counts render runs, not frames shown on screen, so it keeps rising in a minimized window.
 
-The helper `tools/drive.py` needs only Python 3:
+The helper `tools/drive.py` needs only Python 3 (see [Python tools: requirements](#python-tools-requirements)):
 
 ```text
 python tools/drive.py send '{"command":"click","x":140,"y":80}' --wait
 python tools/drive.py send '[{"command":"key_tap","key":"KeyA"},{"command":"screenshot","path":"shots/a.png"}]' --wait
 python tools/drive.py send-file tests/smoke.jsonl --wait --timeout 60
+python tools/drive.py run tests/drive/buy_sword.drive --timeout 30s
 python tools/drive.py status
 python tools/drive.py wait --timeout 30
 python tools/drive.py clear
@@ -153,7 +154,66 @@ failures    none
 
 A `waiting` line appears while a wait holds the queue. Lines for failed render pipelines, blocked real input, and screenshots appear only when they have something to report. The `states` line is left out when `drive/list` cannot be read.
 
-Start the game with `--drive-port <port>` first, such as `cargo run --example driver_demo -- --drive-port 15702`; a plainly launched game is idle and answers nothing. Use `--port N` before the action for a non-default port. Exit codes: 0 on success, 1 on a timeout or bad input, 2 with a plain message when the game is not reachable at the start, and 3 when the game answers with a BRP error. If the game stops answering while `--wait` or `wait` is polling after it had answered before (for example after a `quit` command), the helper prints `{"game_exited": true}` and exits 0.
+Start the game with `--drive-port <port>` first, such as `cargo run --example driver_demo -- --drive-port 15702`; a plainly launched game is idle and answers nothing. Use `--port N` before the action for a non-default port.
+
+The exit codes are the same for every action:
+
+- 0: everything passed.
+- 1: something ran and failed. A command failed or was skipped, an id is missing, or a wait timed out.
+- 2: nothing could run. The usage was wrong, the game is not reachable, the game answered with an error (for example a syntax error in a script), or a launch failed.
+
+Ctrl-C ends the helper with exit code 130, the shell convention for an interrupt.
+
+If the game stops answering while `send --wait` or `send-file --wait` is waiting, after it had accepted the commands (for example after a `quit` command), the game has exited. The helper then reads the game's exit code through the session file, the same way `run` does (Windows only). Code 0 prints `ok the game exited with code 0` and exits 0. Any other code prints `FAIL the game exited with code N` and exits 1. When no code can be read, it prints `FAIL the game exited before its results were read` and exits 1. With `--json` it prints the wait object with `"ended": "game_exited"` and `"exit_code"` (null when unreadable).
+
+#### Errors under --json
+
+With `--json`, every exit path prints exactly one JSON object on standard output, and the plain-text diagnostic stays on standard error. A failure that is not a result is `{"ok": false, "error": "<code>", "message": "..."}`. The codes are:
+
+- `unreachable`: the game does not answer on the port (exit 2).
+- `error_reply`: the game answered with an error (exit 2; `details` holds the error object).
+- `bad_reply`: the answer was not JSON or not a JSON-RPC object (exit 2).
+- `timeout`: the game accepted the connection but did not reply in time (exit 1).
+- `stale_session`: the session file names a game that is gone (exit 2).
+- `bad_input`: a JSON argument could not be read (exit 2).
+- `bad_file`: a script file is missing, is a folder, is not valid UTF-8, or has a bad `.jsonl` line under `send-file` (exit 2).
+- `no_commands`: `run` was given a file with no commands (exit 2).
+- `script_rejected`: the game, or a bad `.jsonl` line under `run`, rejected the script, with its `line` (exit 2).
+- `queue_mismatch`: `run` sent N commands and the game queued a different number (exit 2).
+- `no_game`: `quit` found no game to quit (exit 2).
+- `interrupted`: Ctrl-C (exit 130).
+- `already_running`, `build_failed`, `port_in_use`, `not_ready`, and `session_failed`: launch failures (exit 2).
+
+Every `--timeout` takes a plain number of seconds or a duration: `500ms`, `30s`, `2m`, or `1.5s`. Text that is neither is a usage error that names the value (exit 2).
+
+#### Output of send and send-file
+
+`send` without `--wait` prints `ok queued N` (N is the number of commands). With `--json`, it prints the `drive/send` reply as one JSON object.
+
+`send --wait` and `send-file --wait` print one line for each finished command, in order: `ok <text>`, `FAIL <text>: <message>`, or `skip <text>`. A `read` is one line with its value (`ok read x = 5`), and a finished `save_state` or `load_state` is `ok saved <path>` or `ok loaded <path>`. With `--json`, they print exactly one object and nothing else on standard output:
+
+```json
+{"ok": true, "ids": [1, 2], "done": true, "ended": "finished", "exit_code": null, "results": [], "pending": [], "missing": []}
+```
+
+Problems that are not results (a missing id, a timeout) go to standard error.
+
+#### Running a script file
+
+`python tools/drive.py run tests/drive/buy_sword.drive [--timeout 30s] [--json]` sends a whole `.drive` or `.jsonl` file in one `drive/send`, waits for every command, and gives one verdict. A syntax error queues nothing. It prints one line for each command with its file line, then the verdict:
+
+```text
+line 7 ok click "Buy"
+line 8 FAIL expect player_gold == 90: expected 90, got 100
+line 9 skip screenshot shots/shop.png
+FAIL buy_sword.drive line 8: expected 90, got 100
+```
+
+A pass ends with `PASS buy_sword.drive (9 of 9 commands, 0.6 s)` and exit 0. A fail exits 1 and names the first failed line. If the game rejects the script, nothing ran: it prints `<file> line L: <message> (nothing was run)` and exits 2. If the wait times out, it exits 1 and names the lines still pending. A file with no commands, or a game that queues a different number of commands than the file holds, is not a pass: `run` says so and exits 2.
+
+With `--json`, `run` prints one object: `ok`, `script` (the file name), `commands`, `passed`, `failed`, `skipped`, `unread` (commands that have no result in the reply), `elapsed_ms`, `failures` (a list of `{"line", "text", "message"}`), `results` (each `drive/wait` result plus its file `line`), `ended` (`finished`, `timed_out`, or `game_exited`), `pending_lines`, and `exit_code`. `exit_code` is null unless `ended` is `game_exited` and the game's exit code could be read. A rejected script prints `{"ok": false, "error": "script_rejected", "line": L, "message": "..."}`.
+
+If the script ends with `quit`, the game may exit before its results are read. When a session file names the game, `run` reads the game's exit code (Windows only): code 0 is a pass, any other code is a fail that names the code. When the code cannot be read, `run` exits 1 and says `the game exited before its results were read; end scripts sent with run without quit`. It also says how many commands had no result read. Those commands count as neither passed nor failed.
 
 ### Asking the game what it offers
 
@@ -203,19 +263,20 @@ ok quit exit_code=0
 
 ### launch
 
-`launch [--bin NAME | --example NAME | --game PATH] [--features F] [--release] [--seed N] [--port N] [--on-screen] [--timeout SECONDS] [--replace] [--json] [-- extra game arguments]`
+`launch [--bin NAME | --example NAME | --game PATH] [--features F] [--release] [--seed N] [--port N] [--on-screen] [--timeout DURATION] [--replace] [--json] [-- extra game arguments]`
 
 - With `--bin`, `--example`, or neither (the package's default binary), it runs `cargo build` and takes the executable from cargo's report. With `--game`, it starts that file and does not build.
 - It starts the executable itself, not `cargo run`, so the process id is the game's. The game runs in the current folder, detached, with its output in `.drive/game.log`.
 - The game gets `--drive-port`, `--seed` when you give one, `--drive-off-screen` unless you pass `--on-screen`, and then your extra arguments.
 - Without `--port`, it asks the OS for a free port. If the game runs but its port stays closed for 15 seconds, it kills the game and tries once more with a new port.
 - Ready means `drive/status` answers with the game's own `pid`, `render_ready` is true, and `render_frame_count` is at least 1. `--timeout` (default 60 seconds) limits the wait.
-- If the build fails, the game exits early, or the wait times out, it kills the game, removes the session file, and exits 1 with a plain message. An early exit shows the exit code and the last 20 lines of the log.
+- If the build fails, the game exits early, or the wait times out, it kills the game, removes the session file, and exits 2 with a plain message. An early exit shows the exit code and the last 20 lines of the log. Every launch failure exits 2.
 - If a session file exists and its game is still alive, `launch` refuses and names the pid and port. `--replace` quits that game first. A stale session file is removed with a one-line note.
-- `--json` prints one JSON object: the session fields below, plus `ready_after` (seconds) and `session` (the file's path). For example, on one line:
+- With `--port N`, `launch` first checks that nothing answers on that port, and refuses before it builds or starts anything. If a game with the driver answers, the message names its pid: `port 15702 is already used by pid 9120 (a game with the driver); run drive.py quit --port 15702 first, or pick another port`. Otherwise it says `port 15702 is already in use by another program; pick another port`.
+- `--json` prints one JSON object: the session fields below, plus `ok` (true), `ready_after` (seconds), `elapsed_ms` (the whole launch, including the build), and `session` (the file's path). A failure prints one object on standard output instead, `{"ok": false, "error": "<code>", "message": "..."}`, and the plain text still goes to standard error. The codes are `already_running`, `build_failed`, `port_in_use`, and `not_ready` (the game exited early, never became ready, or never opened its port). For example, on one line:
 
 ```json
-{"version": 1, "pid": 8812, "port": 51234, "seed": 7, "exe": "C:\\work\\game\\target\\debug\\examples\\driver_demo.exe", "args": ["--drive-port", "51234", "--seed", "7", "--drive-off-screen"], "log": "C:\\work\\game\\.drive\\game.log", "started_at": "2026-12-02T10:15:00Z", "cwd": "C:\\work\\game", "ready_after": 2.4, "session": ".drive/session.json"}
+{"version": 1, "pid": 8812, "port": 51234, "seed": 7, "exe": "C:\\work\\game\\target\\debug\\examples\\driver_demo.exe", "args": ["--drive-port", "51234", "--seed", "7", "--drive-off-screen"], "log": "C:\\work\\game\\.drive\\game.log", "started_at": "2026-12-02T10:15:00Z", "cwd": "C:\\work\\game", "ok": true, "ready_after": 2.4, "elapsed_ms": 9300, "session": ".drive/session.json"}
 ```
 
 `--on-screen` only leaves out `--drive-off-screen`. It does not add `--drive-on-screen`.
@@ -240,37 +301,67 @@ ok quit exit_code=0
 
 `exe`, `log`, and `cwd` are absolute paths in the OS's own form (backslashes on Windows, which JSON escapes as `\\`). `seed` is null when none was given. `started_at` is ISO 8601 in UTC. A client that sees a `version` it does not know should not use the file.
 
+#### Finding the session from any folder
+
+By default the file is `./.drive/session.json`, so `drive.py` must run in the folder where the game was launched. To work from another folder, name the file. The first rule that applies wins:
+
+1. `--port N` (the session is ignored).
+2. `--session PATH`, a global option that goes before the action, as in `python tools/drive.py --session /work/game/.drive/session.json run tests/buy.drive`.
+3. The environment variable `DRIVE_SESSION`, with the same kind of path.
+4. `./.drive/session.json`.
+5. The port 15702.
+
+`launch` writes the session file at the chosen path and the game log as `game.log` in the same folder. `quit`, `run`, `send`, and the other actions read the file from there. When nothing answers, the message names the file that was looked at.
+
 When `--port` is not given, every `drive.py` action reads the file. It checks that the process is alive and that `drive/status` answers with the same `pid`. If not, it removes the file and stops with `the game from .drive/session.json (pid N) is gone` or `port P now answers with pid M, not pid N`, followed by `; run drive.py launch again`. A process that is alive but does not answer is reported and the file stays. An explicit `--port` ignores the session. A leftover `.drive/session.json` in the current folder takes precedence over the default port 15702, and it is removed with a message when it is stale. With no session file and no `--port`, the port is 15702; if nothing answers there, the message adds `no .drive/session.json in <folder>; run drive.py launch here, or pass --port`.
 
 ### quit
 
-`quit [--timeout SECONDS] [--json]` reads `drive/status`, sends the `quit` command, waits for the process to end (default 10 seconds), kills it after that, and deletes the session file.
+`quit [--timeout DURATION] [--json]` reads `drive/status`, sends the `quit` command, waits for the process to end (default 10 seconds), kills it after that, and deletes the session file.
 
 - On Windows it reads the real exit code: `ok quit exit_code=0`. The `ok` prefix appears only when the code is 0; otherwise it prints `quit exit_code=1 (the game reported a failure)`.
 - Elsewhere it cannot read the exit code. It reports the verdict from the last status instead (1 when any `*_failed` counter is above 0, else 0): `ok quit verdict=0 (exit code not readable on this OS)`, or `quit verdict=1 (exit code not readable on this OS; the driver's verdict)`.
-- With `--json`, the object has `pid`, `exit_code`, `verdict`, `killed`, and `ok` (true when the result is 0).
+- With `--json`, the object has `pid`, `exit_code`, `verdict`, `killed`, `ok` (true when the result is 0), and `elapsed_ms`.
 - If it had to kill the game, it prints `killed pid=N after 10s` and exits 1.
-- Its own exit code is the game's exit code when it can be read (Windows), else the verdict (0 or 1), and 1 when the game was killed. A test runner can use `drive.py quit` as the pass or fail result. Errors in drive.py itself keep their usual codes (2 when the game is not reachable, 3 for a BRP error).
-- With `--port` and no session, it sends `quit` and reports only that it was sent.
+- Its exit code is 0 when the game exited with code 0. It is 1 when the game exited with any other code, was killed, or (when the code cannot be read) the driver's verdict was 1. The real code is in the message and in `--json` as `exit_code`. A test runner can use `drive.py quit` as the pass or fail result.
+- When there is no game to quit, it exits 2. If the session file names a pid that has already exited, it says so, with the exit code when it can be read and the last line of the game log: `no game is running: pid 18244 (from .drive/session.json) has exited with code 101. Last log line: thread 'main' panicked at src/shop.rs:57 ...`. It removes the stale session file.
+- With `--port` and no session, it sends `quit` and reports only that it was sent. If nothing answers on that port, it exits 2. With `--json` it prints `{"ok": true, "sent": true, "port": N, "tracked": false, "elapsed_ms": M}`.
 
 ### Exit codes
 
 | Command | Code | Meaning |
 | --- | --- | --- |
 | `launch` | 0 | The game is ready. |
-| `launch` | 1 | The build failed, the game exited early, the wait timed out, or a live game is already in the session. |
-| `quit` | 0 | The game passed. |
-| `quit` | 1 | A check or command failed, or the game had to be killed. |
-| `quit` | 2 | The game's script never ran. |
-| `quit` | 3 | The game exited early. |
-| `quit` | 101 | The game panicked. |
-| any | 2 | drive.py's own error: the game is not reachable, or a stale session was found. |
-| any | 3 | The game answered with a BRP error. |
-| any | 130 | Interrupted with Ctrl-C. |
+| `launch` | 2 | The build failed, the game exited early, the wait timed out, the port is in use, or a live game is already in the session. |
+| `quit` | 0 | The game exited with code 0. |
+| `quit` | 1 | The game exited with another code, or had to be killed. |
+| `quit` | 2 | There is no game to quit. |
+| `run`, `send --wait`, `send-file --wait`, `wait` | 0 | Everything passed. |
+| `run`, `send --wait`, `send-file --wait`, `wait` | 1 | A command failed or was skipped, an id is missing, or the wait timed out. |
+| any | 2 | Nothing could run: bad usage, the game is not reachable, a stale session was found, the game answered with an error, or a launch failed. |
+| any | 130 | Interrupted with Ctrl-C (the shell convention for an interrupt). |
 
-`quit` returns the game's own exit code (or the verdict where the code is not readable), so the codes 0, 1, 2, 3, and 101 above come from the game. A `quit` code of 2 or 3 can also be drive.py's own error. The printed line says which one it is.
+The game's own exit codes (see [Exit codes](#exit-codes) of the launch file) are shown in the message and in `--json` as `exit_code`. `quit` and `run` turn every code other than 0 into 1.
 
 A game repo should add `.drive/` to its `.gitignore`.
+
+## Python tools: requirements
+
+- Python 3.10 or newer (tested on 3.15). On Windows, use `py -3` when `python` opens the Microsoft Store.
+- There is nothing to install with pip for `drive.py` and the checker scripts. They use only the standard library.
+
+The tools in `tools/`:
+
+- `drive.py`: drives a running game from a shell (send, run, wait, launch, quit, list).
+- `run_demo_scripts.py`: runs every script in `scripts/` through the demo and checks each exit code.
+- `check_format_examples.py`: checks that the examples in `docs/script-format.md` match `tests/data/script_format_examples.tsv`.
+- `check_failure_counters.py`: checks that every kind of failure has its own `*_failed` counter.
+- `command_table.py`: prints a markdown outline of every script command from `src/commands.rs`.
+- `test_drive.py`: unit tests for `drive.py` that need no game. Run `python -I -m unittest discover -s tools -p "test_*.py"`.
+- `drive_client.py`: a Python client for pytest and other test harnesses (see "Python client (pytest)").
+- `test_drive_client.py` and `test_drive_status.py`: unit tests for `drive_client.py` and for the `status` text of `drive.py`, run by the same command.
+
+`drive_client.py` is a Python client for test harnesses; it also uses only the standard library. Its sample tests in `tools/pytest_example/` also need pytest: run `pip install pytest` (pytest 8 or newer). See "Python client (pytest)" below.
 
 ## Python client (pytest)
 
@@ -356,7 +447,7 @@ A failure is a failed `expect`, a `wait_until` that timed out, a target that cou
 
 Every failure message in `errors` starts with where the command came from: `scripts/menu.drive:14: expect player_hp >= 3: expected at least 3, got 2` for a script line (the path as given on the command line, then the line number and the original text), and `command 7: expect player_hp >= 3: ...` for a command sent over `drive/send`. Each dropped command gets a `skipped` entry in `results`, with the message `skipped after the failure at scripts/menu.drive:14`.
 
-Mark a command that must run even after a failure, such as a final screenshot, with `always`: a word before the command in a `.drive` file (`always screenshot out/after.png`), or `"always": true` in a JSON command (`{"command":"screenshot","path":"out/after.png","always":true}`). `on_failure continue` (JSON `{"command":"on_failure","action":"continue"}`) keeps every command running after a failure, so one run reports every failure and `quit` still exits with code 1; `on_failure stop` switches back. See `scripts/demo_stop.drive` (exits 0) and `scripts/demo_stop_fail.drive` (exits 1).
+Mark a command that must run even after a failure, such as a final screenshot, with `always`: a word before the command in a `.drive` file (`always screenshot out/after.png`), or `"always": true` in a JSON command (`{"command":"screenshot","path":"out/after.png","always":true}`). `on_failure continue` (JSON `{"command":"on_failure","action":"continue"}`) keeps every command running after a failure, so one run reports every failure and `quit` still exits with code 1; `on_failure stop` switches back. `on_failure continue_expects` sits between the two: a failed `expect` or `read` is recorded and the run goes on, but any other failed command stops the run like `stop`. See `scripts/demo_continue_expects.drive` (exits 0) and `scripts/demo_continue_expects_fail.drive` (exits 1). See `scripts/demo_stop.drive` (exits 0) and `scripts/demo_stop_fail.drive` (exits 1).
 
 A script with `expect` lines is a self-checking test: the process exits with code 1 if any check failed, so a test runner only needs the exit code. A final `quit` is optional, because the end of a script quits (see [Exit codes](#exit-codes)). Try `cargo run --example driver_demo -- --drive-script scripts/demo_checks.jsonl` (exits 0) and `scripts/demo_checks_fail.jsonl` (exits 1).
 

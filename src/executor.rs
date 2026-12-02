@@ -24,7 +24,7 @@ use crate::{
     real_input::RealInputBlocking,
     remote_call::queue_remote_call,
     render_readiness::RenderReadiness,
-    screenshot::{ScreenshotCrop, request_screenshot},
+    screenshot::{ScreenshotCrop, request_screenshot, screenshot_result_value},
     script_file::GAME_EXITED_EARLY_EXIT_CODE,
     seed::queue_set_seed,
     state_handlers::queue_state_operation,
@@ -119,6 +119,8 @@ pub fn refresh_window_status(
     let os_minimized = primary_entity.and_then(winit_reports_minimized);
     let os_focused = primary_entity.and_then(winit_reports_focus);
     status.refresh_window_state(physical_size, os_minimized, os_focused);
+    status.window_logical_size =
+        primary_window.map(|(_, window)| [window.width(), window.height()]);
 }
 
 fn winit_reports_minimized(window_entity: Entity) -> Option<bool> {
@@ -308,6 +310,22 @@ pub fn execute_driver_steps(
                         break;
                     }
                 },
+                // Handled here, not in `apply_step`, because the result value needs the window's
+                // logical size.
+                DriverStep::Screenshot {
+                    path,
+                    region,
+                    padding,
+                } => {
+                    let crop = region.map(|rectangle| ScreenshotCrop { rectangle, padding });
+                    let window_size = status.window_logical_size;
+                    status.note_command_value(screenshot_result_value(
+                        &path,
+                        crop.as_ref(),
+                        window_size,
+                    ));
+                    request_screenshot(&mut commands, &mut status, path, crop);
+                }
                 DriverStep::Gamepad { slot, action } => {
                     if let Err(problem) = injectors.gamepad.apply(slot, action, &mut commands) {
                         status.record_error(format!("{}: {problem}", action.command_name()));
@@ -471,19 +489,6 @@ fn apply_step(
         DriverStep::Rotate { delta } => injector.rotate(*delta),
         DriverStep::Pan { delta } => injector.pan(*delta),
         DriverStep::DoubleTap => injector.double_tap(),
-        DriverStep::Screenshot {
-            path,
-            region,
-            padding,
-        } => request_screenshot(
-            commands,
-            status,
-            path.clone(),
-            (*region).map(|rectangle| ScreenshotCrop {
-                rectangle,
-                padding: *padding,
-            }),
-        ),
         DriverStep::Window(action) => queue_window_action(commands, *action),
         DriverStep::Focus { focused } => injector.focus(*focused)?,
         DriverStep::FileDrag(action) => injector.file_drag_and_drop(action.clone())?,
@@ -508,6 +513,7 @@ fn apply_step(
         | DriverStep::WaitUntilDrawn { .. }
         | DriverStep::WaitUntil { .. }
         | DriverStep::Quit
+        | DriverStep::Screenshot { .. }
         | DriverStep::Check { .. }
         | DriverStep::Log { .. }
         | DriverStep::ReadCheck { .. }
@@ -1082,6 +1088,38 @@ mod tests {
         assert_eq!(status.commands_skipped, 0);
         assert_eq!(status.checks_failed, 1);
         assert!(written::<AppExit>(&app).is_empty());
+    }
+
+    #[test]
+    fn on_failure_continue_expects_survives_a_failed_expect_but_not_a_failed_action() {
+        let mut app = log_app();
+        app.add_message::<AppExit>();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "on_failure continue_expects",
+                "expect state == NameEntry",
+                "expect state == Playing",
+                r#"log "{nope}""#,
+                "expect state == Playing",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Ok),
+                (2, CommandOutcome::Ok),
+                (3, CommandOutcome::Failed),
+                (4, CommandOutcome::Failed),
+                (5, CommandOutcome::Skipped)
+            ]
+        );
+        assert_eq!(status.commands_skipped, 1);
+        assert_eq!(status.checks_failed, 1);
     }
 
     #[test]

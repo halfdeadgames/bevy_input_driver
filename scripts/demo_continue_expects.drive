@@ -1,0 +1,11 @@
+# on_failure continue_expects for examples/driver_demo.rs, passing case. Run from the crate folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_continue_expects.drive --seed 42
+# expected exit code: 0
+# Expected: every command passes under continue_expects, so nothing is skipped and the process
+# exits with code 0.
+wait_until_drawn
+on_failure continue_expects
+expect button_is_green == false
+read square_top_left
+expect button_is_green == false
+quit

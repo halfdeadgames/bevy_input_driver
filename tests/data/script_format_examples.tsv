@@ -47,6 +47,7 @@ release_all	{"command":"release_all"}
 quit	{"command":"quit"}
 on_failure continue	{"command":"on_failure","action":"continue"}
 on_failure stop	{"command":"on_failure","action":"stop"}
+on_failure continue_expects	{"command":"on_failure","action":"continue_expects"}
 always screenshot out/after.png	{"command":"screenshot","path":"out/after.png","always":true}
 always quit	{"command":"quit","always":true}
 set_seed 42	{"command":"set_seed","seed":42}
