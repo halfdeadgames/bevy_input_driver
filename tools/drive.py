@@ -112,12 +112,15 @@ def emit_error(code, message, **extra):
 
 
 def exit_for_reply_error(error, origin=None):
-    """Reports an error reply from the game and exits EXIT_BRP_ERROR."""
-    print(json.dumps(error, indent=2), file=sys.stderr)
-    if origin:
-        report_script_line(error, origin)
+    """Reports an error reply from the game in plain words and exits EXIT_BRP_ERROR.
+
+    Standard error gets one line: the file line the error points at when the commands came from
+    a file, else "error: <message>". Under --json, standard output also gets one error object.
+    """
+    message = error.get("message", "") if isinstance(error, dict) else str(error)
+    if not (origin and report_script_line(error, origin)):
+        print(f"error: {message}", file=sys.stderr)
     if JSON_OUTPUT:
-        message = error.get("message", "") if isinstance(error, dict) else str(error)
         print(
             json.dumps(
                 {"ok": False, "error": "error_reply", "message": str(message), "details": error}
@@ -158,11 +161,17 @@ def split_script_error(message, source_lines):
 
 
 def report_script_line(error, origin):
-    """Maps a "command N: ..." error back to a line of the file the commands came from."""
+    """Maps a "command N: ..." error back to a line of the file the commands came from.
+
+    Prints "<path> line N: <message>" on standard error and returns True, or returns False when
+    the error names no command of the file.
+    """
     path, source_lines = origin
     line, message = split_script_error(error.get("message", ""), source_lines)
-    if line is not None:
-        print(f"{path} line {line}: {message}", file=sys.stderr)
+    if line is None:
+        return False
+    print(f"{path} line {line}: {message}", file=sys.stderr)
+    return True
 
 
 def call(port, method, parameters=None, origin=None, timeout=10):

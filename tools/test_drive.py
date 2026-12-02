@@ -522,6 +522,34 @@ class JsonOutputTestCase(unittest.TestCase):
         )
 
 
+class ErrorReplyTextTests(JsonOutputTestCase):
+    def reply_error(self, error, origin=None):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as exited:
+                drive.exit_for_reply_error(error, origin)
+        return exited.exception.code, output.getvalue(), errors.getvalue()
+
+    def test_an_error_reply_is_one_plain_line(self):
+        error = {"code": -32602, "message": 'command 0: no check named "scor"'}
+        code, output, errors = self.reply_error(error)
+        self.assertEqual(code, drive.EXIT_BRP_ERROR)
+        self.assertEqual(output, "")
+        self.assertEqual(errors, 'error: command 0: no check named "scor"\n')
+
+    def test_an_error_reply_from_a_file_names_the_file_line_once(self):
+        error = {"code": -32602, "message": 'command 1: no check named "scor"'}
+        code, output, errors = self.reply_error(error, ("t.drive", [3, 7]))
+        self.assertEqual(code, drive.EXIT_BRP_ERROR)
+        self.assertEqual(errors, 't.drive line 7: no check named "scor"\n')
+
+    def test_under_json_stdout_gets_one_object(self):
+        drive.set_json_output(True)
+        code, output, errors = self.reply_error({"code": -32602, "message": "bad"})
+        self.assertEqual(json.loads(output)["error"], "error_reply")
+        self.assertEqual(errors, "error: bad\n")
+
+
 class RunRefusalTests(JsonOutputTestCase):
     def test_empty_file_is_refused_before_sending(self):
         path = self.write_file("empty.drive", "# only a comment\n\n")
