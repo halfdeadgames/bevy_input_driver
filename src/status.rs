@@ -278,8 +278,10 @@ pub struct CommandResult {
     /// Why it failed or was skipped; none when it is ok, except that a `read` whose check
     /// returned an error is ok with no `value` and the reason here as `error: <problem>`.
     pub message: Option<String>,
-    /// What a `read` command read, as JSON; absent for every other command, and for a `read`
-    /// that failed or whose check returned an error.
+    /// What the command produced, as JSON: the value a `read` read, the path and region of a
+    /// `screenshot`, or the reply of a `remote` method. Absent for every other command, for a
+    /// `remote` whose reply is `null`, and for a command that failed or whose check returned
+    /// an error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
 }

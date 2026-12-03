@@ -355,6 +355,8 @@ A name in braces is replaced by the value of the check with that name, read when
 
 `world.mutate_resources` is a bare word because `.` is allowed. A method that is not a bare word is quoted. The JSON rules still apply: the method must not be empty or start with `drive/`.
 
+The method's reply becomes the `value` of the command's result and is printed after `=`. The printed line cuts it at 100 characters, but the result keeps the whole reply. A `null` reply leaves the result without a `value`. The reply is not compared.
+
 ## 6. `expect` and comparisons (G1)
 
 Grammar:
@@ -406,7 +408,7 @@ A non-number on the right of `<`, `<=`, `>`, or `>=` is a parse error (section 7
 
 The failing line is shown in its original text form. A JSON Lines script shows the JSON line as the text. A command sent over `drive/send` has no line, so its prefix is `command <id>: <text>: <reason>` (for example `command 7: expect state == Playing: expected "Playing", got "Menu"`), where the text is the text line of a string item or the compact JSON of an object item. `drive/send` replies with the ids of the commands it queued.
 
-Every queued command also gets one entry in the `results` list of `drive/status`: `{"id":17,"source":"scripts/menu.drive","line":9,"text":"expect GameState == Playing","outcome":"failed","message":"..."}`. The outcome is `ok`, `failed`, or `skipped`; `message` is null when the outcome is `ok` (except for a `read` whose check returned an error, which is `ok` with the message `error: <problem>`), and `line` is null for `drive/send`. A `read` also adds `"value"` with what it read; no other command has that key. The list keeps the latest 200 results, oldest first.
+Every queued command also gets one entry in the `results` list of `drive/status`: `{"id":17,"source":"scripts/menu.drive","line":9,"text":"expect GameState == Playing","outcome":"failed","message":"..."}`. The outcome is `ok`, `failed`, or `skipped`; `message` is null when the outcome is `ok` (except for a `read` whose check returned an error, which is `ok` with the message `error: <problem>`), and `line` is null for `drive/send`. A `read` adds `"value"` with what it read, a `screenshot` adds its path and region, and a `remote` adds the method's reply unless it is `null`. No other command has that key. The list keeps the latest 200 results, oldest first.
 
 ### Built-in checks: state, resource, component, exists, and visible
 

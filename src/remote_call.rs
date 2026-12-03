@@ -152,11 +152,20 @@ pub fn run_remote_call(
 }
 
 /// Queues a world command that calls the method and records a failure in [`DriverStatus`]. A
-/// success records nothing.
+/// reply other than `null` becomes the running command's result `value`; a `null` reply records
+/// nothing.
 pub fn queue_remote_call(commands: &mut Commands, method: String, parameters: Option<Value>) {
     commands.queue(move |world: &mut World| {
-        let Err(error) = run_remote_call(world, &method, parameters) else {
-            return;
+        let error = match run_remote_call(world, &method, parameters) {
+            Ok(Value::Null) => return,
+            Ok(reply) => {
+                // The called method may have removed `DriverStatus`; the reply is then dropped.
+                if let Some(mut status) = world.get_resource_mut::<DriverStatus>() {
+                    status.note_command_value(reply);
+                }
+                return;
+            }
+            Err(error) => error,
         };
         // The called method may have removed `DriverStatus`, and a failure must not crash.
         match world.get_resource_mut::<DriverStatus>() {
@@ -189,6 +198,10 @@ mod tests {
         })
     }
 
+    fn replies_null(In(_parameters): In<Option<Value>>) -> BrpResult {
+        Ok(Value::Null)
+    }
+
     fn watches_nothing(In(_parameters): In<Option<Value>>) -> BrpResult<Option<Value>> {
         Ok(None)
     }
@@ -200,6 +213,7 @@ mod tests {
                 .with_method_main("test/echo", echo_parameters)
                 .with_method_main("test/absent", reports_absent_parameters)
                 .with_method_main("test/fail", always_fails)
+                .with_method_main("test/null", replies_null)
                 .with_watching_method_main("test/watch", watches_nothing),
         )
         .init_resource::<DriverStatus>();
@@ -455,5 +469,36 @@ mod tests {
         let status = app.world().resource::<DriverStatus>();
         assert_eq!(status.remote_calls_failed, 0);
         assert!(status.errors.is_empty());
+    }
+
+    fn run_as_command(app: &mut App, method: &str) -> Option<Value> {
+        let origin = std::sync::Arc::new(crate::steps::CommandOrigin {
+            id: 1,
+            source: "drive/send".to_owned(),
+            line: None,
+            text: format!("remote {method}"),
+            always: false,
+            is_wait: false,
+        });
+        app.world_mut()
+            .resource_mut::<DriverStatus>()
+            .begin_command(origin);
+        call(app.world_mut(), method, Some(json!({"a": 1})));
+        let mut status = app.world_mut().resource_mut::<DriverStatus>();
+        status.finish_command();
+        assert_eq!(status.results.len(), 1);
+        status.results[0].value.clone()
+    }
+
+    #[test]
+    fn a_reply_becomes_the_command_result_value() {
+        let mut app = app_with_methods();
+        assert_eq!(run_as_command(&mut app, "test/echo"), Some(json!({"a": 1})));
+    }
+
+    #[test]
+    fn a_null_reply_stores_no_value() {
+        let mut app = app_with_methods();
+        assert_eq!(run_as_command(&mut app, "test/null"), None);
     }
 }
