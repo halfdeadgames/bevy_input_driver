@@ -81,10 +81,10 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `read` | `{"command":"read","check":"resource","arguments":{"type":"Score","path":".points"}}` (runs a check once and records its value in the `value` of its `results` entry, without passing or failing; takes `check` and `arguments` like `expect`, but no comparison; an unknown check name counts in `reads_failed`; text form: `read GameState`) |
 | `set_seed` | `{"command":"set_seed","seed":42}` (sets `DriverSeed`) |
 | `time_pause` / `time_resume` | `{"command":"time_pause"}` (pauses or resumes `Time<Virtual>`) |
-| `time_speed` | `{"command":"time_speed","factor":0.5}` (factor must be finite and above 0) |
-| `time_fixed_step` | `{"command":"time_fixed_step","milliseconds":16.667}` (every frame advances exactly that many milliseconds; the value must be above 0) |
-| `time_real` | `{"command":"time_real"}` (automatic real-time updates and speed 1.0; does not unpause) |
-| `step_frames` | `{"command":"step_frames","frames":5}` (resume, run exactly 5 frames, pause; at least 1) |
+| `time_speed` | `{"command":"time_speed","factor":0.5}` (factor must be finite, above 0, and at most 1000) |
+| `time_fixed_step` | `{"command":"time_fixed_step","milliseconds":16.667}` (every frame advances exactly that many milliseconds; the value must be above 0 and at most 10000) |
+| `time_real` | `{"command":"time_real"}` (automatic real-time updates; restores the speed and max delta the game had before the driver first changed them; does not unpause) |
+| `step_frames` | `{"command":"step_frames","frames":5}` (resume, run exactly 5 frames, then restore the earlier pause state; at least 1) |
 | `save_state` / `load_state` | `{"command":"save_state","path":"saves/slot1.txt"}` (runs your registered hook) |
 | `remote` | `{"command":"remote","method":"world.mutate_resources","params":{"resource":"my_game::Score","path":".points","value":7}}` (calls a BRP method inside the game; `params` is optional; see [Remote calls](#remote-calls)) |
 
@@ -619,7 +619,7 @@ Set the seed with `--seed 42` (or `--seed=42`) on the command line, with `InputD
 
 ## Time control
 
-`time_pause`, `time_resume`, and `time_speed` change `Time<Virtual>`, so only code that reads virtual time (including `FixedUpdate`) is affected. `time_fixed_step` switches `TimeUpdateStrategy` to a manual duration per frame, and `time_real` switches it back. `step_frames` expands to resume, wait the given number of frames, and pause, so call it while paused.
+`time_pause`, `time_resume`, and `time_speed` change `Time<Virtual>`, so only code that reads virtual time (including `FixedUpdate`) is affected. `time_fixed_step` switches `TimeUpdateStrategy` to a manual duration per frame, and `time_real` switches it back. `step_frames` remembers whether time was paused, resumes, waits the given number of frames, and restores that state, so a running game keeps running.
 
 ## Save and load hooks
 
@@ -868,7 +868,7 @@ You can call `add_remote_method` before or after adding `InputDriverPlugin`. The
 ## Gotchas
 
 - `wait_seconds` uses wall-clock time, so it keeps counting while virtual time is paused. `wait_frames` counts rendered frames and also keeps running.
-- `Time<Virtual>` clamps each frame's advance to its max delta (250 ms by default). A `time_fixed_step` above that raises the max delta to the step, and `time_real` restores 250 ms.
+- `Time<Virtual>` clamps each frame's advance to its max delta (250 ms by default). A `time_fixed_step` above that raises the max delta to the step, and `time_real` restores the game's own max delta (250 ms by default).
 - Real input is blocked once a script loads or a live command arrives (see [Blocking real input](#blocking-real-input)), so it does not mix with injected input. Send `real_input` with `blocked` set to false to play by hand.
 - Only one `RemotePlugin` may exist. An active driver adds it unless the game added its own first (see the top of this file); adding it after the driver panics. Add your own methods with `add_remote_method`.
 - Screenshot paths are relative to the process working directory. Parent folders are created. Use a `.png` extension, since the format follows the extension.

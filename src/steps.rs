@@ -101,6 +101,7 @@ pub fn character_for_key_code(key_code: KeyCode) -> Option<char> {
 
 /// One primitive action the executor performs.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum DriverStep {
     /// Press a key.
     KeyDown {
@@ -272,9 +273,10 @@ pub enum DriverStep {
         /// Wall-clock seconds before giving up.
         timeout_seconds: f32,
     },
-    /// Unpause game time for a `step_frames` command and remember that it is in flight.
+    /// Remember the pause state, unpause game time for a `step_frames` command, and remember that
+    /// it is in flight.
     BeginSteppedFrames,
-    /// Pause game time again at the end of a `step_frames` command.
+    /// Restore the pause state from before the `step_frames` command.
     EndSteppedFrames,
     /// The steps up to the matching [`DriverStep::EndCommand`] belong to this command, so a
     /// failure while they run is reported against it.
@@ -963,7 +965,7 @@ impl DriverQueue {
         self.steps.push_back(DriverStep::ReleaseAll);
         if was_stepping_frames {
             self.steps
-                .push_back(DriverStep::Time(TimeControlAction::Pause));
+                .push_back(DriverStep::Time(TimeControlAction::EndFrameStepping));
         }
         self.steps.push_back(DriverStep::EndFrame);
         let mut skipped = Vec::new();
@@ -1034,8 +1036,8 @@ impl DriverQueue {
 
     /// Drops every pending step and wait, then queues a release of everything held.
     ///
-    /// When a `step_frames` command has unpaused time and not yet paused it again, the queue also
-    /// pauses time again so the cleared command cannot leave the game running.
+    /// When a `step_frames` command has unpaused time and not yet restored it, the queue also
+    /// restores the pause state from before the command.
     pub fn clear_and_release_all(&mut self) {
         let was_stepping_frames = std::mem::take(&mut self.stepping_frames);
         self.steps.clear();
@@ -1045,7 +1047,7 @@ impl DriverQueue {
         self.steps.push_back(DriverStep::ReleaseAll);
         if was_stepping_frames {
             self.steps
-                .push_back(DriverStep::Time(TimeControlAction::Pause));
+                .push_back(DriverStep::Time(TimeControlAction::EndFrameStepping));
         }
         self.steps.push_back(DriverStep::EndFrame);
     }
@@ -1941,7 +1943,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_during_step_frames_queues_a_pause() {
+    fn clearing_during_step_frames_queues_the_restore() {
         let mut queue = DriverQueue::default();
         queue.set_stepping_frames(true);
         queue.clear_and_release_all();
@@ -1949,7 +1951,7 @@ mod tests {
             Vec::from(queue.steps.clone()),
             vec![
                 DriverStep::ReleaseAll,
-                DriverStep::Time(TimeControlAction::Pause),
+                DriverStep::Time(TimeControlAction::EndFrameStepping),
                 DriverStep::EndFrame
             ]
         );

@@ -1828,6 +1828,17 @@ mod tests {
     }
 
     #[test]
+    fn time_speed_and_fixed_step_are_capped_in_text() {
+        assert!(parse_text_line("time_speed 1000").is_ok());
+        let error = parse_error("time_speed 1001");
+        assert!(error.message.contains("at most 1000"), "{}", error.message);
+        assert!(parse_text_line("time_fixed_step 10000").is_ok());
+        assert!(parse_text_line("time_fixed_step 10s").is_ok());
+        let error = parse_error("time_fixed_step 10001");
+        assert!(error.message.contains("at most 10000"), "{}", error.message);
+    }
+
+    #[test]
     fn wait_seconds_is_capped_at_3600_in_text() {
         assert!(parse_text_line("wait_seconds 3600").is_ok());
         let error = parse_error("wait_seconds 3601");

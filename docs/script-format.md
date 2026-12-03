@@ -85,7 +85,7 @@ A duration token (`5s`, `250ms`) is accepted only where the field is a time in s
 | `wait_seconds` `seconds` | seconds, `f32`, 0 to 3600 | `5s`, `250ms` | `250ms` becomes `0.25` |
 | `wait_until_drawn` `timeout_seconds` | seconds, `f32` | `30s`, `500ms` | `500ms` becomes `0.5` |
 | `wait_until` `timeout_seconds` | seconds, `f32` | `5s`, `500ms` | `500ms` becomes `0.5` |
-| `time_fixed_step` `milliseconds` | milliseconds, `f64` | `16ms`, `0.016s` | `0.016s` becomes `16.0` |
+| `time_fixed_step` `milliseconds` | milliseconds, `f64`, above 0 to 10000 | `16ms`, `0.016s` | `0.016s` becomes `16.0` |
 
 A plain number in these fields is allowed and means the field's own unit, exactly as in JSON: `wait_seconds 5` equals `wait_seconds 5s`. Frame counts are never durations. Conversion is plain division or multiplication by 1000 in `f64`, then narrowed to the field type; a result that falls outside the field's rules (for example `timeout_seconds` of `0s`) is rejected by the same check JSON uses.
 
@@ -307,8 +307,8 @@ A failure is a failed `expect`, a `wait_until` that timed out, a target that cou
 | --- | --- | --- | --- | --- |
 | `time_pause` | | | `time_pause` | `{"command":"time_pause"}` |
 | `time_resume` | | | `time_resume` | `{"command":"time_resume"}` |
-| `time_speed` | `factor` | | `time_speed 2.0` | `{"command":"time_speed","factor":2.0}` |
-| `time_fixed_step` | `milliseconds` (number or duration) | | `time_fixed_step 16ms` | `{"command":"time_fixed_step","milliseconds":16.0}` |
+| `time_speed` | `factor` (above 0 to 1000) | | `time_speed 2.0` | `{"command":"time_speed","factor":2.0}` |
+| `time_fixed_step` | `milliseconds` (number or duration, above 0 to 10000) | | `time_fixed_step 16ms` | `{"command":"time_fixed_step","milliseconds":16.0}` |
 | `time_real` | | | `time_real` | `{"command":"time_real"}` |
 | `step_frames` | `frames` | | `step_frames 120` | `{"command":"step_frames","frames":120}` |
 

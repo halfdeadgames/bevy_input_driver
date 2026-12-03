@@ -6,6 +6,7 @@ use std::path::Path;
 use bevy::{
     ecs::{
         message::{MessageUpdateSystems, Messages},
+        schedule::SystemCondition,
         system::{NonSendMarker, SystemParam},
     },
     input::{
@@ -166,18 +167,44 @@ fn clear_focus_independent_messages(mut messages: FocusIndependentMessages) {
     messages.clear_all();
 }
 
+// The game's own `CursorOptions::hit_test`, kept on the window while the driver holds it false.
+#[derive(Component, Debug, Clone, Copy)]
+struct GameHitTest(bool);
+
 // `CursorOptions::hit_test` is false so the operating system sends real pointer events to the
 // window below. Writing only on a difference keeps `Changed<CursorOptions>` quiet otherwise.
 fn apply_cursor_hit_test(
     blocking: Res<RealInputBlocking>,
-    mut cursor_options: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut commands: Commands,
+    mut windows: Query<(Entity, &mut CursorOptions, Option<&GameHitTest>), With<PrimaryWindow>>,
 ) {
-    let hit_test = !blocking.is_blocked();
-    for mut options in &mut cursor_options {
-        if options.hit_test != hit_test {
-            options.hit_test = hit_test;
+    for (window, mut options, remembered) in &mut windows {
+        if blocking.is_blocked() {
+            if remembered.is_none() {
+                commands
+                    .entity(window)
+                    .insert(GameHitTest(options.hit_test));
+            }
+            if options.hit_test {
+                options.hit_test = false;
+            }
+        } else if let Some(game_value) = remembered {
+            if options.hit_test != game_value.0 {
+                options.hit_test = game_value.0;
+            }
+            commands.entity(window).remove::<GameHitTest>();
         }
     }
+}
+
+type NewPrimaryWindowCursor = (
+    With<PrimaryWindow>,
+    With<CursorOptions>,
+    Or<(Added<PrimaryWindow>, Added<CursorOptions>)>,
+);
+
+fn primary_window_appeared(windows: Query<(), NewPrimaryWindowCursor>) -> bool {
+    !windows.is_empty()
 }
 
 // bevy_gilrs writes real gamepad events in `PreUpdate` whatever the window focus, and bevy_input
@@ -382,7 +409,9 @@ impl Plugin for DriverRealInputPlugin {
                         .after(forget_disconnected_hidden_gamepads)
                         .before(gamepad_event_processing_system),
                     copy_blocking_into_status,
-                    apply_cursor_hit_test.run_if(resource_changed::<RealInputBlocking>),
+                    apply_cursor_hit_test.run_if(
+                        resource_changed::<RealInputBlocking>.or_eager(primary_window_appeared),
+                    ),
                 ),
             );
     }
@@ -618,6 +647,49 @@ mod tests {
             "a steady state must not be written again"
         );
 
+        app.world_mut()
+            .resource_mut::<RealInputBlocking>()
+            .set_blocked(false);
+        app.update();
+        assert_eq!(hit_test_of(&app, window), Some(true));
+    }
+
+    #[test]
+    fn a_game_set_hit_test_false_survives_block_and_unblock() {
+        let mut app = app_with_real_input();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        if let Some(mut options) = app.world_mut().get_mut::<CursorOptions>(window) {
+            options.hit_test = false;
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<RealInputBlocking>()
+            .set_blocked(true);
+        app.update();
+        assert_eq!(hit_test_of(&app, window), Some(false));
+        app.world_mut()
+            .resource_mut::<RealInputBlocking>()
+            .set_blocked(false);
+        app.update();
+        assert_eq!(hit_test_of(&app, window), Some(false));
+    }
+
+    #[test]
+    fn a_window_that_spawns_while_blocked_gets_hit_test_false() {
+        let mut app = app_with_real_input();
+        app.world_mut()
+            .resource_mut::<RealInputBlocking>()
+            .set_blocked(true);
+        app.update();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        app.update();
+        assert_eq!(hit_test_of(&app, window), Some(false));
         app.world_mut()
             .resource_mut::<RealInputBlocking>()
             .set_blocked(false);

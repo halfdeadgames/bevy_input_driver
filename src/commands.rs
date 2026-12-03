@@ -20,6 +20,7 @@ use crate::{
     render_readiness::SETTLED_RENDER_FRAMES,
     suggest,
     targets::NAME_TARGET,
+    time_control::{MAXIMUM_FIXED_STEP_MILLISECONDS, MAXIMUM_SPEED_FACTOR},
 };
 
 /// A position in logical pixels in the primary window, origin top left.
@@ -1212,13 +1213,19 @@ impl DriverCommand {
             {
                 Some("wait_until timeout_seconds must be above 0 and at most 3600")
             }
-            Self::TimeSpeed { factor } if !factor.is_finite() || *factor <= 0.0 => {
-                Some("time_speed factor must be a finite number above 0")
+            Self::TimeSpeed { factor }
+                if !factor.is_finite() || *factor <= 0.0 || *factor > MAXIMUM_SPEED_FACTOR =>
+            {
+                Some("time_speed factor must be a finite number above 0 and at most 1000")
             }
             Self::TimeFixedStep { milliseconds }
-                if !milliseconds.is_finite() || *milliseconds <= 0.0 =>
+                if !milliseconds.is_finite()
+                    || *milliseconds <= 0.0
+                    || *milliseconds > MAXIMUM_FIXED_STEP_MILLISECONDS =>
             {
-                Some("time_fixed_step milliseconds must be a finite number above 0")
+                Some(
+                    "time_fixed_step milliseconds must be a finite number above 0 and at most 10000",
+                )
             }
             Self::StepFrames { frames: 0 } => Some("step_frames frames must be at least 1"),
             Self::GamepadSetButton { value, .. } if !(0.0..=1.0).contains(value) => {
@@ -2331,6 +2338,22 @@ mod tests {
              a command"
         );
         assert!(parse_command_text(r#"{"command":"remote","method":"drive/send"}"#).is_err());
+    }
+
+    #[test]
+    fn time_speed_and_fixed_step_have_inclusive_upper_limits() {
+        assert!(parse_command_text(r#"{"command":"time_speed","factor":1000}"#).is_ok());
+        assert!(parse_command_text(r#"{"command":"time_speed","factor":1001}"#).is_err());
+        assert!(parse_command_text(r#"{"command":"time_speed","factor":1e30}"#).is_err());
+        assert!(
+            parse_command_text(r#"{"command":"time_fixed_step","milliseconds":10000}"#).is_ok()
+        );
+        assert!(
+            parse_command_text(r#"{"command":"time_fixed_step","milliseconds":10001}"#).is_err()
+        );
+        assert!(
+            parse_command_text(r#"{"command":"time_fixed_step","milliseconds":1e15}"#).is_err()
+        );
     }
 
     #[test]

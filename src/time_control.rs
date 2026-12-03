@@ -12,11 +12,30 @@ use bevy::{
 
 use crate::status::{DriverStatus, FailedOperation, note_operation_failure_in_world};
 
-// Bevy's own default, which `Time<Virtual>` does not expose publicly.
-const DEFAULT_VIRTUAL_MAXIMUM_DELTA: Duration = Duration::from_millis(250);
+/// The largest `time_speed` factor. Bevy panics when the frame delta times the speed overflows a
+/// `Duration`.
+pub(crate) const MAXIMUM_SPEED_FACTOR: f32 = 1000.0;
+
+/// The largest `time_fixed_step` length. A longer step makes `FixedUpdate` run too often in one
+/// frame.
+pub(crate) const MAXIMUM_FIXED_STEP_MILLISECONDS: f64 = 10_000.0;
+
+/// The game's own `Time<Virtual>` settings, saved the first time the driver changes them so
+/// `time_real` can give them back, and the pause state from before `step_frames`.
+#[derive(Resource, Debug, Default)]
+struct SavedGameTime {
+    maximum_delta: Option<Duration>,
+    relative_speed: Option<f32>,
+    paused_before_stepping: Option<bool>,
+}
+
+fn saved_game_time(world: &mut World) -> Mut<'_, SavedGameTime> {
+    world.get_resource_or_insert_with(SavedGameTime::default)
+}
 
 /// One change to the game clock, applied by a world command.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum TimeControlAction {
     /// Stop `Time<Virtual>`.
     Pause,
@@ -29,19 +48,27 @@ pub enum TimeControlAction {
         /// Milliseconds per frame.
         milliseconds: f64,
     },
-    /// Return to automatic real-time updates and speed 1.0, without changing the pause state.
+    /// Return to automatic real-time updates, and give back the speed and maximum frame delta the
+    /// game had before the driver first changed them, without changing the pause state.
     RealTime,
+    /// Remember whether time is paused, then let it run, for the frames of a `step_frames`.
+    BeginFrameStepping,
+    /// Restore the pause state remembered by [`TimeControlAction::BeginFrameStepping`].
+    EndFrameStepping,
 }
 
 /// Why a [`TimeControlAction`] could not be applied.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TimeControlError {
     /// A time resource is missing, so `TimePlugin` is not part of the app.
     MissingResource(&'static str),
-    /// The speed is not a finite number above zero.
+    /// The speed is not a finite number above zero and at most 1000.
     InvalidSpeed(f32),
     /// The step cannot be represented as a duration.
     InvalidFixedStep(TryFromFloatSecsError),
+    /// The step is longer than 10000 milliseconds.
+    FixedStepTooLong(f64),
 }
 
 impl fmt::Display for TimeControlError {
@@ -51,10 +78,16 @@ impl fmt::Display for TimeControlError {
             Self::InvalidSpeed(factor) => {
                 write!(
                     formatter,
-                    "time speed {factor} is not a finite number above 0"
+                    "time speed {factor} is not a finite number above 0 and at most \
+                     {MAXIMUM_SPEED_FACTOR}"
                 )
             }
             Self::InvalidFixedStep(source) => write!(formatter, "invalid fixed step: {source}"),
+            Self::FixedStepTooLong(milliseconds) => write!(
+                formatter,
+                "fixed step {milliseconds} milliseconds is above the maximum of \
+                 {MAXIMUM_FIXED_STEP_MILLISECONDS}"
+            ),
         }
     }
 }
@@ -86,27 +119,65 @@ pub fn apply_time_action(
         TimeControlAction::Pause => virtual_time(world)?.pause(),
         TimeControlAction::Resume => virtual_time(world)?.unpause(),
         TimeControlAction::SetSpeed(factor) => {
-            if !factor.is_finite() || factor <= 0.0 {
+            if !factor.is_finite() || factor <= 0.0 || factor > MAXIMUM_SPEED_FACTOR {
                 return Err(TimeControlError::InvalidSpeed(factor));
             }
+            let game_speed = virtual_time(world)?.relative_speed();
+            saved_game_time(world)
+                .relative_speed
+                .get_or_insert(game_speed);
             virtual_time(world)?.set_relative_speed(factor);
         }
-        TimeControlAction::FixedStep { milliseconds } => {
-            let step = Duration::try_from_secs_f64(milliseconds / 1000.0)
-                .map_err(TimeControlError::InvalidFixedStep)?;
-            *update_strategy(world)? = TimeUpdateStrategy::ManualDuration(step);
-            // Otherwise `Time<Virtual>` clamps the step and the game advances less than asked.
-            let mut virtual_time = virtual_time(world)?;
-            if step > virtual_time.max_delta() {
-                virtual_time.set_max_delta(step);
+        TimeControlAction::FixedStep { milliseconds } => set_fixed_step(world, milliseconds)?,
+        TimeControlAction::RealTime => give_back_game_time(world)?,
+        TimeControlAction::BeginFrameStepping => {
+            let was_paused = virtual_time(world)?.is_paused();
+            saved_game_time(world).paused_before_stepping = Some(was_paused);
+            virtual_time(world)?.unpause();
+        }
+        TimeControlAction::EndFrameStepping => {
+            let was_paused = saved_game_time(world).paused_before_stepping.take();
+            match was_paused {
+                Some(true) => virtual_time(world)?.pause(),
+                Some(false) => virtual_time(world)?.unpause(),
+                None => {}
             }
         }
-        TimeControlAction::RealTime => {
-            *update_strategy(world)? = TimeUpdateStrategy::Automatic;
-            let mut virtual_time = virtual_time(world)?;
-            virtual_time.set_relative_speed(1.0);
-            virtual_time.set_max_delta(DEFAULT_VIRTUAL_MAXIMUM_DELTA);
-        }
+    }
+    Ok(())
+}
+
+fn set_fixed_step(world: &mut World, milliseconds: f64) -> Result<(), TimeControlError> {
+    if milliseconds > MAXIMUM_FIXED_STEP_MILLISECONDS {
+        return Err(TimeControlError::FixedStepTooLong(milliseconds));
+    }
+    let step = Duration::try_from_secs_f64(milliseconds / 1000.0)
+        .map_err(TimeControlError::InvalidFixedStep)?;
+    *update_strategy(world)? = TimeUpdateStrategy::ManualDuration(step);
+    let game_maximum_delta = virtual_time(world)?.max_delta();
+    saved_game_time(world)
+        .maximum_delta
+        .get_or_insert(game_maximum_delta);
+    // Otherwise `Time<Virtual>` clamps the step and the game advances less than asked.
+    let mut virtual_time = virtual_time(world)?;
+    if step > virtual_time.max_delta() {
+        virtual_time.set_max_delta(step);
+    }
+    Ok(())
+}
+
+fn give_back_game_time(world: &mut World) -> Result<(), TimeControlError> {
+    *update_strategy(world)? = TimeUpdateStrategy::Automatic;
+    let (speed, maximum_delta) = {
+        let mut saved = saved_game_time(world);
+        (saved.relative_speed.take(), saved.maximum_delta.take())
+    };
+    let mut virtual_time = virtual_time(world)?;
+    if let Some(speed) = speed {
+        virtual_time.set_relative_speed(speed);
+    }
+    if let Some(maximum_delta) = maximum_delta {
+        virtual_time.set_max_delta(maximum_delta);
     }
     Ok(())
 }
@@ -130,7 +201,8 @@ pub struct DriverTimeControlPlugin;
 
 impl Plugin for DriverTimeControlPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Last, report_time_state);
+        app.init_resource::<SavedGameTime>()
+            .add_systems(Last, report_time_state);
     }
 }
 
@@ -203,7 +275,84 @@ mod tests {
         assert_eq!(max_delta, Duration::from_millis(500));
         apply_time_action(&mut world, TimeControlAction::RealTime).expect("real time");
         let max_delta = world.resource::<Time<Virtual>>().max_delta();
-        assert_eq!(max_delta, DEFAULT_VIRTUAL_MAXIMUM_DELTA);
+        assert_eq!(max_delta, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn real_time_restores_the_game_set_max_delta_and_speed() {
+        let mut world = world_with_time();
+        {
+            let mut virtual_time = world.resource_mut::<Time<Virtual>>();
+            virtual_time.set_max_delta(Duration::from_millis(100));
+            virtual_time.set_relative_speed(0.5);
+        }
+        let fixed_step = TimeControlAction::FixedStep {
+            milliseconds: 500.0,
+        };
+        apply_time_action(&mut world, fixed_step).expect("fixed step");
+        apply_time_action(&mut world, TimeControlAction::SetSpeed(4.0)).expect("speed");
+        apply_time_action(&mut world, TimeControlAction::SetSpeed(8.0)).expect("speed again");
+        apply_time_action(&mut world, TimeControlAction::RealTime).expect("real time");
+        let virtual_time = world.resource::<Time<Virtual>>();
+        assert_eq!(virtual_time.max_delta(), Duration::from_millis(100));
+        assert!((virtual_time.relative_speed() - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn real_time_leaves_settings_the_driver_never_changed() {
+        let mut world = world_with_time();
+        {
+            let mut virtual_time = world.resource_mut::<Time<Virtual>>();
+            virtual_time.set_max_delta(Duration::from_millis(100));
+            virtual_time.set_relative_speed(0.5);
+        }
+        apply_time_action(&mut world, TimeControlAction::RealTime).expect("real time");
+        let virtual_time = world.resource::<Time<Virtual>>();
+        assert_eq!(virtual_time.max_delta(), Duration::from_millis(100));
+        assert!((virtual_time.relative_speed() - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn speed_and_fixed_step_limits_are_inclusive() {
+        let mut world = world_with_time();
+        let speed = TimeControlAction::SetSpeed(MAXIMUM_SPEED_FACTOR);
+        assert!(apply_time_action(&mut world, speed).is_ok());
+        let too_fast = TimeControlAction::SetSpeed(1001.0);
+        assert!(apply_time_action(&mut world, too_fast).is_err());
+        let longest = TimeControlAction::FixedStep {
+            milliseconds: MAXIMUM_FIXED_STEP_MILLISECONDS,
+        };
+        assert!(apply_time_action(&mut world, longest).is_ok());
+        let too_long = TimeControlAction::FixedStep {
+            milliseconds: 10_001.0,
+        };
+        assert!(apply_time_action(&mut world, too_long).is_err());
+    }
+
+    #[test]
+    fn a_huge_speed_that_bypasses_validation_fails_the_command_without_panicking() {
+        let mut world = world_with_time();
+        world.init_resource::<DriverStatus>();
+        queue_time_action(&mut world.commands(), TimeControlAction::SetSpeed(1e30));
+        world.flush();
+        assert_eq!(world.resource::<DriverStatus>().time_operations_failed, 1);
+        let speed = world.resource::<Time<Virtual>>().relative_speed();
+        assert!((speed - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn frame_stepping_restores_the_state_it_began_with() {
+        let mut world = world_with_time();
+        apply_time_action(&mut world, TimeControlAction::BeginFrameStepping).expect("begin");
+        assert!(!world.resource::<Time<Virtual>>().is_paused());
+        apply_time_action(&mut world, TimeControlAction::EndFrameStepping).expect("end");
+        assert!(!world.resource::<Time<Virtual>>().is_paused());
+
+        apply_time_action(&mut world, TimeControlAction::Pause).expect("pause");
+        apply_time_action(&mut world, TimeControlAction::BeginFrameStepping).expect("begin");
+        assert!(!world.resource::<Time<Virtual>>().is_paused());
+        apply_time_action(&mut world, TimeControlAction::EndFrameStepping).expect("end");
+        assert!(world.resource::<Time<Virtual>>().is_paused());
     }
 
     #[test]

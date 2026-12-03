@@ -283,11 +283,11 @@ pub fn execute_driver_steps(
                     break;
                 }
                 DriverStep::BeginSteppedFrames => {
-                    queue_time_action(&mut commands, TimeControlAction::Resume);
+                    queue_time_action(&mut commands, TimeControlAction::BeginFrameStepping);
                     queue.set_stepping_frames(true);
                 }
                 DriverStep::EndSteppedFrames => {
-                    queue_time_action(&mut commands, TimeControlAction::Pause);
+                    queue_time_action(&mut commands, TimeControlAction::EndFrameStepping);
                     queue.set_stepping_frames(false);
                 }
                 DriverStep::WaitFrames(frames) => {
@@ -570,14 +570,28 @@ fn apply_step(
     Ok(())
 }
 
-// Each item leaves its list only after its release was written, so a failure keeps the rest.
 fn release_everything_held(
     injectors: &mut DriverInjectors,
     status: &mut DriverStatus,
 ) -> Result<(), InjectionError> {
     // First, because it cannot fail and so is never skipped by an error below.
     injectors.gamepad.release_all();
-    let injector = &mut injectors.input;
+    let result = release_held_input(&mut injectors.input, status);
+    if result.is_err() {
+        // The only failure is a missing primary window, so no release can ever be delivered.
+        // Forgetting the holds keeps `drive/status` honest and lets the next `release_all` succeed.
+        status.held_keys.clear();
+        status.held_buttons.clear();
+        status.held_touches.clear();
+    }
+    result
+}
+
+// Each item leaves its list only after its release was written.
+fn release_held_input(
+    injector: &mut InputInjector,
+    status: &mut DriverStatus,
+) -> Result<(), InjectionError> {
     while let Some(key) = status.held_keys.first().copied() {
         injector.key(key, None, ButtonState::Released)?;
         status.note_key_up(key);
@@ -989,6 +1003,47 @@ mod tests {
             "{:?}",
             status.errors
         );
+    }
+
+    #[test]
+    fn release_all_without_a_window_clears_the_held_lists_so_the_next_one_succeeds() {
+        let (mut app, window) = window_app(Window::default());
+        run_command(&mut app, r#"{"command":"key_down","key":"KeyA"}"#);
+        run_command(&mut app, r#"{"command":"mouse_down","button":"Left"}"#);
+        assert!(!app.world().resource::<DriverStatus>().held_keys.is_empty());
+        app.world_mut().despawn(window);
+
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.errors.len(), 1, "{:?}", status.errors);
+        assert!(status.held_keys.is_empty());
+        assert!(status.held_buttons.is_empty());
+        assert!(status.held_touches.is_empty());
+
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.errors.len(), 1, "{:?}", status.errors);
+    }
+
+    fn pause_state_after_step_frames(paused_before: bool) -> bool {
+        let (mut app, _window) = window_app(Window::default());
+        app.init_resource::<Time<bevy::time::Virtual>>();
+        if paused_before {
+            app.world_mut()
+                .resource_mut::<Time<bevy::time::Virtual>>()
+                .pause();
+        }
+        enqueue(&mut app, r#"{"command":"step_frames","frames":2}"#);
+        update_until_idle(&mut app);
+        app.world()
+            .resource::<Time<bevy::time::Virtual>>()
+            .is_paused()
+    }
+
+    #[test]
+    fn step_frames_leaves_a_running_game_running_and_a_paused_game_paused() {
+        assert!(!pause_state_after_step_frames(false));
+        assert!(pause_state_after_step_frames(true));
     }
 
     #[test]
