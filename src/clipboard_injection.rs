@@ -13,7 +13,7 @@ use bevy::{
     prelude::*,
 };
 
-use crate::status::record_error_in_world;
+use crate::status::{FailedOperation, note_operation_failure_in_world};
 
 /// One change to the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,7 +365,12 @@ fn apply_clipboard_action(world: &mut World, action: ClipboardAction) {
         }),
     };
     if let Err(problem) = outcome {
-        record_error_in_world(world, format!("{command}: {problem}"));
+        note_operation_failure_in_world(
+            world,
+            FailedOperation::Clipboard,
+            command,
+            &problem.to_string(),
+        );
     }
 }
 
@@ -813,6 +818,10 @@ mod tests {
                     .to_owned()
             ]
         );
+        assert_eq!(
+            world.resource::<DriverStatus>().clipboard_operations_failed,
+            1
+        );
     }
 
     #[test]
@@ -821,5 +830,9 @@ mod tests {
         world.init_resource::<DriverStatus>();
         apply_clipboard_action(&mut world, ClipboardAction::Restore);
         assert!(world.resource::<DriverStatus>().errors.is_empty());
+        assert_eq!(
+            world.resource::<DriverStatus>().clipboard_operations_failed,
+            0
+        );
     }
 }

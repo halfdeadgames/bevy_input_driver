@@ -10,7 +10,7 @@ use bevy::{
     time::{Time, TimeUpdateStrategy, Virtual},
 };
 
-use crate::status::{DriverStatus, record_error_in_world};
+use crate::status::{DriverStatus, FailedOperation, note_operation_failure_in_world};
 
 // Bevy's own default, which `Time<Virtual>` does not expose publicly.
 const DEFAULT_VIRTUAL_MAXIMUM_DELTA: Duration = Duration::from_millis(250);
@@ -115,7 +115,12 @@ pub fn apply_time_action(
 pub fn queue_time_action(commands: &mut Commands, action: TimeControlAction) {
     commands.queue(move |world: &mut World| {
         if let Err(problem) = apply_time_action(world, action) {
-            record_error_in_world(world, problem.to_string());
+            note_operation_failure_in_world(
+                world,
+                FailedOperation::Time,
+                "time",
+                &problem.to_string(),
+            );
         }
     });
 }
@@ -216,5 +221,20 @@ mod tests {
         );
         let mut empty_world = World::new();
         assert!(apply_time_action(&mut empty_world, TimeControlAction::Pause).is_err());
+    }
+
+    #[test]
+    fn a_queued_time_action_with_a_bad_value_counts_as_a_failure() {
+        let mut world = world_with_time();
+        world.init_resource::<DriverStatus>();
+        queue_time_action(&mut world.commands(), TimeControlAction::SetSpeed(0.0));
+        world.flush();
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.time_operations_failed, 1);
+        assert_eq!(status.errors.len(), 1);
+        assert_eq!(
+            crate::checks::exit_for_failures(status),
+            bevy::app::AppExit::error()
+        );
     }
 }

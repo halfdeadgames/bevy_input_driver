@@ -2,7 +2,10 @@
 
 use bevy::{ecs::query::QuerySingleError, prelude::*, window::PrimaryWindow};
 
-use crate::{commands::MAXIMUM_WINDOW_SIZE, status::record_error_in_world};
+use crate::{
+    commands::MAXIMUM_WINDOW_SIZE,
+    status::{FailedOperation, note_operation_failure_in_world},
+};
 
 const WINDOW_SIZE_ARGUMENT: &str = "--drive-window-size";
 
@@ -166,8 +169,12 @@ fn apply_window_action(world: &mut World, action: WindowAction) {
         Err(QuerySingleError::NoEntities(_)) => "no primary window".to_owned(),
         Err(QuerySingleError::MultipleEntities(_)) => "more than one primary window".to_owned(),
     };
-    let message = format!("{}: {problem}", action.command_name());
-    record_error_in_world(world, message);
+    note_operation_failure_in_world(
+        world,
+        FailedOperation::Window,
+        action.command_name(),
+        &problem,
+    );
 }
 
 #[cfg(test)]
@@ -330,6 +337,7 @@ mod tests {
                     .to_owned()
             ]
         );
+        assert_eq!(world.resource::<DriverStatus>().window_operations_failed, 1);
     }
 
     #[test]
@@ -346,6 +354,7 @@ mod tests {
             world.resource::<DriverStatus>().errors,
             vec!["resize: no primary window".to_owned()]
         );
+        assert_eq!(world.resource::<DriverStatus>().window_operations_failed, 1);
     }
 
     #[test]
@@ -357,6 +366,7 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors[0].contains("window_minimize: no primary window"));
         assert!(errors[1].contains("window_restore: no primary window"));
+        assert_eq!(world.resource::<DriverStatus>().window_operations_failed, 2);
     }
 
     #[test]

@@ -94,7 +94,7 @@ pub fn failure_message(method: &str, error: &RemoteCallError) -> String {
     truncate_message(&escape_control_characters(&line))
 }
 
-fn escape_control_characters(text: &str) -> String {
+pub(crate) fn escape_control_characters(text: &str) -> String {
     text.chars()
         .map(|character| {
             if character.is_control() {

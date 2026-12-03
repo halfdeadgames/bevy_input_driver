@@ -912,6 +912,29 @@ fn preedit_cursor_problem(text: &str, [start, end]: [usize; 2]) -> Option<String
         .then(|| "ime_preedit cursor offsets must fall on character boundaries".to_owned())
 }
 
+fn optional_coordinates(x: Option<f32>, y: Option<f32>) -> Vec<(&'static str, Vec<f32>)> {
+    vec![
+        ("x", x.into_iter().collect()),
+        ("y", y.into_iter().collect()),
+    ]
+}
+
+fn drag_fields(
+    from: &PointerPosition,
+    to: Option<&PointerPosition>,
+    by: Option<LogicalPoint>,
+) -> Vec<(&'static str, Vec<f32>)> {
+    let pixels = |position: Option<&PointerPosition>| match position {
+        Some(PointerPosition::Pixels(point)) => point.to_vec(),
+        _ => Vec::new(),
+    };
+    vec![
+        ("from", pixels(Some(from))),
+        ("to", pixels(to)),
+        ("by", by.map(|point| point.to_vec()).unwrap_or_default()),
+    ]
+}
+
 // What `command` needs to say where it points: `at`, or both `x` and `y`. `optional` commands
 // may also give neither.
 fn pointer_position_problem(
@@ -1127,12 +1150,37 @@ impl DriverCommand {
         }
     }
 
+    // A value too large for f32 parses as infinity, which no pointer or gesture can use.
+    fn finite_number_problem(&self) -> Option<String> {
+        let (command, fields): (&str, Vec<(&str, Vec<f32>)>) = match self {
+            Self::MouseMove { x, y, .. } => ("mouse_move", optional_coordinates(*x, *y)),
+            Self::Click { x, y, .. } => ("click", optional_coordinates(*x, *y)),
+            Self::Touch { x, y, .. } => ("touch", optional_coordinates(*x, *y)),
+            Self::Scroll { x, y, .. } => ("scroll", vec![("x", vec![*x]), ("y", vec![*y])]),
+            Self::Pan { x, y } => ("pan", vec![("x", vec![*x]), ("y", vec![*y])]),
+            Self::Pinch { delta } => ("pinch", vec![("delta", vec![*delta])]),
+            Self::Rotate { delta } => ("rotate", vec![("delta", vec![*delta])]),
+            Self::Drag { from, to, by, .. } => ("drag", drag_fields(from, to.as_ref(), *by)),
+            Self::TouchDrag { from, to, by, .. } => {
+                ("touch_drag", drag_fields(from, to.as_ref(), *by))
+            }
+            _ => return None,
+        };
+        fields
+            .into_iter()
+            .find(|(_, values)| values.iter().any(|value| !value.is_finite()))
+            .map(|(field, _)| format!("{command} {field} must be a finite number"))
+    }
+
     fn validate(self) -> Result<Self, CommandParseError> {
         if let Some(problem) = self.frame_cap_problem() {
             return Err(CommandParseError::Invalid(problem));
         }
         if let Some(problem) = self.position_problem() {
             return Err(problem);
+        }
+        if let Some(problem) = self.finite_number_problem() {
+            return Err(CommandParseError::Invalid(problem));
         }
         if let Some(problem) = self.argument_problem() {
             return Err(CommandParseError::Invalid(problem));
@@ -2348,6 +2396,34 @@ mod tests {
             assert!(message.contains("at most 100000"), "{message}");
         }
         assert!(parse_command_text(r#"{"command":"wait_frames","frames":100000}"#).is_ok());
+    }
+
+    #[test]
+    fn rejects_infinite_pointer_numbers_in_json_and_text() {
+        for text in [
+            r#"{"command":"mouse_move","x":1e39,"y":0}"#,
+            r#"{"command":"click","x":0,"y":1e39}"#,
+            r#"{"command":"touch","phase":"started","x":1e39,"y":0}"#,
+            r#"{"command":"drag","from":[0,0],"by":[1e39,0]}"#,
+            r#"{"command":"touch_drag","from":[1e39,0],"to":[1,1]}"#,
+            r#"{"command":"scroll","x":1e39}"#,
+            r#"{"command":"pan","x":0,"y":-1e39}"#,
+            r#"{"command":"pinch","delta":1e39}"#,
+            r#"{"command":"rotate","delta":1e39}"#,
+        ] {
+            let message = parse_command_text(text)
+                .expect_err("an infinite number should fail")
+                .to_string();
+            assert!(message.contains("must be a finite number"), "{message}");
+        }
+        assert_eq!(
+            parse_command_text(r#"{"command":"mouse_move","x":1e39,"y":0}"#)
+                .expect_err("infinite")
+                .to_string(),
+            "mouse_move x must be a finite number"
+        );
+        assert!(crate::text_script::parse_text_line("mouse_move x=1e39 y=0").is_err());
+        assert!(crate::text_script::parse_text_line("pinch 1e39").is_err());
     }
 
     fn cell_target(column: u32, row: u32) -> DriverTarget {

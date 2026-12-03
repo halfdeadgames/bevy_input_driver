@@ -347,8 +347,8 @@ pub fn queue_check_wait_evaluation(commands: &mut Commands, evaluation: CheckEva
 }
 
 /// The exit a `quit` produces: an error exit when any check, target, remote call,
-/// `wait_until_drawn`, `log`, `read`, `save_state`, `load_state`, or screenshot has failed, else
-/// success.
+/// `wait_until_drawn`, `log`, `read`, `save_state`, `load_state`, screenshot, input, clipboard,
+/// window, or time command has failed, else success.
 #[must_use]
 pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
     if status.checks_failed > 0
@@ -359,6 +359,10 @@ pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
         || status.reads_failed > 0
         || status.state_operations_failed > 0
         || status.screenshots_failed > 0
+        || status.inputs_failed > 0
+        || status.clipboard_operations_failed > 0
+        || status.window_operations_failed > 0
+        || status.time_operations_failed > 0
     {
         AppExit::error()
     } else {
@@ -436,9 +440,317 @@ pub trait CheckOutput<Marker> {
     fn into_check_value(self, name: &str) -> Result<Value, String>;
 }
 
+// The text form writes an f32 as its shortest decimal (0.1), where `to_value` would widen it to
+// 0.10000000149011612. A non-finite float would become `null`, so it is refused first.
 fn serialize_check_value<T: Serialize>(value: &T, name: &str) -> Result<Value, String> {
-    serde_json::to_value(value)
-        .map_err(|problem| format!("check {name}: cannot serialize the result: {problem}"))
+    let cannot_serialize = |problem: serde_json::Error| {
+        format!("check {name}: cannot serialize the result: {problem}")
+    };
+    if let Some(kind) = non_finite::find(value).map_err(cannot_serialize)? {
+        return Err(format!(
+            "the check returned {kind}, which cannot be compared"
+        ));
+    }
+    // Keeps serde_json's out-of-range error for integers wider than 64 bits, which the text round
+    // trip below would silently turn into a rounded float.
+    serde_json::to_value(value).map_err(cannot_serialize)?;
+    let text = serde_json::to_string(value).map_err(cannot_serialize)?;
+    serde_json::from_str(&text).map_err(cannot_serialize)
+}
+
+// A serializer that writes nothing and only notes the first NaN or infinity it is given, at any
+// depth, because `serde_json` turns each of them into `null`.
+mod non_finite {
+    use serde::{
+        Serialize,
+        ser::{
+            self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+            SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
+        },
+    };
+    use serde_json::Error;
+
+    pub(super) fn find<T: Serialize>(value: &T) -> Result<Option<&'static str>, Error> {
+        let mut found = None;
+        value.serialize(Finder { found: &mut found })?;
+        Ok(found)
+    }
+
+    struct Finder<'found> {
+        found: &'found mut Option<&'static str>,
+    }
+
+    impl Finder<'_> {
+        fn note(&mut self, value: f64) {
+            if self.found.is_none() {
+                *self.found = if value.is_nan() {
+                    Some("NaN")
+                } else if value == f64::INFINITY {
+                    Some("infinity")
+                } else if value == f64::NEG_INFINITY {
+                    Some("-infinity")
+                } else {
+                    None
+                };
+            }
+        }
+
+        fn nested(&mut self) -> Finder<'_> {
+            Finder { found: self.found }
+        }
+    }
+
+    macro_rules! ignore_scalars {
+        ($($method:ident($type:ty)),* $(,)?) => {
+            $(fn $method(self, _value: $type) -> Result<(), Error> { Ok(()) })*
+        };
+    }
+
+    impl<'found> ser::Serializer for Finder<'found> {
+        type Ok = ();
+        type Error = Error;
+        type SerializeSeq = Finder<'found>;
+        type SerializeTuple = Finder<'found>;
+        type SerializeTupleStruct = Finder<'found>;
+        type SerializeTupleVariant = Finder<'found>;
+        type SerializeMap = Finder<'found>;
+        type SerializeStruct = Finder<'found>;
+        type SerializeStructVariant = Finder<'found>;
+
+        ignore_scalars!(
+            serialize_bool(bool),
+            serialize_i8(i8),
+            serialize_i16(i16),
+            serialize_i32(i32),
+            serialize_i64(i64),
+            serialize_i128(i128),
+            serialize_u8(u8),
+            serialize_u16(u16),
+            serialize_u32(u32),
+            serialize_u64(u64),
+            serialize_u128(u128),
+            serialize_char(char),
+            serialize_str(&str),
+            serialize_bytes(&[u8]),
+        );
+
+        fn serialize_f32(mut self, value: f32) -> Result<(), Error> {
+            self.note(f64::from(value));
+            Ok(())
+        }
+
+        fn serialize_f64(mut self, value: f64) -> Result<(), Error> {
+            self.note(value);
+            Ok(())
+        }
+
+        fn serialize_none(self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), Error> {
+            value.serialize(self)
+        }
+
+        fn serialize_unit(self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn serialize_unit_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            _variant: &'static str,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            value: &T,
+        ) -> Result<(), Error> {
+            value.serialize(self)
+        }
+
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            _index: u32,
+            _variant: &'static str,
+            value: &T,
+        ) -> Result<(), Error> {
+            value.serialize(self)
+        }
+
+        fn serialize_seq(self, _length: Option<usize>) -> Result<Self, Error> {
+            Ok(self)
+        }
+
+        fn serialize_tuple(self, _length: usize) -> Result<Self, Error> {
+            Ok(self)
+        }
+
+        fn serialize_tuple_struct(
+            self,
+            _name: &'static str,
+            _length: usize,
+        ) -> Result<Self, Error> {
+            Ok(self)
+        }
+
+        fn serialize_tuple_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            _variant: &'static str,
+            _length: usize,
+        ) -> Result<Self, Error> {
+            Ok(self)
+        }
+
+        fn serialize_map(self, _length: Option<usize>) -> Result<Self, Error> {
+            Ok(self)
+        }
+
+        fn serialize_struct(self, _name: &'static str, _length: usize) -> Result<Self, Error> {
+            Ok(self)
+        }
+
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            _variant: &'static str,
+            _length: usize,
+        ) -> Result<Self, Error> {
+            Ok(self)
+        }
+    }
+
+    impl SerializeSeq for Finder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+            value.serialize(self.nested())
+        }
+
+        fn end(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl SerializeTuple for Finder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+            value.serialize(self.nested())
+        }
+
+        fn end(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl SerializeTupleStruct for Finder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+            value.serialize(self.nested())
+        }
+
+        fn end(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl SerializeTupleVariant for Finder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+            value.serialize(self.nested())
+        }
+
+        fn end(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl SerializeMap for Finder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, _key: &T) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+            value.serialize(self.nested())
+        }
+
+        fn end(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl SerializeStruct for Finder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            _key: &'static str,
+            value: &T,
+        ) -> Result<(), Error> {
+            value.serialize(self.nested())
+        }
+
+        fn end(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl SerializeStructVariant for Finder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            _key: &'static str,
+            value: &T,
+        ) -> Result<(), Error> {
+            value.serialize(self.nested())
+        }
+
+        fn end(self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::find;
+
+        #[test]
+        fn finds_non_finite_floats_at_any_depth() {
+            assert_eq!(find(&f32::NAN).unwrap(), Some("NaN"));
+            assert_eq!(find(&[0.0, f64::INFINITY]).unwrap(), Some("infinity"));
+            assert_eq!(
+                find(&(1, Some(f32::NEG_INFINITY))).unwrap(),
+                Some("-infinity")
+            );
+            assert_eq!(find(&[1.0_f32, 2.0]).unwrap(), None);
+            assert_eq!(find(&Option::<f32>::None).unwrap(), None);
+        }
+    }
 }
 
 impl<T: Serialize> CheckOutput<SerializedOutput> for T {
@@ -1069,6 +1381,76 @@ mod tests {
         );
     }
 
+    #[derive(Serialize)]
+    struct Stats {
+        hp: f32,
+        position: [f32; 2],
+    }
+
+    fn returns_stats() -> Stats {
+        Stats {
+            hp: 0.1,
+            position: [0.1, 0.2],
+        }
+    }
+
+    fn returns_nan() -> f32 {
+        f32::NAN
+    }
+
+    fn returns_nested_infinity() -> Vec<f32> {
+        vec![1.0, f32::NEG_INFINITY]
+    }
+
+    fn world_with_float_checks() -> World {
+        let mut world = World::new();
+        world.init_resource::<DriverStatus>();
+        register_driver_check_in_world(&mut world, "stats".to_owned(), returns_stats);
+        register_driver_check_in_world(&mut world, "nan".to_owned(), returns_nan);
+        register_driver_check_in_world(&mut world, "nested".to_owned(), returns_nested_infinity);
+        world
+    }
+
+    #[test]
+    fn an_f32_check_value_equals_the_decimal_the_script_writer_typed() {
+        let mut world = world_with_float_checks();
+        let expected = json!({"hp": 0.1, "position": [0.1, 0.2]});
+        expect(&mut world, "stats", Value::Null, Some(expected));
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 0, "{:?}", status.checks);
+    }
+
+    #[test]
+    fn a_nan_check_fails_instead_of_comparing_as_null() {
+        let mut world = world_with_float_checks();
+        for equals in [Some(json!(null)), None] {
+            expect(&mut world, "nan", Value::Null, equals);
+        }
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 2);
+        assert_eq!(
+            status.checks[0].message.as_deref(),
+            Some("the check returned NaN, which cannot be compared")
+        );
+    }
+
+    #[test]
+    fn a_nested_infinity_fails_the_check() {
+        let mut world = world_with_float_checks();
+        expect_comparison(
+            &mut world,
+            "nested",
+            Value::Null,
+            Ok(Some(Comparison::NotEquals(json!(0)))),
+        );
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.checks_failed, 1);
+        assert_eq!(
+            status.checks[0].message.as_deref(),
+            Some("the check returned -infinity, which cannot be compared")
+        );
+    }
+
     #[test]
     fn the_check_receives_the_script_arguments() {
         let mut world = world_with_checks();
@@ -1287,6 +1669,19 @@ mod tests {
         );
         assert_eq!(
             with(|status| status.screenshots_failed = 1),
+            AppExit::error()
+        );
+        assert_eq!(with(|status| status.inputs_failed = 1), AppExit::error());
+        assert_eq!(
+            with(|status| status.clipboard_operations_failed = 1),
+            AppExit::error()
+        );
+        assert_eq!(
+            with(|status| status.window_operations_failed = 1),
+            AppExit::error()
+        );
+        assert_eq!(
+            with(|status| status.time_operations_failed = 1),
             AppExit::error()
         );
     }

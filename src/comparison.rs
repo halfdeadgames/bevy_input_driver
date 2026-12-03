@@ -140,10 +140,29 @@ fn judge_ordering(actual: &Value, bound: f64, accepted: &[Ordering]) -> Result<(
 
 fn judge_within(expected: &Value, actual: &Value, tolerance: f64) -> Result<(), Option<String>> {
     let distance = straight_line_distance(expected, actual).map_err(Some)?;
-    if distance <= tolerance {
+    if distance <= tolerance + rounding_margin(expected, actual, tolerance) {
         Ok(())
     } else {
         Err(Some(format!("distance {distance}")))
+    }
+}
+
+const ROUNDING_MARGIN_EPSILONS: f64 = 4.0;
+
+// Lets a distance that float rounding pushed just past the tolerance still pass, in proportion
+// to the largest number involved.
+fn rounding_margin(expected: &Value, actual: &Value, tolerance: f64) -> f64 {
+    let largest = [expected, actual]
+        .into_iter()
+        .flat_map(numbers_in)
+        .fold(tolerance.abs(), |largest, number| largest.max(number.abs()));
+    ROUNDING_MARGIN_EPSILONS * f64::EPSILON * largest
+}
+
+fn numbers_in(value: &Value) -> Vec<f64> {
+    match value {
+        Value::Array(items) => items.iter().filter_map(Value::as_f64).collect(),
+        other => other.as_f64().into_iter().collect(),
     }
 }
 
@@ -390,6 +409,20 @@ mod tests {
             "expected at least 3, got \"high\" (ordering needs numbers)"
         );
         assert!(Comparison::LessThan(1.0).judge(&json!([0])).is_err());
+    }
+
+    #[test]
+    fn within_passes_on_a_float_rounded_boundary_but_not_a_real_miss() {
+        let boundary = Comparison::Within {
+            expected: json!(0.4),
+            tolerance: 0.3,
+        };
+        assert_eq!(boundary.judge(&json!(0.1)), Ok(()));
+        let miss = Comparison::Within {
+            expected: json!(0.4),
+            tolerance: 0.3,
+        };
+        assert!(miss.judge(&json!(0.09)).is_err());
     }
 
     #[test]

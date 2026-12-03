@@ -201,7 +201,8 @@ pub struct DriverStatus {
     /// a method that returned an error. Never capped, and `drive/clear` does not reset it, because
     /// a `quit` turns any failure into exit code 1.
     pub remote_calls_failed: u64,
-    /// `wait_until_drawn` commands that timed out. Never capped, and `drive/clear` does not reset
+    /// `wait_until_drawn` commands that timed out, ran in an app with no renderer, or ended with
+    /// a pipeline that failed to compile. Never capped, and `drive/clear` does not reset
     /// it, because a `quit` turns any failure into exit code 1.
     pub drawn_waits_failed: u64,
     /// `log` commands that failed because a placeholder named a check nobody registered. Never
@@ -220,6 +221,22 @@ pub struct DriverStatus {
     /// waiting. Never capped, and `drive/clear` does not reset it, because a `quit` turns any
     /// failure into exit code 1.
     pub screenshots_failed: u64,
+    /// Input commands that were not delivered: no primary window to send events to, or an event
+    /// the app could not take. Never capped, and `drive/clear` does not reset it, because a
+    /// `quit` turns any failure into exit code 1.
+    pub inputs_failed: u64,
+    /// `clipboard_set` and `clipboard_restore` commands that failed: no clipboard plugin, or the
+    /// clipboard could not be read or written. Never capped, and `drive/clear` does not reset it,
+    /// because a `quit` turns any failure into exit code 1.
+    pub clipboard_operations_failed: u64,
+    /// Window commands (`resize`, `window_minimize`, `window_restore`) that failed: no single
+    /// primary window, or a size above the limit. Never capped, and `drive/clear` does not reset
+    /// it, because a `quit` turns any failure into exit code 1.
+    pub window_operations_failed: u64,
+    /// Time commands that failed: a missing time resource or a value the clock cannot take. Never
+    /// capped, and `drive/clear` does not reset it, because a `quit` turns any failure into exit
+    /// code 1.
+    pub time_operations_failed: u64,
     /// The latest 200 command results, oldest first. A `screenshot` result carries a `value` of
     /// `{"path", "region", "clipped"}`; see [`crate::screenshot::screenshot_result_value`]. `drive/clear` adds a `skipped` result, with
     /// the message `dropped by drive/clear`, for each command it drops and for the one that was
@@ -333,6 +350,53 @@ pub fn record_error_in_world(world: &mut World, message: String) {
     match world.get_resource_mut::<DriverStatus>() {
         Some(mut status) => status.record_error(message),
         None => error!("input driver: {message}"),
+    }
+}
+
+/// Which counter a failed operation moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailedOperation {
+    Input,
+    Clipboard,
+    Window,
+    Time,
+}
+
+/// Fails the running command from code that only has the world. Without a [`DriverStatus`], it
+/// only logs.
+pub(crate) fn note_operation_failure_in_world(
+    world: &mut World,
+    operation: FailedOperation,
+    subject: &str,
+    reason: &str,
+) {
+    match world.get_resource_mut::<DriverStatus>() {
+        Some(mut status) => status.note_operation_failure(operation, subject, reason),
+        None => error!("input driver: {subject}: {reason}"),
+    }
+}
+
+impl DriverStatus {
+    /// Counts a failed input, clipboard, window, or time command in its own counter and adds
+    /// `subject: reason` to [`DriverStatus::errors`]. It fails the running command like a failed
+    /// `expect`, but adds nothing to [`DriverStatus::checks`].
+    ///
+    /// With no command running, the failure is still counted and recorded, but there is no
+    /// command to fail and nothing to stop.
+    pub(crate) fn note_operation_failure(
+        &mut self,
+        operation: FailedOperation,
+        subject: &str,
+        reason: &str,
+    ) {
+        match operation {
+            FailedOperation::Input => self.inputs_failed += 1,
+            FailedOperation::Clipboard => self.clipboard_operations_failed += 1,
+            FailedOperation::Window => self.window_operations_failed += 1,
+            FailedOperation::Time => self.time_operations_failed += 1,
+        }
+        let error = self.note_command_failure(format!("{subject}: {reason}"), reason);
+        self.record_error(error);
     }
 }
 
@@ -504,7 +568,7 @@ impl DriverStatus {
         self.record_error(error);
     }
 
-    /// Counts a `wait_until_drawn` that timed out in [`DriverStatus::drawn_waits_failed`] and adds
+    /// Counts a failed `wait_until_drawn` in [`DriverStatus::drawn_waits_failed`] and adds
     /// `message` to [`DriverStatus::errors`].
     pub(crate) fn note_drawn_wait_failure(&mut self, message: String) {
         self.drawn_waits_failed += 1;
@@ -978,6 +1042,21 @@ mod tests {
         assert_eq!(status.screenshots_failed, 1);
         let json = serde_json::to_value(&status).expect("status should serialize");
         assert_eq!(json["screenshots_failed"], 1);
+    }
+
+    #[test]
+    fn each_failed_operation_moves_its_own_counter_and_is_serialized() {
+        let mut status = DriverStatus::default();
+        status.note_operation_failure(FailedOperation::Input, "key_tap", "no window");
+        status.note_operation_failure(FailedOperation::Clipboard, "clipboard_set", "no plugin");
+        status.note_operation_failure(FailedOperation::Window, "resize", "too big");
+        status.note_operation_failure(FailedOperation::Time, "time", "bad speed");
+        let json = serde_json::to_value(&status).expect("status should serialize");
+        assert_eq!(json["inputs_failed"], 1);
+        assert_eq!(json["clipboard_operations_failed"], 1);
+        assert_eq!(json["window_operations_failed"], 1);
+        assert_eq!(json["time_operations_failed"], 1);
+        assert_eq!(status.errors[0], "key_tap: no window");
     }
 
     #[test]

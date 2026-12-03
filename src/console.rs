@@ -5,7 +5,9 @@
 
 use std::{path::Path, time::Duration};
 
-use crate::status::CommandOutcome;
+use crate::{
+    checks::truncate_message, remote_call::escape_control_characters, status::CommandOutcome,
+};
 
 const PREFIX: &str = "[drive]";
 
@@ -51,7 +53,9 @@ pub(crate) fn result_line(
     let duration = elapsed.map_or_else(String::new, |elapsed| {
         format!(" ({:.1}s)", elapsed.as_secs_f64())
     });
-    let read = read.map_or_else(String::new, |read| format!(" = {}", shortened(read)));
+    let read = read.map_or_else(String::new, |read| {
+        format!(" = {}", shortened(&escape_control_characters(read)))
+    });
     format!("{PREFIX} {id:>2} {word:<5} {text}{read}{duration}")
 }
 
@@ -65,7 +69,8 @@ fn shortened(read: &str) -> String {
 
 /// The line under a failed command, with the failure message starting under the command text.
 pub(crate) fn detail_line(message: &str) -> String {
-    format!("{PREFIX} {:DETAIL_INDENT$}{message}", "")
+    let single_line = truncate_message(&escape_control_characters(message));
+    format!("{PREFIX} {:DETAIL_INDENT$}{single_line}", "")
 }
 
 /// The verdict of a `quit`: `PASS` when the exit is a success, else `FAIL` with the line of the
@@ -165,6 +170,13 @@ mod tests {
             detail_line("timed out after 5s; last value \"NameEntry\""),
             "[drive]          timed out after 5s; last value \"NameEntry\""
         );
+    }
+
+    #[test]
+    fn a_multi_line_detail_prints_as_one_escaped_line() {
+        let line = detail_line("first\n[drive] PASS fake.drive");
+        assert_eq!(line, "[drive]          first\\n[drive] PASS fake.drive");
+        assert!(!line.contains('\n'));
     }
 
     #[test]

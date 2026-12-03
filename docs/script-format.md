@@ -389,7 +389,7 @@ Rules:
 
 - Exactly one comparison per line. Two comparisons, or a comparison and `within` together, are an error: `expect hp >= 3 <= 9` fails to parse. Use two lines for a range.
 - Ordering comparisons (`<`, `<=`, `>`, `>=`) work on numbers only. The returned value and the right-hand side must both be numbers; otherwise the check fails with a type message.
-- `within N of X` means `equals=X, within=N`. It is the straight-line distance: on one number it is the absolute difference; on number lists of equal length it is the Euclidean distance. Lists of different lengths, or non-numbers, fail. `N` must be a number zero or greater.
+- `within N of X` means `equals=X, within=N`. It is the straight-line distance: on one number it is the absolute difference; on number lists of equal length it is the Euclidean distance. If float rounding pushes the distance past `N` by a few units in the last digit (relative to the largest number involved), the check still passes, so `0.1 within 0.3 of 0.4` passes. Lists of different lengths, or non-numbers, fail. `N` must be a number zero or greater.
 - `==` and `!=` compare numbers by numeric value and everything else exactly, as `equals` does today. `== null` expects null.
 - `contains X` passes when the returned value is text that has the text `X` inside it (case-sensitive), or a list with an item that equals `X` by the same rule as `==`. `X` must be text when the value is text. Any other returned value fails with `contains needs text or a list`.
 - A bare `expect name` passes on any returned value, as JSON does without `equals`.
@@ -482,7 +482,7 @@ Rules:
 | Code | Meaning |
 | --- | --- |
 | 0 | Every command ran and none failed. |
-| 1 | A command failed while the script ran. Every failure counter in `drive/status` (`checks_failed`, `targets_failed`, `remote_calls_failed`, `drawn_waits_failed`, `logs_failed`, `reads_failed`, `state_operations_failed`, `screenshots_failed`) turns a `quit` into this code. |
+| 1 | A command failed while the script ran. Every failure counter in `drive/status` (`checks_failed`, `targets_failed`, `remote_calls_failed`, `drawn_waits_failed`, `logs_failed`, `reads_failed`, `state_operations_failed`, `screenshots_failed`, `inputs_failed`, `clipboard_operations_failed`, `window_operations_failed`, `time_operations_failed`) turns a `quit` into this code. |
 | 2 | The script could not be used, so nothing ran. |
 | 3 | The game exited before the script finished. |
 | 101 | The game panicked. This is Rust's own code; the driver does not change it. |

@@ -29,7 +29,7 @@ use crate::{
     script_file::GAME_EXITED_EARLY_EXIT_CODE,
     seed::queue_set_seed,
     state_handlers::queue_state_operation,
-    status::DriverStatus,
+    status::{DriverStatus, FailedOperation},
     steps::{CheckWaitProgress, DrawnWaitProgress, DriverQueue, DriverStep, QuitWaitProgress},
     targets::queue_target_resolution,
     time_control::{TimeControlAction, queue_time_action},
@@ -304,9 +304,12 @@ pub fn execute_driver_steps(
                     timeout_seconds,
                     settle_frames,
                 } => match readiness {
-                    None => status.record_error(
-                        "wait_until_drawn: the app has no renderer, so nothing is drawn",
-                    ),
+                    None => {
+                        status.note_drawn_wait_failure(
+                            "wait_until_drawn: the app has no renderer, so nothing is drawn"
+                                .to_owned(),
+                        );
+                    }
                     Some(_) => {
                         queue.begin_drawn_wait(now, timeout_seconds, settle_frames, render_frame);
                         break;
@@ -352,12 +355,26 @@ pub fn execute_driver_steps(
                 }
                 DriverStep::Gamepad { slot, action } => {
                     if let Err(problem) = injectors.gamepad.apply(slot, action, &mut commands) {
-                        status.record_error(format!("{}: {problem}", action.command_name()));
+                        status.note_operation_failure(
+                            FailedOperation::Input,
+                            action.command_name(),
+                            &problem.to_string(),
+                        );
                     }
                 }
                 DriverStep::ReleaseAll => {
                     if let Err(problem) = release_everything_held(&mut injectors, &mut status) {
-                        status.record_error(problem.to_string());
+                        // With no command running, this is the driver's own cleanup after a
+                        // stop, a clear, or the end of a script, so it fails no command.
+                        if status.active_command.is_some() {
+                            status.note_operation_failure(
+                                FailedOperation::Input,
+                                "release_all",
+                                &problem.to_string(),
+                            );
+                        } else {
+                            status.record_error(format!("release_all: {problem}"));
+                        }
                     }
                 }
                 input_step => {
@@ -369,7 +386,11 @@ pub fn execute_driver_steps(
                         &mut blocking,
                         settings.update_window_cursor_position,
                     ) {
-                        status.record_error(problem.to_string());
+                        status.note_operation_failure(
+                            FailedOperation::Input,
+                            "input",
+                            &problem.to_string(),
+                        );
                     }
                 }
             }
@@ -465,7 +486,7 @@ fn report_failed_pipelines(readiness: Option<&RenderReadiness>, status: &mut Dri
     let failed = readiness.map_or(0, RenderReadiness::failed_pipelines);
     if failed > 0 {
         let noun = if failed == 1 { "pipeline" } else { "pipelines" };
-        status.record_error(format!(
+        status.note_drawn_wait_failure(format!(
             "wait_until_drawn: {failed} {noun} failed to compile; see failed_pipelines in drive/status"
         ));
     }
@@ -585,7 +606,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        checks::register_driver_check_in_world,
+        checks::{exit_for_failures, register_driver_check_in_world},
         commands::parse_command_text,
         gamepad_injection::DriverGamepadPlugin,
         injection::DriverWindowEventPlugin,
@@ -718,6 +739,12 @@ mod tests {
                 "clipboard_set: the game has no ClipboardPlugin, so the clipboard cannot be set"
                     .to_owned()
             ]
+        );
+        assert_eq!(
+            app.world()
+                .resource::<DriverStatus>()
+                .clipboard_operations_failed,
+            1
         );
     }
 
@@ -907,7 +934,9 @@ mod tests {
         app.world_mut().despawn(window);
         run_command(&mut app, r#"{"command":"focus","focused":true}"#);
 
-        assert_eq!(app.world().resource::<DriverStatus>().errors.len(), 1);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.errors.len(), 1);
+        assert_eq!(status.inputs_failed, 1);
     }
 
     // Each line is a `.drive` text line; a script source gives them line numbers, `drive/send`
@@ -940,6 +969,99 @@ mod tests {
             .iter()
             .map(|result| (result.id, result.outcome))
             .collect()
+    }
+
+    #[test]
+    fn a_failed_command_and_the_release_after_it_count_once() {
+        let (mut app, window) = window_app(Window::default());
+        app.add_message::<AppExit>();
+        enqueue_lines(&mut app, "scripts/test.drive", &["key_down KeyA"]);
+        update_until_idle(&mut app);
+        app.world_mut().despawn(window);
+        enqueue_lines(&mut app, "scripts/test.drive", &["key_up KeyA", "quit"]);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.inputs_failed, 1, "{:?}", status.errors);
+        assert_eq!(status.errors.len(), 2, "{:?}", status.errors);
+        assert!(
+            status.errors[1].starts_with("release_all: "),
+            "{:?}",
+            status.errors
+        );
+    }
+
+    #[test]
+    fn input_without_a_primary_window_fails_the_command_and_the_quit_exits_with_an_error() {
+        let (mut app, window) = window_app(Window::default());
+        app.add_message::<AppExit>();
+        app.world_mut().despawn(window);
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &["key_tap Escape", "key_tap Space", "quit"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.inputs_failed, 1);
+        assert_eq!(status.first_failed_script_line, Some(1));
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Failed),
+                (2, CommandOutcome::Skipped),
+                (3, CommandOutcome::Skipped)
+            ]
+        );
+        assert!(
+            status.errors[0].starts_with("scripts/test.drive:1: key_tap Escape: no primary window"),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(exit_for_failures(status), AppExit::error());
+    }
+
+    #[test]
+    fn wait_until_drawn_without_a_renderer_fails_the_command() {
+        let (mut app, _window) = window_app(Window::default());
+        app.add_message::<AppExit>();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &["wait_until_drawn", "key_tap Escape"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.drawn_waits_failed, 1);
+        assert_eq!(
+            outcomes(status),
+            vec![(1, CommandOutcome::Failed), (2, CommandOutcome::Skipped)]
+        );
+        assert!(
+            status.errors[0].ends_with("the app has no renderer, so nothing is drawn"),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(exit_for_failures(status), AppExit::error());
+    }
+
+    #[test]
+    fn a_failed_clipboard_set_fails_its_command() {
+        let (mut app, _window) = window_app(Window::default());
+        app.add_message::<AppExit>();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[r#"clipboard_set "hello""#],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.clipboard_operations_failed, 1);
+        assert_eq!(outcomes(status), vec![(1, CommandOutcome::Failed)]);
+        assert_eq!(exit_for_failures(status), AppExit::error());
     }
 
     #[test]
