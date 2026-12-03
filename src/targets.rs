@@ -294,14 +294,19 @@ pub fn resolve_command(
 
 const REGION_NEEDS_RECTANGLE: &str = "region needs a UI node or [x, y, width, height]";
 
-/// The logical `[x, y, width, height]` of the UI node a region names. A game target only yields a
-/// point, so it is run to say what it found and then refused.
+/// The logical `[x, y, width, height]` of the UI node a region names. Any other target only yields
+/// a point, so it is refused without running it (a game target may have side effects).
 fn resolve_region_target(world: &mut World, target: &DriverTarget) -> Result<[f32; 4], String> {
     let Some(selector) = region_selector(target) else {
-        let position = resolve_target(world, target).map_err(|problem| problem.to_string())?;
+        let kinds = if cfg!(feature = "ui") {
+            "\"name\" or \"ui_text\""
+        } else {
+            "\"name\""
+        };
         return Err(format!(
-            "{REGION_NEEDS_RECTANGLE}; target {:?} only gives the point ({}, {})",
-            target.target, position.x, position.y
+            "{REGION_NEEDS_RECTANGLE}; target {:?} only gives a point, so use a {kinds} target \
+             instead, or write the region as [x, y, width, height]",
+            target.target
         ));
     };
     world
@@ -910,6 +915,9 @@ fn entity_named_or_text(
                 did_you_mean(suggestion),
                 quoted_listed_texts(&shown)
             )
+        }
+        EntityNameError::EmptyPathPart(path_problem) => {
+            format!("{path_problem}, and no UI text {name:?} is shown either")
         }
         other => other.to_string(),
     };
@@ -2537,7 +2545,8 @@ mod tests {
         );
         let cell = region_failure(&mut app, r#"{"target":"cell","column":3,"row":5}"#);
         assert!(
-            cell.ends_with(r#"target "cell" only gives the point (30, 50)"#),
+            cell.contains(r#"target "cell" only gives a point, so use a "#)
+                && cell.ends_with("or write the region as [x, y, width, height]"),
             "{cell}"
         );
         let missing = region_failure(&mut app, r#""Nothing""#);
@@ -2550,6 +2559,28 @@ mod tests {
             r#"{"target":"name","name":"Rock","fraction":[0,0]}"#,
         );
         assert!(fraction.contains("takes only a name"), "{fraction}");
+    }
+
+    #[derive(Resource, Default)]
+    struct SideEffectRuns(u32);
+
+    fn counting_target(mut runs: ResMut<SideEffectRuns>) -> Vec2 {
+        runs.0 += 1;
+        Vec2::ZERO
+    }
+
+    #[test]
+    fn a_region_target_without_a_rectangle_is_refused_without_running_it() {
+        let mut app = name_app();
+        app.init_resource::<SideEffectRuns>();
+        register_driver_target(&mut app, "counting".to_owned(), counting_target);
+        let refusal = region_failure(&mut app, r#"{"target":"counting"}"#);
+        assert!(
+            refusal.contains(r#"target "counting" only gives a point"#)
+                && refusal.contains("[x, y, width, height]"),
+            "{refusal}"
+        );
+        assert_eq!(app.world().resource::<SideEffectRuns>().0, 0);
     }
 
     #[test]
@@ -2929,6 +2960,38 @@ mod tests {
             problem.ends_with(&format!(r#"(UI texts now: "{}...")"#, "w".repeat(40))),
             "{problem}"
         );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn text_with_an_empty_path_part_is_found_through_the_text_fallback() {
+        let mut app = text_app();
+        spawn_loose_text(&mut app, "/help", Vec2::new(70.0, 80.0));
+        assert_eq!(
+            text_position(&mut app, NAME_TARGET, "/help"),
+            Ok(Vec2::new(70.0, 80.0))
+        );
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Back/"}));
+        assert!(
+            problem.contains("no part may be empty") && problem.contains("no UI text"),
+            "{problem}"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_name_that_matches_as_whole_and_as_path_stays_an_error_despite_text() {
+        let mut app = text_app();
+        app.world_mut().spawn((
+            Name::new("A/B"),
+            GlobalTransform::default(),
+            InheritedVisibility::VISIBLE,
+        ));
+        let parent = app.world_mut().spawn(Name::new("A")).id();
+        app.world_mut().spawn((Name::new("B"), ChildOf(parent)));
+        spawn_loose_text(&mut app, "A/B", Vec2::ZERO);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "A/B"}));
+        assert!(problem.contains("ambiguous"), "{problem}");
     }
 
     #[cfg(feature = "ui")]

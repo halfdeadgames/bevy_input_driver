@@ -25,6 +25,9 @@ use crate::{
 const RESOURCE_CHECK: &str = "resource";
 /// Name of the built-in check that reads a reflected component.
 const COMPONENT_CHECK: &str = "component";
+/// The most serialized bytes one `resource` or `component` read returns; a larger value needs a
+/// `path` to one field.
+const MAXIMUM_READ_VALUE_BYTES: usize = 64 * 1024;
 
 /// The last segment of the type's path with its generic arguments cut off: `my_game::Phase` and
 /// `my_game::Wrapper<other::Thing>` become `Phase` and `Wrapper`.
@@ -201,6 +204,18 @@ fn serialize_at_path(
         |problem: &dyn std::fmt::Display| format!("{label}{path} cannot be serialized: {problem}");
     let text = serde_json::to_string(&TypedReflectSerializer::new(target, registry))
         .map_err(|problem| cannot(&problem))?;
+    if text.len() > MAXIMUM_READ_VALUE_BYTES {
+        let advice = if path.is_empty() {
+            "add a \"path\" to read one field, such as \"path\": \".field\"".to_owned()
+        } else {
+            format!("point \"path\" at a smaller part, such as \"path\": \"{path}.field\"")
+        };
+        return Err(format!(
+            "{label}{path} is {} bytes serialized, over the {MAXIMUM_READ_VALUE_BYTES} byte \
+             limit; {advice}",
+            text.len()
+        ));
+    }
     serde_json::from_str(&text).map_err(|problem| cannot(&problem))
 }
 
@@ -252,6 +267,12 @@ fn read_component(In(arguments): In<Value>, world: &mut World) -> Result<Value, 
     let reflect_component = registration
         .data::<ReflectComponent>()
         .ok_or_else(|| format!("{short_name} has no #[reflect(Component)]"))?;
+    if is_resource_type(registration) {
+        return Err(format!(
+            "{short_name} is a resource, not a component; use the resource check: \
+             {{\"check\":\"resource\",\"type\":\"{short_name}\"}}"
+        ));
+    }
     let entity_ref = world
         .get_entity(entity)
         .map_err(|_| format!("entity {entity} does not exist"))?;
@@ -417,6 +438,43 @@ mod tests {
                 json!({"type": "Volume", "path": ".0"})
             ),
             Ok(json!(0.83))
+        );
+    }
+
+    #[derive(Resource, Reflect)]
+    #[reflect(Resource)]
+    struct Journal {
+        entries: String,
+    }
+
+    #[test]
+    fn a_value_over_the_size_cap_asks_for_a_path() {
+        let mut world = world_with_types();
+        world
+            .resource::<AppTypeRegistry>()
+            .write()
+            .register::<Journal>();
+        world.insert_resource(Journal {
+            entries: "x".repeat(MAXIMUM_READ_VALUE_BYTES + 1),
+        });
+        let whole = failure(&mut world, "resource", json!({"type": "Journal"}));
+        assert!(
+            whole.contains("byte limit") && whole.contains("\"path\": \".field\""),
+            "{whole}"
+        );
+    }
+
+    #[test]
+    fn a_resource_named_in_a_component_check_points_to_the_resource_check() {
+        let mut world = world_with_types();
+        let message = failure(
+            &mut world,
+            "component",
+            json!({"entity": "Player", "type": "Volume"}),
+        );
+        assert_eq!(
+            message,
+            r#"Volume is a resource, not a component; use the resource check: {"check":"resource","type":"Volume"}"#
         );
     }
 

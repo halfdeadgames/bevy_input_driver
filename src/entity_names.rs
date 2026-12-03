@@ -50,6 +50,9 @@ pub enum EntityNameError {
     },
     /// A path (a name with `/`) matched nothing. The text says which part failed and what exists.
     PathNotFound(String),
+    /// A name with `/` has an empty part and no entity has the whole name. Counts as not found,
+    /// so a visible-text lookup may still match the text. The text explains the path rule.
+    EmptyPathPart(String),
     /// A path is malformed, or both its whole-name and its path reading match. The text says
     /// which and what to change.
     BadPath(String),
@@ -69,7 +72,10 @@ impl EntityNameError {
     pub(crate) fn is_not_found(&self) -> bool {
         matches!(
             self,
-            Self::NotFound { .. } | Self::NotFoundSimilar { .. } | Self::PathNotFound(_)
+            Self::NotFound { .. }
+                | Self::NotFoundSimilar { .. }
+                | Self::PathNotFound(_)
+                | Self::EmptyPathPart(_)
         )
     }
 }
@@ -96,7 +102,9 @@ impl fmt::Display for EntityNameError {
                 "no entity named {name:?}; did you mean {suggestion:?}? (named entities now: {})",
                 existing_names_text(existing, *existing_total)
             ),
-            Self::PathNotFound(message) | Self::BadPath(message) => formatter.write_str(message),
+            Self::PathNotFound(message) | Self::EmptyPathPart(message) | Self::BadPath(message) => {
+                formatter.write_str(message)
+            }
             Self::SeveralMatches { name, count } => write!(
                 formatter,
                 "{count} entities are named {name:?}; give each a unique Name"
@@ -287,6 +295,8 @@ pub(crate) fn check_exists(
     );
     match found {
         Ok(_) => Ok(Value::Bool(true)),
+        // A typo such as "Inventory/" must fail the check, not quietly pass an "is gone" test.
+        Err(problem @ EntityNameError::EmptyPathPart(_)) => Err(problem.to_string()),
         Err(problem) if problem.is_not_found() => Ok(Value::Bool(false)),
         Err(problem) => Err(problem.to_string()),
     }
@@ -469,7 +479,7 @@ pub(crate) fn find_matches(
     let segments: Vec<&str> = query.split('/').collect();
     if segments.iter().any(|segment| segment.is_empty()) {
         return if whole.is_empty() {
-            Err(EntityNameError::BadPath(format!(
+            Err(EntityNameError::EmptyPathPart(format!(
                 "{query:?} is not a valid path: a path is names joined by \"/\", such as \
                  \"Inventory/Slot 0\", and no part may be empty"
             )))
@@ -1103,7 +1113,11 @@ mod tests {
         spawn_named(&mut world, "Slot 0", None);
         for query in ["/Slot 0", "Inventory/", "A//B"] {
             let error = resolve(&mut world, query).expect_err("empty part");
-            assert!(matches!(error, EntityNameError::BadPath(_)), "{error}");
+            assert!(
+                matches!(error, EntityNameError::EmptyPathPart(_)),
+                "{error}"
+            );
+            assert!(error.is_not_found());
             assert!(error.to_string().contains("no part may be empty"));
         }
     }
