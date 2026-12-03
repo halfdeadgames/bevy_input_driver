@@ -1,0 +1,4 @@
+# Passes and takes one screenshot. Used by suite/tests/demo.rs with the driver_demo example.
+wait_until_drawn
+expect button_is_green == false
+screenshot shot.png

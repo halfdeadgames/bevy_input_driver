@@ -1,0 +1,4 @@
+# Waits much longer than the test's timeout. Used by suite/tests/demo.rs with the driver_demo
+# example.
+wait_until_drawn
+wait_seconds 600

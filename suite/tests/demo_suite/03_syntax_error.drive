@@ -1,0 +1,3 @@
+# A line that is not a command. Used by suite/tests/demo.rs with the driver_demo example.
+wait_until_drawn
+this_is_not_a_command

@@ -429,6 +429,17 @@ fn new_game_reaches_playing_state() -> Result<(), DriverError> {
 
 Dropping the `Driver` always shuts the game down, even when the test panicked. It sends `quit`, waits up to 5 seconds, then kills the game. The driver picks a free port and a temp folder for you. The folder is removed on drop, except when the test panicked, so the game's log stays for you to read.
 
+## Running a folder of scripts (drive-suite)
+
+`drive-suite` runs every `.drive` script in a folder against your game, one at a time. It compares each screenshot with a baseline image and prints one result line per script. One command is enough for a CI job:
+
+```text
+cargo build --release --features drive
+drive-suite tests/drive --game target/release/my_game --out tests/drive/out --junit tests/drive/out/junit.xml
+```
+
+It exits with 0 when every script passed, 1 when at least one failed, and 2 when the suite could not run. Create the baselines once with `--update-baselines`. Install it with `cargo install --path suite`. Every flag, the `suite.toml` file, the output files, and a GitHub Actions example are in [docs/suite.md](docs/suite.md).
+
 ## Launch file
 
 A JSON Lines file with one command per line. Blank lines and lines starting with `//` or `#` are skipped. The whole file is parsed first. If the file can't be read, a line is not a valid command, or `--drive-script` has no path after it, nothing is queued. The problem, with the file name and line number where they apply, is logged and recorded in `drive/status` under `errors`, and the game exits with code 2. A mistyped path ends the run instead of leaving the game idle. Code 2 tells a test runner the script never ran. Code 1 means it ran and a command failed.
