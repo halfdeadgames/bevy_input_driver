@@ -33,6 +33,8 @@ SESSION_ENVIRONMENT_VARIABLE = "DRIVE_SESSION"
 # Seconds a freshly started game gets to open its port before launch kills it and tries once more.
 PORT_OPEN_SECONDS = 15.0
 WINDOWS = sys.platform == "win32"
+# The game's final verdict line in game.log; group 1 is the text after `[drive] `.
+VERDICT_LINE = re.compile(r"^\[drive\] ((?:PASS|FAIL)(?:[ :].*)?)$")
 # The `list` subcommand's section words and the keys of the drive/list reply they map to.
 LIST_SECTIONS = {
     "checks": "checks",
@@ -285,12 +287,17 @@ def send_commands(arguments, commands, origin=None):
     """
     # Opened before the send, so the game's exit code stays readable if it quits while we wait.
     handle = open_session_exit_handle(arguments) if arguments.wait else None
+    session = confirm_session(arguments) if arguments.wait and handle is None else None
     try:
         reply = call(arguments.port, "drive/send", commands, origin)
         if arguments.wait:
             sent_ids = reply.get("ids", []) if isinstance(reply, dict) else []
             finish_wait(
-                arguments, game_was_reachable=True, sent_ids=sent_ids, exit_handle=handle
+                arguments,
+                game_was_reachable=True,
+                sent_ids=sent_ids,
+                exit_handle=handle,
+                session=session,
             )
     finally:
         close_exit_handle(handle)
@@ -459,18 +466,75 @@ def open_session_exit_handle(arguments):
     return None
 
 
-def game_exit_status(exit_code):
-    """Returns 0 when the game exited with code 0, else EXIT_FAILED (also when unreadable)."""
+def game_exit_status(exit_code, verdict=None):
+    """Returns 0 when the game exited with code 0, else EXIT_FAILED (also when unreadable).
+
+    When the code is unreadable (None) and `verdict` is the game's final verdict line (see
+    read_game_verdict), a PASS verdict gives 0 and a FAIL verdict gives EXIT_FAILED.
+    """
+    if exit_code is None and verdict is not None:
+        return 0 if verdict.startswith("PASS") else EXIT_FAILED
     return 0 if exit_code == 0 else EXIT_FAILED
 
 
-def report_game_exit(as_json, sent_ids, exit_code):
+def confirm_session(arguments):
+    """Returns the session record when it belongs to the game now answering on the port.
+
+    Called before a send. The session must name the port in use, and drive/status must report the
+    session's pid, so a leftover session of another game is never trusted. Returns None otherwise,
+    also when the game does not answer.
+    """
+    session_path = getattr(arguments, "session_path", None)
+    if session_path is None:
+        return None
+    session = read_session(session_path)
+    if session is None or session["port"] != arguments.port:
+        return None
+    status = try_status(arguments.port)
+    if status is None or status.get("pid") != session["pid"]:
+        return None
+    return session
+
+
+def read_game_verdict(arguments, exit_code, session=None):
+    """Returns the game's last verdict line without its `[drive] ` prefix, or None.
+
+    Used only when the process exit code could not be read (`exit_code` is None) and `session` is
+    the record confirmed before the send (see confirm_session). The line comes from the session's
+    log (its `log` field, else game.log beside the session file). A verdict line is `[drive] PASS`
+    or `[drive] FAIL` followed by the end of the line, a space, or a colon; per-command result
+    lines never match.
+    """
+    session_path = getattr(arguments, "session_path", None)
+    if exit_code is not None or session is None or session_path is None:
+        return None
+    log = session.get("log")
+    log_path = Path(log) if isinstance(log, str) and log else log_path_beside(session_path)
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    verdict = None
+    for line in text.splitlines():
+        match = VERDICT_LINE.match(line.strip())
+        if match:
+            verdict = match.group(1)
+    return verdict
+
+
+def verdict_exit_phrase(verdict):
+    """Returns the text saying the driver's verdict stands in for an unreadable exit code."""
+    return f'its driver verdict was "{verdict}"'
+
+
+def report_game_exit(as_json, sent_ids, exit_code, verdict=None):
     """Prints that the game exited during a wait and returns the exit status.
 
-    `exit_code` is the game's exit code, or None when it could not be read. Text is one line;
-    with --json it is the wait object with `ended` "game_exited".
+    `exit_code` is the game's exit code, or None when it could not be read. `verdict` is the
+    game's final verdict line when the code was unreadable (see read_game_verdict), or None.
+    Text is one line; with --json it is the wait object with `ended` "game_exited".
     """
-    status = game_exit_status(exit_code)
+    status = game_exit_status(exit_code, verdict)
     if as_json:
         print(
             json.dumps(
@@ -480,11 +544,18 @@ def report_game_exit(as_json, sent_ids, exit_code):
                     "done": False,
                     "ended": "game_exited",
                     "exit_code": exit_code,
+                    "verdict": verdict,
                     "results": [],
                     "pending": list(sent_ids),
                     "missing": [],
                 }
             )
+        )
+    elif exit_code is None and verdict is not None:
+        word = "ok" if status == 0 else "FAIL"
+        print(
+            f"{word} the game exited; {verdict_exit_phrase(verdict)} "
+            "(the process exit code could not be read)"
         )
     elif exit_code is None:
         print("FAIL the game exited before its results were read")
@@ -495,7 +566,9 @@ def report_game_exit(as_json, sent_ids, exit_code):
     return status
 
 
-def finish_wait(arguments, game_was_reachable=False, sent_ids=(), exit_handle=None):
+def finish_wait(
+    arguments, game_was_reachable=False, sent_ids=(), exit_handle=None, session=None
+):
     """Calls drive/wait, prints the outcome, and exits 1 when it timed out or anything failed.
 
     With ids it waits for those commands, otherwise for an idle driver. Once the game has
@@ -517,7 +590,10 @@ def finish_wait(arguments, game_was_reachable=False, sent_ids=(), exit_handle=No
         if not game_was_reachable:
             raise
         exit_code, _ = game_exit_after_lost_connection(exit_handle)
-        status = report_game_exit(getattr(arguments, "json", False), sent_ids, exit_code)
+        verdict = read_game_verdict(arguments, exit_code, session)
+        status = report_game_exit(
+            getattr(arguments, "json", False), sent_ids, exit_code, verdict
+        )
         if status:
             sys.exit(status)
         return
@@ -1665,12 +1741,15 @@ def fail_launch(arguments, problem):
 # The `run` subcommand: send a file, wait for it, and say PASS or FAIL.
 
 
-def run_summary(path, ids, source_lines, reply, elapsed_ms, ended="finished", exit_code=None):
+def run_summary(
+    path, ids, source_lines, reply, elapsed_ms, ended="finished", exit_code=None, verdict=None
+):
     """Builds the result of a `run` from the ids drive/send returned and a drive/wait reply.
 
     The n-th id is the n-th command, so `source_lines[n]` is its file line. `reply` is the
     drive/wait reply, or None when the game exited before the results were read. `ended` is
     "finished", "timed_out", or "game_exited"; `exit_code` is the game's exit code when known.
+    `verdict` is the game's final verdict line when the code was unreadable, else None.
     """
     line_of = {
         command_id: source_lines[position]
@@ -1696,7 +1775,7 @@ def run_summary(path, ids, source_lines, reply, elapsed_ms, ended="finished", ex
         if command_id in line_of
     ]
     if ended == "game_exited":
-        passed_overall = game_exit_status(exit_code) == 0
+        passed_overall = game_exit_status(exit_code, verdict) == 0
     else:
         passed_overall = ended == "finished" and wait_exit_code(reply or {}) == 0
     return {
@@ -1713,6 +1792,7 @@ def run_summary(path, ids, source_lines, reply, elapsed_ms, ended="finished", ex
         "ended": ended,
         "pending_lines": pending_lines,
         "exit_code": exit_code,
+        "verdict": verdict,
     }
 
 
@@ -1737,6 +1817,18 @@ def run_verdict_line(summary, timeout):
         code = summary["exit_code"]
         if code == 0:
             return f"PASS {name} (the game exited with code 0; {unread})"
+        verdict = summary.get("verdict")
+        if code is None and verdict is not None:
+            phrase = verdict_exit_phrase(verdict)
+            if summary["ok"]:
+                return (
+                    f"PASS {name} (the game exited; {phrase}; "
+                    f"the process exit code could not be read; {unread})"
+                )
+            return (
+                f"FAIL {name}: the game exited; {phrase} "
+                f"(the process exit code could not be read; {unread})"
+            )
         if code is None:
             return (
                 f"FAIL {name}: the game exited before its results were read ({unread}); "
@@ -1834,6 +1926,7 @@ def run_script(arguments):
     if not commands:
         report_run_problem(arguments, "no_commands", "nothing to run (no commands)")
     handle = open_session_exit_handle(arguments)
+    session = confirm_session(arguments) if handle is None else None
     started = time.monotonic()
     missing_ids = []
     try:
@@ -1866,6 +1959,7 @@ def run_script(arguments):
                 elapsed_milliseconds(started),
                 "game_exited",
                 exit_code,
+                read_game_verdict(arguments, exit_code, session),
             )
         else:
             missing_ids = reply.get("missing", [])

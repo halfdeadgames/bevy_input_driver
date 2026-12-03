@@ -749,6 +749,137 @@ class GameExitDuringWaitTests(JsonOutputTestCase):
                 drive.finish_wait(arguments)
 
 
+class GameVerdictFallbackTests(JsonOutputTestCase):
+    """When the exit code is unreadable, the game's own verdict line in game.log decides."""
+
+    def finish(self, log_text, as_json, session_port=5000, status_pid=1, custom_log=False):
+        with tempfile.TemporaryDirectory() as folder:
+            session_path = Path(folder) / "session.json"
+            log_name = "custom.txt" if custom_log else "game.log"
+            if session_port is not None:
+                drive.write_session(
+                    drive.session_record(
+                        1, session_port, None, "g", [], str(Path(folder) / log_name), "c"
+                    ),
+                    session_path,
+                )
+                if not custom_log:
+                    # An older session file may lack `log`: game.log beside it is the fallback.
+                    record = json.loads(session_path.read_text(encoding="utf-8"))
+                    del record["log"]
+                    session_path.write_text(json.dumps(record), encoding="utf-8")
+            if log_text is not None:
+                (Path(folder) / log_name).write_text(log_text, encoding="utf-8")
+            arguments = argparse.Namespace(
+                port=5000, timeout=5.0, json=as_json, session_path=session_path
+            )
+            with mock.patch.object(drive, "try_status", return_value={"pid": status_pid}):
+                session = drive.confirm_session(arguments)
+            with mock.patch.object(drive, "call", side_effect=drive.DriverUnreachable("gone")):
+                with mock.patch.object(drive, "exit_code_after_game_ended", return_value=None):
+                    return invoke(
+                        lambda: drive.finish_wait(
+                            arguments,
+                            game_was_reachable=True,
+                            sent_ids=[1],
+                            exit_handle=object(),
+                            session=session,
+                        )
+                    )
+
+    def test_session_with_another_pid_gives_no_verdict(self):
+        code, output, _ = self.finish("[drive] PASS a.drive\n", False, status_pid=99)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(output.strip(), "FAIL the game exited before its results were read")
+
+    def test_log_field_of_the_session_is_read(self):
+        code, output, _ = self.finish("[drive] PASS a.drive\n", False, custom_log=True)
+        self.assertIsNone(code)
+        self.assertIn('"PASS a.drive"', output)
+
+    def test_pass_verdict_exits_zero(self):
+        code, output, _ = self.finish("noise\n[drive] PASS menu_flow.drive\n", False)
+        self.assertIsNone(code)
+        self.assertEqual(
+            output.strip(),
+            'ok the game exited; its driver verdict was "PASS menu_flow.drive" '
+            "(the process exit code could not be read)",
+        )
+
+    def test_fail_verdict_keeps_the_line_number(self):
+        code, output, _ = self.finish("[drive] FAIL menu_flow.drive (line 15)\n", False)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(
+            output.strip(),
+            'FAIL the game exited; its driver verdict was "FAIL menu_flow.drive (line 15)" '
+            "(the process exit code could not be read)",
+        )
+
+    def test_no_verdict_keeps_the_old_message(self):
+        code, output, _ = self.finish("[drive] starting\n", False)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(output.strip(), "FAIL the game exited before its results were read")
+
+    def test_missing_log_keeps_the_old_message(self):
+        code, output, _ = self.finish(None, False)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(output.strip(), "FAIL the game exited before its results were read")
+
+    def test_per_command_result_lines_are_ignored(self):
+        log = "[drive] PASS a.drive\n[drive]  6 FAIL  click Buy\n[drive]  7 PASS key_tap\n"
+        code, output, _ = self.finish(log, False)
+        self.assertIsNone(code)
+        self.assertIn('"PASS a.drive"', output)
+
+    def test_script_not_run_verdict_is_a_fail(self):
+        code, output, _ = self.finish("[drive] FAIL a.drive: script not run\n", False)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertIn('"FAIL a.drive: script not run"', output)
+
+    def test_log_of_a_session_with_another_port_is_not_used(self):
+        code, output, _ = self.finish("[drive] PASS a.drive\n", False, session_port=6000)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(output.strip(), "FAIL the game exited before its results were read")
+
+    def test_no_session_is_not_used(self):
+        code, _, _ = self.finish("[drive] PASS a.drive\n", False, session_port=None)
+        self.assertEqual(code, drive.EXIT_FAILED)
+
+    def test_json_has_verdict_and_null_exit_code(self):
+        code, output, _ = self.finish("[drive] PASS a.drive\n", True)
+        reply = only_object(self, output)
+        self.assertIsNone(code)
+        self.assertEqual(reply["verdict"], "PASS a.drive")
+        self.assertIsNone(reply["exit_code"])
+        self.assertTrue(reply["ok"])
+        code, output, _ = self.finish("nothing\n", True)
+        reply = only_object(self, output)
+        self.assertIsNone(reply["verdict"])
+        self.assertFalse(reply["ok"])
+
+    def test_run_summary_and_verdict_line_follow_the_verdict(self):
+        passed = drive.run_summary(
+            "a.drive", [1, 2], [1, 2], None, 5, "game_exited", None, "PASS a.drive"
+        )
+        self.assertTrue(passed["ok"])
+        self.assertEqual(passed["verdict"], "PASS a.drive")
+        self.assertEqual(drive.run_exit_code(passed), 0)
+        self.assertEqual(
+            drive.run_verdict_line(passed, 30),
+            'PASS a.drive (the game exited; its driver verdict was "PASS a.drive"; '
+            "the process exit code could not be read; 2 of 2 commands had no result read)",
+        )
+        failed = drive.run_summary(
+            "a.drive", [1, 2], [1, 2], None, 5, "game_exited", None, "FAIL a.drive (line 2)"
+        )
+        self.assertEqual(drive.run_exit_code(failed), drive.EXIT_FAILED)
+        self.assertEqual(
+            drive.run_verdict_line(failed, 30),
+            'FAIL a.drive: the game exited; its driver verdict was "FAIL a.drive (line 2)" '
+            "(the process exit code could not be read; 2 of 2 commands had no result read)",
+        )
+
+
 class QuitWithoutSessionTests(JsonOutputTestCase):
     def arguments(self):
         return argparse.Namespace(
