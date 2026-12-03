@@ -1142,8 +1142,10 @@ impl DriverCommand {
             Self::Drag { frames: 0, .. } | Self::TouchDrag { frames: 0, .. } => {
                 Some("drag frames must be at least 1")
             }
-            Self::WaitSeconds { seconds } if !seconds.is_finite() || *seconds < 0.0 => {
-                Some("wait_seconds seconds must be a finite number of at least 0")
+            Self::WaitSeconds { seconds }
+                if !(0.0..=MAXIMUM_WAIT_UNTIL_TIMEOUT_SECONDS).contains(seconds) =>
+            {
+                Some("wait_seconds seconds must be a finite number from 0 to 3600")
             }
             Self::WaitUntilDrawn {
                 timeout_seconds, ..

@@ -59,8 +59,40 @@ type ParseResult<Output> = Result<Output, TextParseError>;
 fn fail(column: usize, message: impl Into<String>) -> TextParseError {
     TextParseError {
         column: Some(column),
-        message: message.into(),
+        message: make_invisible_characters_visible(&message.into()),
     }
+}
+
+fn is_invisible_character(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+// Messages echo script text, where a zero-width character would look like it is not there.
+fn make_invisible_characters_visible(message: &str) -> String {
+    if !message.chars().any(is_invisible_character) {
+        return message.to_owned();
+    }
+    let mut visible = String::with_capacity(message.len());
+    for character in message.chars() {
+        if is_invisible_character(character) {
+            visible.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+        } else {
+            visible.push(character);
+        }
+    }
+    visible.push_str(" (contains an invisible character)");
+    visible
 }
 
 /// What a field's value becomes in JSON.
@@ -634,6 +666,9 @@ fn classify_number(column: usize, atom: &str) -> ParseResult<ItemValue> {
         (atom, None)
     };
     let number = serde_json::from_str::<Number>(number_text).map_err(|_| {
+        if number_text.parse::<f64>().is_ok_and(f64::is_infinite) {
+            return fail(column, format!("\"{atom}\" is too large for a number"));
+        }
         fail(
             column,
             format!(
@@ -1792,6 +1827,42 @@ mod tests {
         parse_text_line(line).expect_err("line should fail")
     }
 
+    #[test]
+    fn wait_seconds_is_capped_at_3600_in_text() {
+        assert!(parse_text_line("wait_seconds 3600").is_ok());
+        let error = parse_error("wait_seconds 3601");
+        assert!(
+            error.message.contains("from 0 to 3600"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn wait_seconds_is_capped_at_3600_in_json() {
+        assert!(parse_command_text(r#"{"command":"wait_seconds","seconds":3600}"#).is_ok());
+        let error = parse_command_text(r#"{"command":"wait_seconds","seconds":3601}"#)
+            .expect_err("3601 should fail");
+        assert!(error.to_string().contains("from 0 to 3600"), "{error}");
+    }
+
+    #[test]
+    fn too_large_number_is_not_called_a_syntax_error() {
+        let error = parse_error("wait_seconds 1e400");
+        assert_eq!(error.message, "\"1e400\" is too large for a number");
+    }
+
+    #[test]
+    fn invisible_characters_are_shown_escaped() {
+        let error = parse_error("\u{200b}quit");
+        assert!(error.message.contains("\\u{200b}quit"), "{}", error.message);
+        assert!(
+            error.message.contains("(contains an invisible character)"),
+            "{}",
+            error.message
+        );
+    }
+
     fn assert_error(line: &str, column: Option<usize>, message: &str) {
         let error = parse_error(line);
         assert_eq!(error.message, message, "{line}");
@@ -2087,7 +2158,7 @@ mod tests {
         assert!(
             parse_error("set_seed 1e400")
                 .message
-                .contains("not a valid number")
+                .contains("is too large for a number")
         );
     }
 

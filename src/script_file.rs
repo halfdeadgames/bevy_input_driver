@@ -264,11 +264,36 @@ fn parse_json_lines_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>
 }
 
 fn load_script_commands(path: &Path) -> Result<Vec<ScriptCommand>, ScriptFileError> {
-    let text = fs::read_to_string(path).map_err(|source| ScriptFileError::Read {
+    let read_error = |source| ScriptFileError::Read {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    if path.is_dir() {
+        return Err(read_error(io::Error::other(
+            "this is a folder, not a script file",
+        )));
+    }
+    let bytes = fs::read(path).map_err(read_error)?;
+    let text = script_text_from_bytes(bytes).map_err(read_error)?;
     parse_script_text(path, &text)
+}
+
+fn script_text_from_bytes(bytes: Vec<u8>) -> Result<String, io::Error> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the file is UTF-16 text; save it as UTF-8 (in PowerShell use `Out-File -Encoding utf8`)",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the file must be UTF-8 text; it has invalid UTF-8 at byte offset {}",
+                error.utf8_error().valid_up_to()
+            ),
+        )
+    })
 }
 
 /// The text of the `quit` the driver adds when a script does not end with one.
@@ -563,6 +588,46 @@ mod tests {
             written_exits(&world),
             vec![AppExit::from_code(SCRIPT_NOT_RUN_EXIT_CODE)]
         );
+    }
+
+    fn read_error_text(path: &Path) -> String {
+        load_script_commands(path)
+            .expect_err("the file should not load")
+            .to_string()
+    }
+
+    #[test]
+    fn utf16_script_file_says_to_save_it_as_utf8() {
+        let script_path = std::env::temp_dir().join(format!(
+            "bevy_input_driver_utf16_{}.drive",
+            std::process::id()
+        ));
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "quit\n".encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        fs::write(&script_path, bytes).expect("temp script should write");
+        let message = read_error_text(&script_path);
+        let _ = fs::remove_file(&script_path);
+        assert!(message.contains("cannot read file"), "{message}");
+        assert!(message.contains("UTF-16"), "{message}");
+        assert!(message.contains("save it as UTF-8"), "{message}");
+    }
+
+    #[test]
+    fn invalid_utf8_script_file_gives_the_byte_offset() {
+        let message = script_text_from_bytes(vec![b'a', b'b', 0xC3, 0x28])
+            .expect_err("invalid UTF-8 should fail")
+            .to_string();
+        assert!(message.contains("must be UTF-8 text"), "{message}");
+        assert!(message.contains("byte offset 2"), "{message}");
+    }
+
+    #[test]
+    fn directory_script_path_says_it_is_a_folder() {
+        let message = read_error_text(&std::env::temp_dir());
+        assert!(message.contains("cannot read file"), "{message}");
+        assert!(message.contains("folder, not a script file"), "{message}");
     }
 
     fn returns_five() -> u32 {

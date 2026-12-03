@@ -1090,7 +1090,8 @@ impl DriverQueue {
     }
 
     /// Starts waiting `seconds` of wall-clock time from `now`. Returns false when `seconds` is
-    /// zero, negative, or too large to represent, and no wait is needed.
+    /// zero or negative, and no wait is needed. Parsing caps `seconds` at 3600, so the deadline
+    /// always fits; a value that still cannot be represented is a caller bug.
     pub fn begin_timed_wait(&mut self, now: Instant, seconds: f32) -> bool {
         if seconds <= 0.0 {
             return false;

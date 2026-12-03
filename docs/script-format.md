@@ -82,7 +82,7 @@ A duration token (`5s`, `250ms`) is accepted only where the field is a time in s
 
 | Field | Unit of the JSON number | Duration accepted | Conversion |
 | --- | --- | --- | --- |
-| `wait_seconds` `seconds` | seconds, `f32` | `5s`, `250ms` | `250ms` becomes `0.25` |
+| `wait_seconds` `seconds` | seconds, `f32`, 0 to 3600 | `5s`, `250ms` | `250ms` becomes `0.25` |
 | `wait_until_drawn` `timeout_seconds` | seconds, `f32` | `30s`, `500ms` | `500ms` becomes `0.5` |
 | `wait_until` `timeout_seconds` | seconds, `f32` | `5s`, `500ms` | `500ms` becomes `0.5` |
 | `time_fixed_step` `milliseconds` | milliseconds, `f64` | `16ms`, `0.016s` | `0.016s` becomes `16.0` |
@@ -220,7 +220,7 @@ Rules for every table:
 | Command | Positional | Optional | Example text | Equivalent JSON |
 | --- | --- | --- | --- | --- |
 | `wait_frames` | `frames` | | `wait_frames 120` | `{"command":"wait_frames","frames":120}` |
-| `wait_seconds` | `seconds` (number or duration) | | `wait_seconds 250ms` | `{"command":"wait_seconds","seconds":0.25}` |
+| `wait_seconds` | `seconds` (number or duration, 0 to 3600; a larger value fails the script load) | | `wait_seconds 250ms` | `{"command":"wait_seconds","seconds":0.25}` |
 | `wait_until_drawn` | | `timeout_seconds` (default 60, number or duration), `settle_frames` (default 3) | `wait_until_drawn timeout_seconds=30s` | `{"command":"wait_until_drawn","timeout_seconds":30.0}` |
 | `wait_until` | check (bare word or call), then at most one comparison | `timeout_seconds` (default 10, above 0 and at most 3600, number or duration) | `wait_until GameState == Playing timeout_seconds=5s` | `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5.0}` |
 
