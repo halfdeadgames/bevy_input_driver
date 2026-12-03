@@ -2,12 +2,13 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bevy_input_driver_client::{GameExit, GameProcess, Launch};
 use image::RgbaImage;
+use serde::Deserialize;
 
 use crate::compare::{Comparison, Difference, compare, diff_image};
 use crate::config::Window;
@@ -18,10 +19,15 @@ use crate::result::{Kind, ScriptResult};
 
 /// The game's report inside a script's out folder.
 pub const REPORT_FILE_NAME: &str = "report.json";
+/// The progress file the game writes next to the report: the report's file stem plus
+/// `.progress.json`. The suite always names its report `report.json`.
+pub const PROGRESS_FILE_NAME: &str = "report.progress.json";
 /// The game's console output inside a script's out folder.
 pub const LOG_FILE_NAME: &str = "game.log";
 /// The ending of a diff image's file name.
 const DIFF_SUFFIX: &str = ".diff.png";
+/// How much of the end of the log is searched for a panic message.
+const LOG_SEARCH_BYTES: u64 = 1024 * 1024;
 /// How many lines of the log a crash message shows.
 const LOG_LINES_SHOWN: usize = 8;
 
@@ -96,6 +102,7 @@ struct Run<'a> {
     baseline_folder: PathBuf,
     out_folder: PathBuf,
     report_path: PathBuf,
+    progress_path: PathBuf,
     log_path: PathBuf,
 }
 
@@ -109,6 +116,7 @@ impl<'a> Run<'a> {
             script_path: settings.folder.join(format!("{name}.drive")),
             baseline_folder: settings.folder.join(name),
             report_path: out_folder.join(REPORT_FILE_NAME),
+            progress_path: out_folder.join(PROGRESS_FILE_NAME),
             log_path: out_folder.join(LOG_FILE_NAME),
             out_folder,
         }
@@ -133,7 +141,9 @@ impl<'a> Run<'a> {
     fn start_game(&self) -> Result<GameProcess, SuiteError> {
         let launch = Launch::binary(self.settings.game)
             .arg("--drive-script")
-            .arg(&self.script_path)
+            // Forward slashes only, so the script path the game reports has no mixed slashes.
+            // Windows accepts them.
+            .arg(paths::show(&self.script_path))
             .seed(self.seed)
             .without_remote();
         let launch = match self.settings.window {
@@ -166,11 +176,31 @@ impl<'a> Run<'a> {
     fn timed_out(&self) -> ScriptResult {
         let mut result = self.failed(
             Kind::TimedOut,
-            format!("timed out after {}s", self.settings.timeout_seconds),
+            timed_out_reason(self.settings.timeout_seconds, self.read_progress().as_ref()),
             "timed out".to_owned(),
         );
         result.details = vec![format!("log: {}", paths::show(&self.log_path))];
         result
+    }
+
+    /// The line the game last started, when it wrote a progress file. A missing or unreadable
+    /// file is normal (no script command ran, or the game was killed mid-write).
+    fn read_progress(&self) -> Option<Progress> {
+        fs::read_to_string(&self.progress_path)
+            .ok()
+            .and_then(|text| Progress::parse(&text))
+    }
+
+    /// The panic message in the last 1 MiB of the game's log. The panic may be far from the end,
+    /// so the few lines of the tail are not enough, but a huge log is not read whole.
+    fn read_panic_message(&self) -> Option<String> {
+        let mut file = fs::File::open(&self.log_path).ok()?;
+        let length = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(LOG_SEARCH_BYTES)))
+            .ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        panic_message(&String::from_utf8_lossy(&bytes))
     }
 
     fn log_details(&self, game: &GameProcess, with_tail: bool) -> Vec<String> {
@@ -192,7 +222,15 @@ impl<'a> Run<'a> {
         let text = match fs::read_to_string(&self.report_path) {
             Ok(text) => text,
             Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
-                return Ok(self.crashed(game, missing_report_reason(exit)));
+                let progress = self.read_progress();
+                let mut result =
+                    self.crashed(game, missing_report_reason(exit, progress.as_ref()));
+                if exit.code() == Some(PANIC_EXIT_CODE)
+                    && let Some(message) = self.read_panic_message()
+                {
+                    result.details.insert(0, format!("panic: {message}"));
+                }
+                return Ok(result);
             }
             Err(problem) => {
                 return Ok(self.crashed(
@@ -541,25 +579,78 @@ fn failure_label(kind: Option<&str>, text: Option<&str>) -> &'static str {
     }
 }
 
+/// The exit code Rust gives a process that ended in a panic.
+const PANIC_EXIT_CODE: i32 = 101;
+
+/// The line the game was running when it last wrote its progress file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct Progress {
+    line: u64,
+    command: String,
+}
+
+impl Progress {
+    /// Reads the progress file's text, or none when it is not the object the game writes.
+    fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
+    /// The ending of a reason: " at line 12: wait_until shop_open == true".
+    fn place(&self) -> String {
+        format!(" at line {}: {}", self.line, self.command)
+    }
+}
+
 /// The message for a game that left no report.
-fn missing_report_reason(exit: GameExit) -> String {
-    missing_report_reason_for(exit.code(), exit.signal())
+fn missing_report_reason(exit: GameExit, progress: Option<&Progress>) -> String {
+    missing_report_reason_for(exit.code(), exit.signal(), progress)
 }
 
 /// A signal is named as a kill. On Windows a crash code is a large number, so it is shown as it
-/// is.
-fn missing_report_reason_for(code: Option<i32>, signal: Option<i32>) -> String {
-    match (signal, code) {
-        (Some(signal), _) => {
-            format!("game was killed by signal {signal} before writing its report (crash?)")
-        }
-        (None, Some(code)) => {
-            format!("game exited with code {code} before writing its report (crash?)")
-        }
-        (None, None) => {
-            "game exited without an exit code before writing its report (crash?)".to_owned()
-        }
+/// is. Exit code 101 is how Rust ends a panic. With a progress file the reason names the line
+/// that was running, else it says the game left no report.
+fn missing_report_reason_for(
+    code: Option<i32>,
+    signal: Option<i32>,
+    progress: Option<&Progress>,
+) -> String {
+    let (what, cause) = match (signal, code) {
+        (Some(signal), _) => (format!("game was killed by signal {signal}"), "crash?"),
+        (None, Some(PANIC_EXIT_CODE)) => (
+            format!("game exited with code {PANIC_EXIT_CODE}"),
+            "panic",
+        ),
+        (None, Some(code)) => (format!("game exited with code {code}"), "crash?"),
+        (None, None) => ("game exited without an exit code".to_owned(), "crash?"),
+    };
+    match (progress, cause) {
+        (Some(progress), _) => format!("{what} ({cause}){}", progress.place()),
+        // Only a panic names its cause up front; a crash keeps today's wording.
+        (None, "panic") => format!("{what} (panic) before writing its report"),
+        (None, _) => format!("{what} before writing its report ({cause})"),
     }
+}
+
+/// The reason for a game that ran past its time.
+fn timed_out_reason(timeout_seconds: u64, progress: Option<&Progress>) -> String {
+    let place = progress.map(Progress::place).unwrap_or_default();
+    format!("timed out after {timeout_seconds}s{place}")
+}
+
+/// The message under the first Rust panic header in `log`: the first non-empty line after
+/// `thread '<name>' panicked at <file>:<line>:<column>:`. Other log lines around it are ignored.
+fn panic_message(log: &str) -> Option<String> {
+    let mut lines = log.lines();
+    // Newer Rust puts a thread id between the name and "panicked", so only the pieces are matched.
+    lines.find(|line| {
+        line.contains("thread '")
+            && line.contains(" panicked at ")
+            && line.trim_end().ends_with(':')
+    })?;
+    lines
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 /// True when `path` is relative and never leaves its folder.
@@ -625,7 +716,10 @@ fn remove_stale_files(folder: &Path, top_level: bool) -> io::Result<()> {
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        let own_file = top_level && (file_name == REPORT_FILE_NAME || file_name == LOG_FILE_NAME);
+        let own_file = top_level
+            && (file_name == REPORT_FILE_NAME
+                || file_name == PROGRESS_FILE_NAME
+                || file_name == LOG_FILE_NAME);
         if own_file || file_name.ends_with(DIFF_SUFFIX) {
             fs::remove_file(&path)?;
         }
@@ -727,18 +821,110 @@ mod tests {
         assert_eq!(strip_script_prefix("script a.drive"), None);
     }
 
+    fn shop_progress() -> Progress {
+        Progress {
+            line: 12,
+            command: "wait_until shop_open == true".to_owned(),
+        }
+    }
+
     #[test]
-    fn the_missing_report_message_names_the_exit_code() {
-        let message = missing_report_reason_for(Some(101), None);
+    fn code_101_is_a_panic_with_or_without_progress() {
         assert_eq!(
-            message,
-            "game exited with code 101 before writing its report (crash?)"
+            missing_report_reason_for(Some(101), None, None),
+            "game exited with code 101 (panic) before writing its report"
+        );
+        assert_eq!(
+            missing_report_reason_for(Some(101), None, Some(&shop_progress())),
+            "game exited with code 101 (panic) at line 12: wait_until shop_open == true"
+        );
+    }
+
+    #[test]
+    fn another_code_is_a_crash_with_or_without_progress() {
+        assert_eq!(
+            missing_report_reason_for(Some(3), None, None),
+            "game exited with code 3 before writing its report (crash?)"
+        );
+        assert_eq!(
+            missing_report_reason_for(Some(3), None, Some(&shop_progress())),
+            "game exited with code 3 (crash?) at line 12: wait_until shop_open == true"
         );
     }
 
     #[test]
     fn a_signal_is_named_as_a_kill() {
-        assert!(missing_report_reason_for(None, Some(9)).contains("killed by signal 9"));
+        assert_eq!(
+            missing_report_reason_for(None, Some(9), None),
+            "game was killed by signal 9 before writing its report (crash?)"
+        );
+        assert_eq!(
+            missing_report_reason_for(None, Some(9), Some(&shop_progress())),
+            "game was killed by signal 9 (crash?) at line 12: wait_until shop_open == true"
+        );
+    }
+
+    #[test]
+    fn a_timeout_names_the_line_when_there_is_progress() {
+        assert_eq!(timed_out_reason(60, None), "timed out after 60s");
+        assert_eq!(
+            timed_out_reason(60, Some(&shop_progress())),
+            "timed out after 60s at line 12: wait_until shop_open == true"
+        );
+    }
+
+    #[test]
+    fn the_progress_file_text_is_read_and_junk_is_not() {
+        assert_eq!(
+            Progress::parse(
+                r#"{"script":"a.drive","line":12,"command":"wait_until shop_open == true"}"#
+            ),
+            Some(shop_progress())
+        );
+        assert_eq!(Progress::parse(""), None);
+        assert_eq!(Progress::parse(r#"{"line":12"#), None);
+    }
+
+    #[test]
+    fn the_panic_message_is_the_line_after_the_header() {
+        let log = "2026-12-03T10:00:00Z  INFO game: started\n\
+                   thread 'main' panicked at examples/driver_demo.rs:90:5:\n\
+                   \n\
+                   demo/panic was called  \n\
+                   note: run with `RUST_BACKTRACE=1`\n\
+                   2026-12-03T10:00:01Z  WARN game: bye\n";
+        assert_eq!(
+            panic_message(log),
+            Some("demo/panic was called".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_panic_message_is_found_with_a_thread_id_in_the_header() {
+        let log = "thread 'Compute Task Pool (1)' (4242) panicked at src/a.rs:1:2:\nboom\n";
+        assert_eq!(panic_message(log), Some("boom".to_owned()));
+    }
+
+    #[test]
+    fn no_panic_header_or_no_message_gives_nothing() {
+        assert_eq!(panic_message(""), None);
+        assert_eq!(panic_message("INFO nothing here\n"), None);
+        assert_eq!(
+            panic_message("thread 'main' panicked at src/a.rs:1:2:\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_leftover_progress_file_is_removed_before_a_launch() {
+        let folder =
+            std::env::temp_dir().join(format!("drive_suite_progress_{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("create folder");
+        fs::write(folder.join(PROGRESS_FILE_NAME), b"{}").expect("write file");
+        remove_stale_files(&folder, true).expect("clean");
+        let left = folder.join(PROGRESS_FILE_NAME).exists();
+        let _ = fs::remove_dir_all(&folder);
+        assert!(!left);
     }
 
     #[test]

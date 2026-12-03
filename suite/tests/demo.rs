@@ -189,7 +189,39 @@ fn a_script_that_waits_forever_times_out_and_leaves_no_game_running() {
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("FAIL  01_waits_forever"), "{stdout}");
     assert!(stdout.contains("timed out after 2s"), "{stdout}");
+    // A slow first start can still be on line 3 when the timeout hits.
+    assert!(
+        stdout.contains("timed out after 2s at line 3: wait_until_drawn")
+            || stdout.contains("timed out after 2s at line 4: wait_seconds 600"),
+        "{stdout}"
+    );
     assert_no_game_running(&game);
+}
+
+#[test]
+#[ignore = "needs the driver_demo binary named in DRIVE_DEMO_BIN and a window"]
+fn a_panicking_game_is_named_with_its_line_and_message() {
+    let temp = TestFolder::new("panic");
+    let game = demo_binary();
+    let suite_folder = temp.0.join("suite");
+    copy_folder(&fixture("demo_panic"), &suite_folder);
+
+    let output = run_suite(&[
+        suite_folder.as_os_str(),
+        "--game".as_ref(),
+        game.as_os_str(),
+    ]);
+    let stdout = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("FAIL  01_panics"), "{stdout}");
+    assert!(
+        stdout.contains("(panic) at line 4: expect demo_panic == true"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.trim_start().starts_with("panic: ")),
+        "{stdout}"
+    );
 }
 
 /// On Windows a running program's file cannot be deleted, so deleting the copy proves that no

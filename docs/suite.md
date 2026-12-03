@@ -133,8 +133,10 @@ drive-suite: 1 passed, 2 failed (7.9s)
 - A line starts with `PASS` or `FAIL`, the script name, and the seed. A failure puts its most important reason on that line. The indented lines add paths, the log, and a command that reruns only that script.
 - The last block repeats only the failures, so a long log still ends with the answer. Scripts that did not run because of `--fail-fast` are listed there too.
 - The failure reasons are:
-  - `timed out after 60s`: the game did not finish in time and was killed.
-  - `game exited with code N before writing its report (crash?)`: no report file. The last lines of the log are shown. On Linux and macOS a game ended by a signal is named as killed.
+  - `timed out after 60s at line 12: wait_until shop_open == true`: the game did not finish in time and was killed. The line is the script command that was running. The line is left out when the game wrote no progress file (see below).
+  - `game exited with code 3 (crash?) at line 12: wait_until shop_open == true`: no report file. The last lines of the log are shown. On Linux and macOS a game ended by a signal is named as killed.
+  - `game exited with code 101 (panic) at line 12: wait_until shop_open == true`: the game panicked. When the log holds the panic, an indented line `panic: <message>` comes before the `log:` line.
+  - Without a progress file, a crash reads `game exited with code 3 before writing its report (crash?)`, and a panic reads `game exited with code 101 (panic) before writing its report`.
   - `line N: <command>: <message>`: a command in the script failed. The command text and the message are the game's own, such as `line 3: expect button_is_green == true: expected true, got false`.
   - `script error at line N, column M: <message>`: the script could not be used, such as a syntax error or an unknown name. Nothing ran. The column is left out when the game gives none. The suite removes the game's `script <path> line N` prefix, because the line is already named.
   - `game exited before the script finished`: the game quit by itself, for example when its window closed.
@@ -143,6 +145,10 @@ drive-suite: 1 passed, 2 failed (7.9s)
   - A screenshot with a different size than its baseline names both sizes.
 - When the game itself fails a script, the screenshots it wrote are listed but not compared.
 - When several screenshots fail, the line names the first and the indented lines list each one.
+
+The game writes a progress file while `--drive-report <path>` is set. The file sits next to the report. Its name comes from the report's file stem, so `report.json` gets `report.progress.json`. The game rewrites the file each time a script command starts. It holds one JSON object, such as `{"script": "tests/drive/03_shop.drive", "line": 12, "command": "wait_until shop_open == true"}`.
+
+Commands sent over BRP have no script line. When one starts, the game removes the file it wrote. This way a crash inside that command is not blamed on an older script line. The next script command writes the file again. When the game writes the final report, it deletes the file, but only if it wrote one during this run. So only a game that crashed or was killed leaves a progress file behind. The game overwrites and later deletes the file at that name, so do not keep your own file there. The suite deletes an old progress file before it starts a game. After the game ends, the suite reads the file to name the line. A client tool can read it the same way. If the game cannot write or delete the file, it prints one note to stderr and the run goes on.
 
 ### Screenshot comparison
 

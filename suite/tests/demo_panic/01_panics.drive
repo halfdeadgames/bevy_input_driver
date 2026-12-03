@@ -1,0 +1,4 @@
+# Runs one known command, then reads a check that panics. Used by suite/tests/demo.rs with the
+# driver_demo example.
+wait_until_drawn
+expect demo_panic == true

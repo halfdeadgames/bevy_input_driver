@@ -14,6 +14,7 @@ use crate::{
     script_file::{GAME_EXITED_EARLY_EXIT_CODE, SCRIPT_NOT_RUN_EXIT_CODE},
     seed::DriverSeed,
     status::{CommandOutcome, CommandResult, DriverStatus},
+    steps::CommandOrigin,
 };
 
 const REPORT_ARGUMENT: &str = "--drive-report";
@@ -276,6 +277,24 @@ pub(crate) struct RunReport {
     screenshots: Vec<WrittenScreenshot>,
 }
 
+/// The progress file that goes with a report file: `report.json` gets `report.progress.json` in
+/// the same folder, and `r` gets `r.progress.json`.
+pub(crate) fn progress_path_for(report_path: &Path) -> PathBuf {
+    let stem = report_path
+        .file_stem()
+        .map_or_else(|| "report".into(), |stem| stem.to_string_lossy());
+    report_path.with_file_name(format!("{stem}.progress.json"))
+}
+
+/// The content of the progress file: the script, the line, and the command that just started.
+fn progress_json(origin: &CommandOrigin, line: usize) -> Value {
+    json!({
+        "script": origin.source,
+        "line": line,
+        "command": origin.text,
+    })
+}
+
 impl RunReport {
     /// Reads `--drive-report` and `--drive-screenshot-dir` from `arguments`, once. The clock for
     /// `duration_seconds` starts here.
@@ -295,6 +314,27 @@ impl RunReport {
                 .ok()
                 .flatten(),
             screenshots: Vec::new(),
+        }
+    }
+
+    /// The progress file that goes with the report file, when `--drive-report` is set.
+    pub(crate) fn progress_path(&self) -> Option<PathBuf> {
+        self.report_path.as_deref().map(progress_path_for)
+    }
+
+    /// Deletes the progress file once the final report is written, only when this run wrote one
+    /// (`written`), so a file that was already there is left alone. A problem prints one note.
+    fn remove_progress_file(&self, written: bool) {
+        let Some(path) = self.progress_path().filter(|_| written) else {
+            return;
+        };
+        if let Err(problem) = fs::remove_file(&path)
+            && problem.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "drive progress file problem: cannot delete {}: {problem}",
+                path.display()
+            );
         }
     }
 
@@ -466,7 +506,21 @@ pub(crate) fn write_run_report(world: &mut World, end: &RunEnd) {
         if let Err(problem) = write_report_file(&path, &report.to_json(&counts, end, &context)) {
             eprintln!("drive report not written: {problem}");
         }
+        let progress_written = world
+            .get_resource::<DriverStatus>()
+            .is_some_and(|status| status.progress_written);
+        report.remove_progress_file(progress_written);
     });
+}
+
+/// Writes the progress file for the script command `origin`, which sits at `line`.
+pub(crate) fn write_progress_file(
+    path: &Path,
+    origin: &CommandOrigin,
+    line: usize,
+) -> Result<(), String> {
+    fs::write(path, progress_json(origin, line).to_string())
+        .map_err(|problem| format!("cannot write {}: {problem}", path.display()))
 }
 
 fn write_report_file(path: &Path, report: &Value) -> Result<(), String> {
@@ -953,5 +1007,84 @@ mod tests {
             serde_json::from_str::<Value>(&text).expect("valid json"),
             json!({"version": 1})
         );
+    }
+
+    #[test]
+    fn the_progress_file_sits_next_to_the_report_with_its_stem() {
+        assert_eq!(
+            progress_path_for(Path::new("out/report.json")),
+            Path::new("out/report.progress.json")
+        );
+        assert_eq!(
+            progress_path_for(Path::new("r")),
+            Path::new("r.progress.json")
+        );
+    }
+
+    fn origin(line: Option<usize>) -> CommandOrigin {
+        CommandOrigin {
+            id: 1,
+            source: "demo.drive".to_owned(),
+            line,
+            text: "wait_until shop_open == true".to_owned(),
+            always: false,
+            is_wait: true,
+        }
+    }
+
+    #[test]
+    fn the_progress_content_names_script_line_and_command() {
+        assert_eq!(
+            progress_json(&origin(Some(12)), 12),
+            json!({
+                "script": "demo.drive",
+                "line": 12,
+                "command": "wait_until shop_open == true",
+            })
+        );
+    }
+
+    #[test]
+    fn a_written_progress_file_is_removed_by_the_report() {
+        let folder =
+            std::env::temp_dir().join(format!("bevy_input_driver_progress_{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("folder");
+        let report_path = folder.join("report.json");
+        let report = RunReport::from_arguments(arguments(&[
+            "--drive-report",
+            &report_path.to_string_lossy(),
+        ]));
+        let progress = report.progress_path().expect("a progress path");
+        assert_eq!(progress, folder.join("report.progress.json"));
+        write_progress_file(&progress, &origin(Some(12)), 12).expect("write");
+        let text = fs::read_to_string(&progress).expect("progress file");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).expect("valid json")["line"],
+            12
+        );
+        report.remove_progress_file(true);
+        let removed = !progress.exists();
+        let _ = fs::remove_dir_all(&folder);
+        assert!(removed);
+    }
+
+    #[test]
+    fn a_run_that_wrote_no_progress_leaves_an_existing_file_alone() {
+        let folder = std::env::temp_dir().join(format!(
+            "bevy_input_driver_progress_kept_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&folder).expect("folder");
+        let report_path = folder.join("report.json");
+        let report = RunReport::from_arguments(arguments(&[
+            "--drive-report",
+            &report_path.to_string_lossy(),
+        ]));
+        let progress = folder.join("report.progress.json");
+        fs::write(&progress, b"mine").expect("write");
+        report.remove_progress_file(false);
+        let kept = progress.exists();
+        let _ = fs::remove_dir_all(&folder);
+        assert!(kept);
     }
 }

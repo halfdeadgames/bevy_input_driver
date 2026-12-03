@@ -237,6 +237,16 @@ pub struct DriverStatus {
     pub(crate) window_logical_size: Option<[f32; 2]>,
     #[serde(skip)]
     pub(crate) active_command: Option<ActiveCommand>,
+    /// The progress file the game writes when a script command starts; set at startup when
+    /// `--drive-report` is given.
+    #[serde(skip)]
+    pub(crate) progress_path: Option<std::path::PathBuf>,
+    /// True once a progress file problem was printed, so it prints once per run.
+    #[serde(skip)]
+    pub(crate) progress_problem_printed: bool,
+    /// True while a progress file this run wrote exists, so only that file is ever deleted.
+    #[serde(skip)]
+    pub(crate) progress_written: bool,
     #[serde(skip)]
     pub(crate) stop_request: Option<StopRequest>,
     /// True once the driver itself wrote an `AppExit`, so a later exit is the driver's own.
@@ -536,6 +546,7 @@ fn wait_until_reason(message: &str) -> &str {
 impl DriverStatus {
     /// Starts attributing failures to the command with this origin.
     pub(crate) fn begin_command(&mut self, origin: Arc<CommandOrigin>) {
+        self.write_progress_file(&origin);
         self.active_command = Some(ActiveCommand {
             origin,
             failed: false,
@@ -543,6 +554,37 @@ impl DriverStatus {
             read_value: None,
             read_message: None,
         });
+    }
+
+    /// Writes the progress file for a script command that starts now, synchronously so a panic
+    /// later in the frame leaves the right line. A command without a script line (sent over BRP)
+    /// removes the file this run wrote, so a crash inside it is not blamed on an older script
+    /// line. A problem prints one note per run and never changes the run.
+    fn write_progress_file(&mut self, origin: &CommandOrigin) {
+        let Some(path) = &self.progress_path else {
+            return;
+        };
+        let outcome = match origin.line {
+            Some(line) => crate::report::write_progress_file(path, origin, line).inspect(|()| {
+                self.progress_written = true;
+            }),
+            None if self.progress_written => {
+                self.progress_written = false;
+                match std::fs::remove_file(path) {
+                    Err(problem) if problem.kind() != std::io::ErrorKind::NotFound => Err(
+                        format!("cannot delete {}: {problem}", path.display()),
+                    ),
+                    _ => Ok(()),
+                }
+            }
+            None => Ok(()),
+        };
+        if let Err(problem) = outcome
+            && !self.progress_problem_printed
+        {
+            self.progress_problem_printed = true;
+            eprintln!("drive progress file problem: {problem}");
+        }
     }
 
     /// Sets the value the running command carries into its result, as a `read` does. The
@@ -1006,6 +1048,55 @@ mod tests {
             always: false,
             is_wait: text.starts_with("wait"),
         })
+    }
+
+    #[test]
+    fn a_script_command_writes_progress_and_a_drive_send_command_does_not() {
+        let folder =
+            std::env::temp_dir().join(format!("bevy_input_driver_status_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let progress = folder.join("report.progress.json");
+        let mut status = DriverStatus {
+            progress_path: Some(progress.clone()),
+            ..DriverStatus::default()
+        };
+        status.begin_command(origin(1, None, "click Start"));
+        assert!(!progress.exists());
+        status.begin_command(origin(2, Some(7), "click Start"));
+        let text = std::fs::read_to_string(&progress).expect("progress file");
+        let _ = std::fs::remove_dir_all(&folder);
+        let value: Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(value["line"], 7);
+        assert_eq!(value["script"], "scripts/menu.drive");
+        assert_eq!(value["command"], "click Start");
+    }
+
+    #[test]
+    fn a_drive_send_command_removes_the_progress_file_this_run_wrote() {
+        let folder = std::env::temp_dir().join(format!(
+            "bevy_input_driver_status_removed_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let progress = folder.join("report.progress.json");
+        // A file that was there before the run is not this run's to delete.
+        std::fs::write(&progress, b"mine").expect("write");
+        let mut status = DriverStatus {
+            progress_path: Some(progress.clone()),
+            ..DriverStatus::default()
+        };
+        status.begin_command(origin(1, None, "click Start"));
+        let kept = progress.exists();
+        status.begin_command(origin(2, Some(7), "click Start"));
+        assert!(status.progress_written);
+        status.begin_command(origin(3, None, "click Start"));
+        let removed = !progress.exists();
+        status.begin_command(origin(4, Some(9), "click Start"));
+        let written_again = progress.exists();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(kept);
+        assert!(removed);
+        assert!(written_again);
     }
 
     #[test]

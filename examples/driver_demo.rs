@@ -115,6 +115,10 @@ fn main() -> AppExit {
             "demo/typed_text",
             typed_text_method.described("Returns the text typed into the demo so far"),
         )
+        .add_check(
+            "demo_panic",
+            demo_panic.described("Panics on purpose, to test crash reports"),
+        )
         .insert_resource(ClearColor(Color::srgb(0.15, 0.15, 0.15)))
         .init_resource::<TypedText>()
         .init_resource::<InputTotals>()
@@ -441,6 +445,12 @@ fn entity_center(
 
 fn typed_text_method(In(_parameters): In<Option<Value>>, typed: Res<TypedText>) -> BrpResult {
     Ok(Value::String(typed.0.clone()))
+}
+
+/// Exists to test crash reports: reading it panics, so the game ends with exit code 101 while a
+/// script command is running.
+fn demo_panic() -> bool {
+    panic!("demo_panic was read on purpose");
 }
 
 fn save_demo_state(

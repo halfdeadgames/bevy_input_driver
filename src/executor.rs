@@ -44,6 +44,7 @@ impl Plugin for DriverExecutorPlugin {
         app.init_resource::<DriverQueue>()
             .init_resource::<DriverStatus>()
             .init_resource::<RunReport>()
+            .add_systems(Startup, set_progress_path)
             .add_systems(
                 PreUpdate,
                 (refresh_window_status, execute_driver_steps)
@@ -52,6 +53,11 @@ impl Plugin for DriverExecutorPlugin {
             )
             .add_systems(Last, report_game_exit_before_script_end);
     }
+}
+
+/// Tells the status where the progress file goes, once, from the `--drive-report` path.
+fn set_progress_path(report: Res<RunReport>, mut status: ResMut<DriverStatus>) {
+    status.progress_path = report.progress_path();
 }
 
 /// Turns an exit the game made before its launch script reached `quit` into exit code
