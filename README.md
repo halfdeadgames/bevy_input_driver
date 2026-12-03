@@ -389,6 +389,46 @@ with Game.launch(example="s1_menu_flow", seed=42) as game:
 
 The sample tests in `tools/pytest_example/` show a `game` fixture and three tests for `examples/s1_menu_flow.rs`. They need `pip install pytest` (pytest 8 or newer). Run them from the crate folder with `python -m pytest tools/pytest_example`. The first run builds the example with cargo.
 
+## Rust client
+
+The crate `bevy_input_driver_client` lets a Rust test launch the game and drive it with typed commands. It has no Bevy dependency. See [docs/client.md](docs/client.md) for the full guide.
+
+Neither crate is on crates.io yet. Use a git dependency, and pin it with `rev = "<commit>"` or `tag = "<tag>"`. Add it in one of two ways:
+
+```toml
+[dev-dependencies]
+# Your code says `use bevy_input_driver_client::...`:
+bevy_input_driver_client = { git = "https://github.com/halfdeadgames/bevy_input_driver", rev = "<commit>" }
+# Or, through the main crate, so your code says `use bevy_input_driver::client::...`:
+bevy_input_driver = { git = "https://github.com/halfdeadgames/bevy_input_driver", rev = "<commit>", features = ["client"] }
+```
+
+Pick one. The example below uses the second form.
+
+```rust
+use std::time::Duration;
+use bevy_input_driver::client::{Check, Command, Driver, DriverError, Key, Launch, Target};
+
+#[test]
+fn new_game_reaches_playing_state() -> Result<(), DriverError> {
+    let mut driver = Driver::launch(
+        // Use `.onscreen()` instead of `.offscreen()` to watch the run.
+        Launch::binary(env!("CARGO_BIN_EXE_my_roguelike")).offscreen().seed(42),
+    )?;
+    driver.send(Command::WaitForFirstFrame)?;
+    driver.send(Command::Click(Target::named("New Game")))?;
+    driver.send(Command::TypeText("Ayla".to_owned()))?;
+    driver.send(Command::PressKey(Key::Enter))?;
+    driver.wait_for(Check::new("state").equals("Playing"), Duration::from_secs(5))?;
+    bevy_input_driver::assert_check!(driver, "state" == "Playing");
+    Ok(())
+}
+```
+
+`send` returns when the game has finished the command. A failed command gives an error that names the command number, the command, and the game's message.
+
+Dropping the `Driver` always shuts the game down, even when the test panicked. It sends `quit`, waits up to 5 seconds, then kills the game. The driver picks a free port and a temp folder for you. The folder is removed on drop, except when the test panicked, so the game's log stays for you to read.
+
 ## Launch file
 
 A JSON Lines file with one command per line. Blank lines and lines starting with `//` or `#` are skipped. The whole file is parsed first. If the file can't be read, a line is not a valid command, or `--drive-script` has no path after it, nothing is queued. The problem, with the file name and line number where they apply, is logged and recorded in `drive/status` under `errors`, and the game exits with code 2. A mistyped path ends the run instead of leaving the game idle. Code 2 tells a test runner the script never ran. Code 1 means it ran and a command failed.

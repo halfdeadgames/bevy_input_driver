@@ -1,0 +1,683 @@
+//! Typed commands, targets, and checks, and their JSON form for the game.
+
+use std::fmt;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use crate::key::Key;
+
+// Whole nanoseconds keep 16 ms exactly 16.0, which dividing seconds would not.
+fn milliseconds(duration: Duration) -> f64 {
+    duration.as_nanos() as f64 / 1_000_000.0
+}
+
+/// A place on screen the game can find: a named entity, visible text, a pixel, or a target the
+/// game registered itself.
+///
+/// ```
+/// use bevy_input_driver_client::Target;
+///
+/// let handle = Target::named("Volume Handle");
+/// let slider_quarter = Target::named("Volume Slider").at_fraction(0.25, 0.5);
+/// let button_by_text = Target::text("New Game");
+/// let corner = Target::pixel(10.0, 10.0);
+/// let cell = Target::kind("cell").with("column", 3).with("row", 5);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    kind: TargetKind,
+    fraction: Option<[f32; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TargetKind {
+    Named(String),
+    Text(String),
+    Pixel([f32; 2]),
+    Custom {
+        target: String,
+        arguments: Map<String, Value>,
+    },
+}
+
+impl Target {
+    fn new(kind: TargetKind) -> Self {
+        Self {
+            kind,
+            fraction: None,
+        }
+    }
+
+    /// The entity with this `Name` (a UI node or a world entity).
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self::new(TargetKind::Named(name.into()))
+    }
+
+    /// The button around the visible text, or the text node itself (the built-in `ui_text`
+    /// target). Needs the game's `ui` feature.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::new(TargetKind::Text(text.into()))
+    }
+
+    /// A position in logical pixels in the primary window, origin top left.
+    ///
+    /// As a screenshot region it is a one-pixel region.
+    #[must_use]
+    pub fn pixel(x: f32, y: f32) -> Self {
+        Self::new(TargetKind::Pixel([x, y]))
+    }
+
+    /// A target the game registered with `add_target`, by the name it registered it under.
+    #[must_use]
+    pub fn kind(name: impl Into<String>) -> Self {
+        Self::new(TargetKind::Custom {
+            target: name.into(),
+            arguments: Map::new(),
+        })
+    }
+
+    /// Adds one argument for a target from [`Target::kind`]. On any other target it does
+    /// nothing.
+    ///
+    /// The argument names `target` and `fraction` are reserved: the target's own name and
+    /// [`Target::at_fraction`] always win over them.
+    #[must_use]
+    pub fn with(mut self, argument: impl Into<String>, value: impl Into<Value>) -> Self {
+        if let TargetKind::Custom { arguments, .. } = &mut self.kind {
+            arguments.insert(argument.into(), value.into());
+        }
+        self
+    }
+
+    /// Picks a point inside the node instead of its center: `x` and `y` run from 0.0 (left,
+    /// top) to 1.0 (right, bottom). The game accepts it for named UI nodes. A pixel target
+    /// ignores it.
+    #[must_use]
+    pub fn at_fraction(mut self, x: f32, y: f32) -> Self {
+        self.fraction = Some([x, y]);
+        self
+    }
+
+    /// The pixel position, when this is a pixel target.
+    fn pixel_position(&self) -> Option<[f32; 2]> {
+        match self.kind {
+            TargetKind::Pixel(position) => Some(position),
+            _ => None,
+        }
+    }
+
+    /// The `{"target": ...}` object the game parses.
+    fn to_object(&self) -> Value {
+        let mut object = Map::new();
+        match &self.kind {
+            TargetKind::Named(name) => {
+                object.insert("target".to_owned(), json!("name"));
+                object.insert("name".to_owned(), json!(name));
+            }
+            TargetKind::Text(text) => {
+                object.insert("target".to_owned(), json!("ui_text"));
+                object.insert("text".to_owned(), json!(text));
+            }
+            TargetKind::Pixel([x, y]) => {
+                // Only reached for a region, which has no pixel target of its own.
+                return json!([x, y, 1.0, 1.0]);
+            }
+            TargetKind::Custom { target, arguments } => {
+                for (argument, value) in arguments {
+                    object.insert(argument.clone(), value.clone());
+                }
+                // Inserted last, so an argument named "target" cannot replace the kind.
+                object.insert("target".to_owned(), json!(target));
+            }
+        }
+        // Also last: an argument named "fraction" must not replace `at_fraction`.
+        if let Some(fraction) = self.fraction {
+            object.insert("fraction".to_owned(), json!(fraction));
+        }
+        Value::Object(object)
+    }
+
+    /// A pointer position as `drag` takes it: `[x, y]` or a target object.
+    fn to_pointer(&self) -> Value {
+        match self.pixel_position() {
+            Some(position) => json!(position),
+            None => self.to_object(),
+        }
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            TargetKind::Named(name) => write!(formatter, "{name:?}")?,
+            TargetKind::Text(text) => write!(formatter, "text {text:?}")?,
+            TargetKind::Pixel([x, y]) => return write!(formatter, "pixel ({x}, {y})"),
+            TargetKind::Custom { target, arguments } => {
+                write!(formatter, "{target}")?;
+                if !arguments.is_empty() {
+                    write!(formatter, " {}", Value::Object(arguments.clone()))?;
+                }
+            }
+        }
+        if let Some([x, y]) = self.fraction {
+            write!(formatter, " at ({x}, {y})")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Comparison {
+    Equals(Value),
+    NotEquals(Value),
+    LessThan(f64),
+    GreaterThan(f64),
+}
+
+/// A condition on a value the game's check returns, for [`Command::WaitUntil`] and
+/// `Driver::wait_for`.
+///
+/// ```
+/// use bevy_input_driver_client::Check;
+///
+/// let playing = Check::new("state").equals("Playing");
+/// let alive = Check::new("player_hp").greater_than(0);
+/// let any_value = Check::new("player_hp");
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    name: String,
+    arguments: Option<Value>,
+    comparison: Option<Comparison>,
+}
+
+impl Check {
+    /// A check by the name the game registered it under. With no comparison added, any value
+    /// the check returns passes.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            arguments: None,
+            comparison: None,
+        }
+    }
+
+    /// The input the check receives, for a check that takes arguments.
+    #[must_use]
+    pub fn with_arguments(mut self, arguments: impl Into<Value>) -> Self {
+        self.arguments = Some(arguments.into());
+        self
+    }
+
+    /// The check must return this value. Numbers compare by numeric value.
+    #[must_use]
+    pub fn equals(mut self, value: impl Into<Value>) -> Self {
+        self.comparison = Some(Comparison::Equals(value.into()));
+        self
+    }
+
+    /// The check must return something other than this value.
+    #[must_use]
+    pub fn not_equals(mut self, value: impl Into<Value>) -> Self {
+        self.comparison = Some(Comparison::NotEquals(value.into()));
+        self
+    }
+
+    /// The check must return a number below this one.
+    #[must_use]
+    pub fn less_than(mut self, limit: impl Into<f64>) -> Self {
+        self.comparison = Some(Comparison::LessThan(limit.into()));
+        self
+    }
+
+    /// The check must return a number above this one.
+    #[must_use]
+    pub fn greater_than(mut self, limit: impl Into<f64>) -> Self {
+        self.comparison = Some(Comparison::GreaterThan(limit.into()));
+        self
+    }
+
+    /// The name of the check.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The condition in words that finish "did not ...", such as `equal "Playing"`.
+    pub(crate) fn condition_text(&self) -> String {
+        match &self.comparison {
+            None => "return a value".to_owned(),
+            Some(Comparison::Equals(value)) => format!("equal {value}"),
+            Some(Comparison::NotEquals(value)) => format!("differ from {value}"),
+            Some(Comparison::LessThan(limit)) => format!("go below {limit}"),
+            Some(Comparison::GreaterThan(limit)) => format!("go above {limit}"),
+        }
+    }
+
+    /// Adds `check`, `arguments`, and the comparison key to a command object.
+    fn add_to(&self, object: &mut Map<String, Value>) {
+        object.insert("check".to_owned(), json!(self.name));
+        if let Some(arguments) = &self.arguments {
+            object.insert("arguments".to_owned(), arguments.clone());
+        }
+        match &self.comparison {
+            None => {}
+            Some(Comparison::Equals(value)) => {
+                object.insert("equals".to_owned(), value.clone());
+            }
+            Some(Comparison::NotEquals(value)) => {
+                object.insert("not_equals".to_owned(), value.clone());
+            }
+            Some(Comparison::LessThan(limit)) => {
+                object.insert("less_than".to_owned(), json!(limit));
+            }
+            Some(Comparison::GreaterThan(limit)) => {
+                object.insert("greater_than".to_owned(), json!(limit));
+            }
+        }
+    }
+}
+
+impl fmt::Display for Check {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.name)?;
+        match &self.comparison {
+            None => Ok(()),
+            Some(Comparison::Equals(value)) => write!(formatter, " == {value}"),
+            Some(Comparison::NotEquals(value)) => write!(formatter, " != {value}"),
+            Some(Comparison::LessThan(limit)) => write!(formatter, " < {limit}"),
+            Some(Comparison::GreaterThan(limit)) => write!(formatter, " > {limit}"),
+        }
+    }
+}
+
+/// One command for the game. Build one and pass it to `Driver::send`, which returns once the
+/// game has finished it.
+///
+/// ```
+/// use bevy_input_driver_client::{Command, Key, Target};
+///
+/// let commands = [
+///     Command::Click(Target::named("New Game")),
+///     Command::TypeText("Ayla".to_owned()),
+///     Command::PressKey(Key::Enter),
+///     Command::line("key_tap Escape"),
+/// ];
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Command {
+    /// Wait until the render pipelines have compiled and a frame was drawn.
+    WaitForFirstFrame,
+    /// Move to the target, then press and release the left mouse button.
+    Click(Target),
+    /// Press at `from`, move to `to` in even steps, and release.
+    Drag {
+        /// Where the press starts.
+        from: Target,
+        /// Where the button is released.
+        to: Target,
+    },
+    /// Type each character as a key press.
+    TypeText(String),
+    /// Taps the key: presses it, then releases it.
+    PressKey(Key),
+    /// Presses the key and keeps it down until `ReleaseKey`.
+    HoldKey(Key),
+    /// Lets go of a key that `HoldKey` pressed.
+    ReleaseKey(Key),
+    /// From a paused state, run exactly this many frames, then pause again.
+    StepFrames(u32),
+    /// Read a check's value. `Driver::check` does this and gives you the value.
+    Read(String),
+    /// Save the primary window, or only the part inside `region`, to a PNG file.
+    Screenshot {
+        /// Where to write the file. Relative paths are relative to the game's working folder.
+        path: String,
+        /// Keep only this part of the window. A named UI node gives its rectangle.
+        region: Option<Target>,
+    },
+    /// Wait until the check holds, or fail after `timeout`. `Driver::wait_for` does this.
+    WaitUntil {
+        /// The condition to wait for.
+        check: Check,
+        /// How long the game waits, in wall-clock time.
+        timeout: Duration,
+    },
+    /// Make every frame advance time by exactly this much.
+    TimeFixedStep(Duration),
+    /// Ask the game to exit.
+    Quit,
+    /// Call a method the game registered with `add_remote_method`, with no parameters.
+    Custom(String),
+    /// A line of `.drive` text, such as `key_tap Escape`. Build it with [`Command::line`].
+    Line(String),
+}
+
+impl Command {
+    /// A line of `.drive` text, for commands this enum has no variant for.
+    #[must_use]
+    pub fn line(text: impl Into<String>) -> Self {
+        Self::Line(text.into())
+    }
+
+    /// The JSON the game parses: a command object, or a string for [`Command::Line`].
+    #[must_use]
+    pub(crate) fn to_json(&self) -> Value {
+        match self {
+            Self::WaitForFirstFrame => json!({ "command": "wait_until_drawn" }),
+            Self::Click(target) => match target.pixel_position() {
+                Some([x, y]) => json!({ "command": "click", "x": x, "y": y }),
+                None => json!({ "command": "click", "at": target.to_object() }),
+            },
+            Self::Drag { from, to } => json!({
+                "command": "drag",
+                "from": from.to_pointer(),
+                "to": to.to_pointer(),
+            }),
+            Self::TypeText(text) => json!({ "command": "type_text", "text": text }),
+            Self::PressKey(key) => json!({ "command": "key_tap", "key": key.name() }),
+            Self::HoldKey(key) => json!({ "command": "key_down", "key": key.name() }),
+            Self::ReleaseKey(key) => json!({ "command": "key_up", "key": key.name() }),
+            Self::StepFrames(frames) => json!({ "command": "step_frames", "frames": frames }),
+            Self::Read(check) => json!({ "command": "read", "check": check }),
+            Self::Screenshot { path, region } => {
+                let mut object = Map::new();
+                object.insert("command".to_owned(), json!("screenshot"));
+                object.insert("path".to_owned(), json!(path));
+                if let Some(region) = region {
+                    object.insert("region".to_owned(), region.to_object());
+                }
+                Value::Object(object)
+            }
+            Self::WaitUntil { check, timeout } => {
+                let mut object = Map::new();
+                object.insert("command".to_owned(), json!("wait_until"));
+                check.add_to(&mut object);
+                object.insert("timeout_seconds".to_owned(), json!(timeout.as_secs_f64()));
+                Value::Object(object)
+            }
+            Self::TimeFixedStep(step) => json!({
+                "command": "time_fixed_step",
+                "milliseconds": milliseconds(*step),
+            }),
+            Self::Quit => json!({ "command": "quit" }),
+            Self::Custom(method) => json!({ "command": "remote", "method": method }),
+            Self::Line(text) => json!(text),
+        }
+    }
+
+    /// How long the client lets the game take for this command before it gives up.
+    pub(crate) fn time_limit(&self) -> Duration {
+        const DEFAULT_LIMIT: Duration = Duration::from_secs(120);
+        const MARGIN: Duration = Duration::from_secs(30);
+        match self {
+            Self::WaitUntil { timeout, .. } => *timeout + MARGIN,
+            // The game gives up on its own after 60 seconds.
+            Self::WaitForFirstFrame => Duration::from_secs(60) + MARGIN,
+            _ => DEFAULT_LIMIT,
+        }
+    }
+}
+
+impl fmt::Display for Command {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WaitForFirstFrame => write!(formatter, "wait_until_drawn"),
+            Self::Click(target) => write!(formatter, "click {target}"),
+            Self::Drag { from, to } => write!(formatter, "drag {from} to {to}"),
+            Self::TypeText(text) => write!(formatter, "type_text {text:?}"),
+            Self::PressKey(key) => write!(formatter, "key_tap {key}"),
+            Self::HoldKey(key) => write!(formatter, "key_down {key}"),
+            Self::ReleaseKey(key) => write!(formatter, "key_up {key}"),
+            Self::StepFrames(frames) => write!(formatter, "step_frames {frames}"),
+            Self::Read(check) => write!(formatter, "read {check}"),
+            Self::Screenshot { path, region } => {
+                write!(formatter, "screenshot {path:?}")?;
+                match region {
+                    Some(region) => write!(formatter, " region {region}"),
+                    None => Ok(()),
+                }
+            }
+            Self::WaitUntil { check, timeout } => write!(
+                formatter,
+                "wait_until {check} within {}",
+                crate::error::format_seconds(*timeout)
+            ),
+            Self::TimeFixedStep(step) => {
+                write!(formatter, "time_fixed_step {}ms", milliseconds(*step))
+            }
+            Self::Quit => write!(formatter, "quit"),
+            Self::Custom(method) => write!(formatter, "remote {method}"),
+            Self::Line(text) => write!(formatter, "{text}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_by_name_text_and_pixel() {
+        assert_eq!(
+            Command::Click(Target::named("New Game")).to_json(),
+            json!({"command":"click","at":{"target":"name","name":"New Game"}})
+        );
+        assert_eq!(
+            Command::Click(Target::text("Options")).to_json(),
+            json!({"command":"click","at":{"target":"ui_text","text":"Options"}})
+        );
+        assert_eq!(
+            Command::Click(Target::pixel(10.0, 20.5)).to_json(),
+            json!({"command":"click","x":10.0,"y":20.5})
+        );
+    }
+
+    #[test]
+    fn drag_uses_pointer_positions() {
+        let command = Command::Drag {
+            from: Target::named("Volume Handle"),
+            to: Target::named("Volume Slider").at_fraction(0.25, 0.5),
+        };
+        assert_eq!(
+            command.to_json(),
+            json!({
+                "command": "drag",
+                "from": {"target": "name", "name": "Volume Handle"},
+                "to": {"target": "name", "name": "Volume Slider", "fraction": [0.25, 0.5]},
+            })
+        );
+        let pixels = Command::Drag {
+            from: Target::pixel(1.0, 2.0),
+            to: Target::pixel(3.0, 4.0),
+        };
+        assert_eq!(
+            pixels.to_json(),
+            json!({"command":"drag","from":[1.0,2.0],"to":[3.0,4.0]})
+        );
+    }
+
+    #[test]
+    fn custom_target_carries_its_arguments() {
+        let target = Target::kind("cell").with("column", 3).with("row", 5);
+        assert_eq!(
+            Command::Click(target).to_json(),
+            json!({"command":"click","at":{"target":"cell","column":3,"row":5}})
+        );
+    }
+
+    #[test]
+    fn reserved_argument_names_do_not_replace_the_kind_or_the_fraction() {
+        let target = Target::kind("cell")
+            .with("target", "other")
+            .with("fraction", json!([9, 9]))
+            .at_fraction(0.5, 0.5);
+        assert_eq!(
+            Command::Click(target).to_json(),
+            json!({"command":"click","at":{"target":"cell","fraction":[0.5,0.5]}})
+        );
+    }
+
+    #[test]
+    fn check_conditions_in_words() {
+        assert_eq!(
+            Check::new("state").equals("Playing").condition_text(),
+            "equal \"Playing\""
+        );
+        assert_eq!(
+            Check::new("hp").greater_than(0).condition_text(),
+            "go above 0"
+        );
+        assert_eq!(Check::new("hp").condition_text(), "return a value");
+    }
+
+    #[test]
+    fn keys_text_and_frames() {
+        assert_eq!(
+            Command::PressKey(Key::Enter).to_json(),
+            json!({"command":"key_tap","key":"Enter"})
+        );
+        assert_eq!(
+            Command::HoldKey(Key::ShiftLeft).to_json(),
+            json!({"command":"key_down","key":"ShiftLeft"})
+        );
+        assert_eq!(
+            Command::ReleaseKey(Key::ShiftLeft).to_json(),
+            json!({"command":"key_up","key":"ShiftLeft"})
+        );
+        assert_eq!(
+            Command::TypeText("Ayla".to_owned()).to_json(),
+            json!({"command":"type_text","text":"Ayla"})
+        );
+        assert_eq!(
+            Command::StepFrames(2).to_json(),
+            json!({"command":"step_frames","frames":2})
+        );
+    }
+
+    #[test]
+    fn read_screenshot_quit_custom_and_line() {
+        assert_eq!(
+            Command::Read("player_hp".to_owned()).to_json(),
+            json!({"command":"read","check":"player_hp"})
+        );
+        assert_eq!(
+            Command::WaitForFirstFrame.to_json(),
+            json!({"command":"wait_until_drawn"})
+        );
+        assert_eq!(
+            Command::Screenshot {
+                path: "shot.png".to_owned(),
+                region: None
+            }
+            .to_json(),
+            json!({"command":"screenshot","path":"shot.png"})
+        );
+        assert_eq!(
+            Command::Screenshot {
+                path: "shot.png".to_owned(),
+                region: Some(Target::text("Options"))
+            }
+            .to_json(),
+            json!({
+                "command":"screenshot","path":"shot.png",
+                "region":{"target":"ui_text","text":"Options"}
+            })
+        );
+        assert_eq!(Command::Quit.to_json(), json!({"command":"quit"}));
+        assert_eq!(
+            Command::Custom("demo/typed_text".to_owned()).to_json(),
+            json!({"command":"remote","method":"demo/typed_text"})
+        );
+        assert_eq!(
+            Command::line("key_tap Escape").to_json(),
+            json!("key_tap Escape")
+        );
+    }
+
+    #[test]
+    fn wait_until_and_fixed_step() {
+        let command = Command::WaitUntil {
+            check: Check::new("state").equals("Playing"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(
+            command.to_json(),
+            json!({
+                "command":"wait_until","check":"state","equals":"Playing","timeout_seconds":5.0
+            })
+        );
+        assert_eq!(
+            Command::TimeFixedStep(Duration::from_millis(16)).to_json(),
+            json!({"command":"time_fixed_step","milliseconds":16.0})
+        );
+    }
+
+    #[test]
+    fn check_comparisons_and_arguments() {
+        let mut object = Map::new();
+        Check::new("hp").less_than(5).add_to(&mut object);
+        assert_eq!(Value::Object(object), json!({"check":"hp","less_than":5.0}));
+
+        let mut object = Map::new();
+        Check::new("hp").greater_than(1.5).add_to(&mut object);
+        assert_eq!(
+            Value::Object(object),
+            json!({"check":"hp","greater_than":1.5})
+        );
+
+        let mut object = Map::new();
+        Check::new("hp")
+            .with_arguments(json!({"slot": 1}))
+            .not_equals(0)
+            .add_to(&mut object);
+        assert_eq!(
+            Value::Object(object),
+            json!({"check":"hp","arguments":{"slot":1},"not_equals":0})
+        );
+
+        let mut object = Map::new();
+        Check::new("hp").add_to(&mut object);
+        assert_eq!(Value::Object(object), json!({"check":"hp"}));
+    }
+
+    #[test]
+    fn the_last_comparison_wins() {
+        let check = Check::new("hp").equals(1).greater_than(3);
+        assert_eq!(check.to_string(), "hp > 3");
+    }
+
+    #[test]
+    fn display_texts() {
+        assert_eq!(
+            Command::Click(Target::named("Nonexistent Button")).to_string(),
+            "click \"Nonexistent Button\""
+        );
+        assert_eq!(
+            Target::named("Slider").at_fraction(0.25, 0.5).to_string(),
+            "\"Slider\" at (0.25, 0.5)"
+        );
+        assert_eq!(Target::pixel(1.0, 2.0).to_string(), "pixel (1, 2)");
+        assert_eq!(
+            Command::WaitUntil {
+                check: Check::new("state").equals("Playing"),
+                timeout: Duration::from_secs(5),
+            }
+            .to_string(),
+            "wait_until state == \"Playing\" within 5.0s"
+        );
+        assert_eq!(
+            Command::line("key_tap Escape").to_string(),
+            "key_tap Escape"
+        );
+        assert_eq!(
+            Command::TimeFixedStep(Duration::from_millis(16)).to_string(),
+            "time_fixed_step 16ms"
+        );
+    }
+}

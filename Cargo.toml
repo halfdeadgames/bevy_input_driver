@@ -10,8 +10,13 @@ keywords = ["bevy", "testing", "automation", "input", "screenshot"]
 categories = ["game-development", "development-tools::testing"]
 publish = false
 
+[workspace]
+members = [".", "client"]
+
 [features]
 default = ["ui"]
+# Re-exports the typed Rust client as `bevy_input_driver::client`, for tests that launch the game.
+client = ["dep:bevy_input_driver_client"]
 # Lets Name targets find UI nodes and use `fraction`. A game without UI turns it off with
 # `default-features = false`.
 ui = ["bevy/bevy_ui", "dep:accesskit"]
@@ -38,6 +43,7 @@ bevy_winit = "0.20.1"
 accesskit = { version = "0.24", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+bevy_input_driver_client = { path = "client", optional = true }
 
 [dev-dependencies]
 bevy = "0.20.1"

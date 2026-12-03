@@ -113,3 +113,12 @@ pub use status::{
 pub use steps::{DriverQueue, DriverStep};
 pub use targets::{DriverTargets, IntoDriverTarget, TargetError, TargetOutput};
 pub use text_script::{TextParseError, parse_text_line};
+
+/// The typed Rust client: launch a game and drive it from a `cargo test`. It has no Bevy
+/// dependency. Turn on the `client` feature to use it as `bevy_input_driver::client`.
+#[cfg(feature = "client")]
+pub use bevy_input_driver_client as client;
+/// Panics with the check name, the expected and actual values, and the last screenshot path when
+/// a check does not hold.
+#[cfg(feature = "client")]
+pub use bevy_input_driver_client::assert_check;
