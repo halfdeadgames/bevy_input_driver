@@ -110,7 +110,7 @@ The `"Quoted text"` position form needs no game code: the driver registers the b
 
 #### Text on screen
 
-A button needs no `Name` to be clicked. `click "New Game"` looks for a `Name` first, as before. Only when no `Name` matches does it look for visible UI text with the same string. `click ui_text(text="New Game")` looks at text only. A region takes the text too: `screenshot shots/menu.png region="Options"` (a `Name` first, then text), or the raw JSON object form below for text only. The call form `ui_text(...)` is not accepted for `region` in a text line.
+A button needs no `Name` to be clicked. `click "New Game"` looks for a `Name` first, as before. Only when no `Name` matches does it look for visible UI text with the same string. `click ui_text(text="New Game")` looks at text only. A region takes the text too: `screenshot shots/menu.png region="Options"` (a `Name` first, then text), or the raw JSON object form below for text only. The call form works too: `screenshot shots/menu.png region=ui_text(text="Options")`.
 
 - The text of a `Text` entity is its own text followed by the text of all its `TextSpan` descendants, in hierarchy order.
 - The match is exact and case-sensitive, after spaces are trimmed at both ends of both sides.
@@ -232,8 +232,9 @@ While any of these waits, `drive/status` shows it under `waiting`, with the time
 
 | Command | Positional | Optional | Example text | Equivalent JSON |
 | --- | --- | --- | --- | --- |
-| `screenshot` | `path` | `region` (a UI node's `Name` or `[x, y, width, height]`), `padding` (logical pixels, 0 or more, default 0) | `screenshot shots/menu.png` | `{"command":"screenshot","path":"shots/menu.png"}` |
+| `screenshot` | `path` | `region` (a UI node's `Name`, a call such as `ui_text(text="Options")`, or `[x, y, width, height]`), `padding` (logical pixels, 0 or more, default 0) | `screenshot shots/menu.png` | `{"command":"screenshot","path":"shots/menu.png"}` |
 | `screenshot` with a region | `path` | `region`, `padding` | `screenshot shots/inv.png region="Inventory Panel" padding=8` | `{"command":"screenshot","path":"shots/inv.png","region":"Inventory Panel","padding":8}` |
+| `screenshot` with a region call | `path` | `region`, `padding` | `screenshot shots/opt.png region=ui_text(text="Options")` | `{"command":"screenshot","path":"shots/opt.png","region":{"target":"ui_text","text":"Options"}}` |
 | `window_minimize` | | | `window_minimize` | `{"command":"window_minimize"}` |
 | `window_restore` | | | `window_restore` | `{"command":"window_restore"}` |
 | `focus` | `focused` | | `focus false` | `{"command":"focus","focused":false}` |
@@ -243,7 +244,7 @@ A path with a space, `#`, or a character outside the bare-word set must be quote
 
 A screenshot `region` can be:
 
-- A UI node by `Name`: a bare string (when no `Name` matches, visible UI text with that string is tried), `{"target":"name","name":"Inventory Panel"}`, or `{"target":"ui_text","text":"Options"}` for text only. The region is the smallest box around the node's four transformed corners, in logical pixels, so a rotated node gets its bounding box. It is looked up when the command runs, not when the capture completes, so a node that moves in between is cropped where it was. Clipping by a parent node and scroll containers is ignored: only the window edge clips, and `clipped` means that. Both the `name` point target and regions give logical window pixels, with `UiScale` taken out.
+- A UI node by `Name`: a bare string (when no `Name` matches, visible UI text with that string is tried), `{"target":"name","name":"Inventory Panel"}`, or `{"target":"ui_text","text":"Options"}` for text only. In a text line, the call forms `name(name="Inventory Panel")` and `ui_text(text="Options")` mean the same as those objects. A call to a target that only gives a point (such as `cell(...)` or a game-registered target) parses but fails when it runs. The region is the smallest box around the node's four transformed corners, in logical pixels, so a rotated node gets its bounding box. It is looked up when the command runs, not when the capture completes, so a node that moves in between is cropped where it was. Clipping by a parent node and scroll containers is ignored: only the window edge clips, and `clipped` means that. Both the `name` point target and regions give logical window pixels, with `UiScale` taken out.
 - Pixels: `[x, y, width, height]` in logical pixels, origin top left, with width and height above 0 (text form: `screenshot shots/top.png region=[0, 0, 320, 120]`).
 
 A non-UI entity or a game-registered target only gives a point, so it fails with `region needs a UI node or [x, y, width, height]` and what was found; a failed Name lookup counts in `targets_failed`, so `quit` exits with code 1. Padding is added on every side, then the region is clipped to the window. A clipped region is reported with `clipped: true` in `screenshot_regions` of `drive/status`, next to the final `region` and the saved file's `image` size. `screenshot_regions` keeps the latest 50 entries; `screenshots_saved` keeps every path. A region fully outside the window, a window resized between the request and the capture, or a capture of 1 by 1 pixels or less (a minimized window) records an error and writes no file. Edges round outward to whole pixels after the scale factor is applied. Without the `ui` feature, a Name region fails with a message saying so, and pixel regions still work.

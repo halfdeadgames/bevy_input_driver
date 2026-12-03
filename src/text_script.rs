@@ -80,6 +80,8 @@ enum Kind {
     Any,
     /// `[x, y]`, a quoted entity name, or a target.
     Position,
+    /// A screenshot region: a target call, or any value as for `Any`.
+    Region,
     /// `[dx, dy]`: a pair of numbers, never a name or a target.
     Offset,
 }
@@ -348,7 +350,7 @@ static COMMANDS: &[CommandSpec] = &[
         example: "screenshot shots/menu.png",
         fields: &[
             required("path", Kind::Text).hinted(PATH_HINT),
-            optional("region", Kind::Any),
+            optional("region", Kind::Region),
             optional("padding", Kind::Number),
         ],
         positional: 1,
@@ -711,6 +713,10 @@ fn expected_message(kind: Kind, field: &str, item: &Item) -> String {
         Kind::Boolean => "true or false",
         Kind::Any => "a value",
         Kind::Position => "a position ([x, y], a quoted entity name, or a target such as cell)",
+        Kind::Region => {
+            "a UI node's Name, a target call such as ui_text(text=\"Options\"), \
+             or [x, y, width, height]"
+        }
         Kind::Offset => "an offset such as [100, 0]",
     };
     format!(
@@ -749,6 +755,21 @@ fn pixel_pair(items: &[Item], column: usize, field: &str) -> ParseResult<[Value;
     ])
 }
 
+fn call_target(name: &str, arguments: &[Argument]) -> ParseResult<Value> {
+    let mut target = Map::new();
+    target.insert("target".to_owned(), Value::String(name.to_owned()));
+    for argument in arguments {
+        if argument.name == "target" {
+            return Err(fail(
+                argument.column,
+                "the argument name \"target\" is reserved for the target's own name",
+            ));
+        }
+    }
+    target.extend(call_arguments(arguments)?);
+    Ok(Value::Object(target))
+}
+
 fn convert_position(item: &Item, field: &str) -> ParseResult<Value> {
     match &item.value {
         ItemValue::Text(name) => Ok(Value::String(name.clone())),
@@ -757,20 +778,7 @@ fn convert_position(item: &Item, field: &str) -> ParseResult<Value> {
             target.insert("target".to_owned(), Value::String(name.clone()));
             Ok(Value::Object(target))
         }
-        ItemValue::Call { name, arguments } => {
-            let mut target = Map::new();
-            target.insert("target".to_owned(), Value::String(name.clone()));
-            for argument in arguments {
-                if argument.name == "target" {
-                    return Err(fail(
-                        argument.column,
-                        "the argument name \"target\" is reserved for the target's own name",
-                    ));
-                }
-            }
-            target.extend(call_arguments(arguments)?);
-            Ok(Value::Object(target))
-        }
+        ItemValue::Call { name, arguments } => call_target(name, arguments),
         // A raw JSON object passes through; parse_command_value validates it.
         ItemValue::Object(object) => Ok(object.clone()),
         ItemValue::List(items) => {
@@ -790,11 +798,12 @@ fn convert_value(item: &Item, kind: Kind, field: &str) -> ParseResult<Value> {
             Kind::Seconds => TimeUnit::Seconds,
             Kind::Milliseconds => TimeUnit::Milliseconds,
             _ => {
-                let advice = if matches!(kind, Kind::Text | Kind::Position | Kind::Any) {
-                    "; put text in quotes"
-                } else {
-                    ""
-                };
+                let advice =
+                    if matches!(kind, Kind::Text | Kind::Position | Kind::Region | Kind::Any) {
+                        "; put text in quotes"
+                    } else {
+                        ""
+                    };
                 return Err(fail(
                     item.column,
                     format!("a duration like 5s is not accepted for \"{field}\"{advice}"),
@@ -824,6 +833,10 @@ fn convert_value(item: &Item, kind: Kind, field: &str) -> ParseResult<Value> {
             _ => Err(wrong()),
         },
         Kind::Position => convert_position(item, field),
+        Kind::Region => match &item.value {
+            ItemValue::Call { name, arguments } => call_target(name, arguments),
+            _ => convert_value(item, Kind::Any, field),
+        },
         Kind::Offset => match &item.value {
             ItemValue::List(items) => {
                 let pair = pixel_pair(items, item.column, field)?;
@@ -842,18 +855,13 @@ fn convert_value(item: &Item, kind: Kind, field: &str) -> ParseResult<Value> {
                 .map(|element| convert_value(element, Kind::Any, field))
                 .collect::<ParseResult<Vec<Value>>>()
                 .map(Value::Array),
-            ItemValue::Call { name, .. } => {
-                let advice = if field == "region" {
-                    "write region=\"Options\" or the JSON form \
-                     region={\"target\":\"ui_text\",\"text\":\"Options\"}"
-                } else {
-                    "write a raw JSON object such as {\"key\": value}"
-                };
-                Err(fail(
-                    item.column,
-                    format!("a call like {name}(...) is not accepted for \"{field}\"; {advice}"),
-                ))
-            }
+            ItemValue::Call { name, .. } => Err(fail(
+                item.column,
+                format!(
+                    "a call like {name}(...) is not accepted for \"{field}\"; \
+                     write a raw JSON object such as {{\"key\": value}}"
+                ),
+            )),
             ItemValue::Duration { .. } => Err(wrong()),
         },
     }
@@ -1990,6 +1998,41 @@ mod tests {
                 r#"{"command":"screenshot","path":"shots/inv.png","region":"Inventory Panel","padding":8}"#
             )
             .expect("json")
+        );
+        assert_eq!(
+            parse("screenshot shots/top.png region=Panel"),
+            parse_command_text(
+                r#"{"command":"screenshot","path":"shots/top.png","region":"Panel"}"#
+            )
+            .expect("json")
+        );
+    }
+
+    #[test]
+    fn screenshot_regions_accept_the_call_form() {
+        assert_eq!(
+            parse(r#"screenshot shots/opt.png region=ui_text(text="Options")"#),
+            parse_command_text(
+                r#"{"command":"screenshot","path":"shots/opt.png","region":{"target":"ui_text","text":"Options"}}"#
+            )
+            .expect("json")
+        );
+        assert_eq!(
+            parse(r#"screenshot shots/inv.png region=name(name="Inventory Panel") padding=8"#),
+            parse_command_text(
+                r#"{"command":"screenshot","path":"shots/inv.png","region":{"target":"name","name":"Inventory Panel"},"padding":8}"#
+            )
+            .expect("json")
+        );
+        let message = parse_error(r#"screenshot shots/opt.png region=ui_text(target="x")"#).message;
+        assert!(
+            message.contains("is reserved for the target's own name"),
+            "{message}"
+        );
+        let message = parse_error(r#"screenshot shots/opt.png region=[ui_text(text="A")]"#).message;
+        assert!(
+            message.contains("a call cannot be nested inside a list"),
+            "{message}"
         );
     }
 
