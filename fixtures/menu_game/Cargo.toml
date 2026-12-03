@@ -1,0 +1,30 @@
+[package]
+name = "menu_fixture"
+version = "0.1.0"
+edition = "2024"
+description = "A small menu game used to test the typed client of bevy_input_driver."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/halfdeadgames/bevy_input_driver"
+publish = false
+
+# The test file launches this binary through `env!("CARGO_BIN_EXE_my_roguelike")`. Cargo sets
+# that variable only for a binary in the same package as the test, so the game lives here.
+[[bin]]
+name = "my_roguelike"
+path = "src/main.rs"
+
+[[test]]
+name = "menu"
+path = "tests/menu.rs"
+# The test opens a game window (off screen), so a plain `cargo test --workspace` skips it.
+required-features = ["drive"]
+
+[features]
+# Adds the driver plugin to the game. `bevy_input_driver/client` also turns on the optional
+# driver dependency and gives the test its `bevy_input_driver::client` module.
+drive = ["bevy_input_driver/client", "dep:serde_json"]
+
+[dependencies]
+bevy = "0.20.1"
+bevy_input_driver = { path = "../..", optional = true }
+serde_json = { version = "1", optional = true }

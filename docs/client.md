@@ -182,3 +182,11 @@ The first runs the client's unit tests. The second checks that every command the
 cargo build --example driver_demo
 DRIVE_DEMO_BIN=<path to driver_demo> cargo test -p bevy_input_driver_client --test demo -- --ignored
 ```
+
+## A fixture game with a typed-client test
+
+The folder `fixtures/menu_game` holds a small menu game and a test file that drives it with the typed client. The test launches the game off screen, so it needs a graphics adapter. A plain `cargo test --workspace` skips it. Run it with:
+
+```text
+cargo test -p menu_fixture --features drive --test menu
+```

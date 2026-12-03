@@ -11,7 +11,7 @@ categories = ["game-development", "development-tools::testing"]
 publish = false
 
 [workspace]
-members = [".", "client", "suite"]
+members = [".", "client", "suite", "fixtures/menu_game"]
 
 [features]
 default = ["ui"]
