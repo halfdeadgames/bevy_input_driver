@@ -239,14 +239,10 @@ impl<'a> Run<'a> {
             .filter(|message| !message.is_empty())
             .unwrap_or("the game reported a failure without a message");
         let line = failure.and_then(|failure| failure.line);
-        let is_check = failure
-            .and_then(|failure| failure.text.as_deref())
-            .is_some_and(is_check_text);
-        let label = if is_check {
-            "check failed"
-        } else {
-            "command failed"
-        };
+        let label = failure_label(
+            failure.and_then(|failure| failure.kind.as_deref()),
+            failure.and_then(|failure| failure.text.as_deref()),
+        );
         let text = failure
             .and_then(|failure| failure.text.as_deref())
             .map(str::trim)
@@ -532,6 +528,18 @@ fn is_check_text(text: &str) -> bool {
     }
 }
 
+/// The short label for a failed run. The report's `kind` decides when the game wrote one; an
+/// older report with no kind (or one this suite does not know) is judged by the command text.
+fn failure_label(kind: Option<&str>, text: Option<&str>) -> &'static str {
+    match kind {
+        Some("check") => "check failed",
+        Some("screenshot") => "screenshot not saved",
+        Some("command" | "error") => "command failed",
+        _ if text.is_some_and(is_check_text) => "check failed",
+        _ => "command failed",
+    }
+}
+
 /// The message for a game that left no report. On Unix a negative code is a signal; on Windows
 /// a crash code is a large number, so it is shown as it is.
 fn missing_report_reason(exit_code: i32) -> String {
@@ -626,6 +634,38 @@ mod tests {
         assert!(is_check_text("always expect hp"));
         assert!(!is_check_text("click Start"));
         assert!(!is_check_text("expected_thing"));
+    }
+
+    #[test]
+    fn the_report_kind_decides_the_failure_label() {
+        assert_eq!(
+            failure_label(Some("check"), Some("click Start")),
+            "check failed"
+        );
+        assert_eq!(
+            failure_label(Some("check"), Some(r#"{"command":"expect","check":"hp"}"#)),
+            "check failed"
+        );
+        assert_eq!(
+            failure_label(Some("command"), Some("expect hp == 3")),
+            "command failed"
+        );
+        assert_eq!(failure_label(Some("error"), None), "command failed");
+        assert_eq!(
+            failure_label(Some("screenshot"), None),
+            "screenshot not saved"
+        );
+    }
+
+    #[test]
+    fn a_report_without_a_kind_is_judged_by_the_text() {
+        assert_eq!(failure_label(None, Some("expect hp == 3")), "check failed");
+        assert_eq!(failure_label(None, Some("click Start")), "command failed");
+        assert_eq!(failure_label(None, None), "command failed");
+        assert_eq!(
+            failure_label(Some("something_new"), Some("expect hp")),
+            "check failed"
+        );
     }
 
     #[test]

@@ -154,10 +154,43 @@ pub(crate) struct ReportContext {
     /// The first recorded error, used as the failure message when a run fails with no failed
     /// command (a screenshot that could not be written, for example).
     pub first_error: Option<String>,
+    /// True when `first_error` came from a screenshot that could not be saved.
+    pub first_error_is_screenshot: bool,
+}
+
+/// What `failure.kind` says in the report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    /// A failed `expect`.
+    Check,
+    /// Any other failed or skipped command.
+    Command,
+    /// A screenshot that could not be saved.
+    Screenshot,
+    /// Any other recorded driver error, or a run that failed with no detail.
+    Error,
+    /// The script did not run.
+    Script,
+    /// The game ended before the script finished.
+    Exited,
+}
+
+impl FailureKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Command => "command",
+            Self::Screenshot => "screenshot",
+            Self::Error => "error",
+            Self::Script => "script",
+            Self::Exited => "exited",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct FirstProblem {
+    kind: FailureKind,
     line: Option<usize>,
     text: Option<String>,
     message: String,
@@ -165,7 +198,12 @@ struct FirstProblem {
 
 impl FirstProblem {
     fn to_json(&self) -> Value {
-        json!({"line": self.line, "text": self.text, "message": self.message})
+        json!({
+            "kind": self.kind.as_str(),
+            "line": self.line,
+            "text": self.text,
+            "message": self.message,
+        })
     }
 }
 
@@ -208,7 +246,14 @@ impl RunCounts {
         };
         *count += 1;
         if first.is_none() {
+            let kind =
+                if result.outcome == CommandOutcome::Failed && is_expect_command(&result.text) {
+                    FailureKind::Check
+                } else {
+                    FailureKind::Command
+                };
             *first = Some(FirstProblem {
+                kind,
                 line: result.line,
                 text: Some(result.text.clone()),
                 message: result.message.clone().unwrap_or_default(),
@@ -272,7 +317,13 @@ impl RunReport {
             RunEnd::Quit { passed: false } => {
                 // A failed command comes first, then the run's first recorded error (a screenshot
                 // that could not be saved, for example), then a skipped command.
+                let error_kind = if context.first_error_is_screenshot {
+                    FailureKind::Screenshot
+                } else {
+                    FailureKind::Error
+                };
                 let from_error = context.first_error.as_ref().map(|message| FirstProblem {
+                    kind: error_kind,
                     line: None,
                     text: None,
                     message: message.clone(),
@@ -283,6 +334,7 @@ impl RunReport {
                     .or(from_error)
                     .or_else(|| counts.first_skipped.clone())
                     .unwrap_or_else(|| FirstProblem {
+                        kind: FailureKind::Error,
                         line: None,
                         text: None,
                         message: "the run failed".to_owned(),
@@ -293,6 +345,7 @@ impl RunReport {
                 "not_run",
                 SCRIPT_NOT_RUN_EXIT_CODE,
                 Some(FirstProblem {
+                    kind: FailureKind::Script,
                     line: *line,
                     text: None,
                     message: message.clone(),
@@ -306,6 +359,7 @@ impl RunReport {
                 "exited_early",
                 GAME_EXITED_EARLY_EXIT_CODE,
                 Some(FirstProblem {
+                    kind: FailureKind::Exited,
                     line: *line,
                     text: text.clone(),
                     message: message.clone(),
@@ -403,6 +457,7 @@ pub(crate) fn write_run_report(world: &mut World, end: &RunEnd) {
             seed,
             duration_seconds: (report.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
             first_error: status.and_then(|status| status.errors.first().cloned()),
+            first_error_is_screenshot: status.is_some_and(DriverStatus::first_error_is_screenshot),
         };
         if let Err(problem) = write_report_file(&path, &report.to_json(&counts, end, &context)) {
             eprintln!("drive report not written: {problem}");
@@ -450,6 +505,7 @@ mod tests {
             seed: Some(42),
             duration_seconds: 2.4,
             first_error: None,
+            first_error_is_screenshot: false,
         }
     }
 
@@ -685,6 +741,7 @@ mod tests {
         assert_eq!(
             json["failure"],
             json!({
+                "kind": "check",
                 "line": 5,
                 "text": "expect player_health == 80",
                 "message": "expect player_health == 80 went wrong",
@@ -723,7 +780,12 @@ mod tests {
         );
         assert_eq!(
             json["failure"],
-            json!({"line": null, "text": null, "message": "screenshot a.png: cannot write file"})
+            json!({
+                "kind": "error",
+                "line": null,
+                "text": null,
+                "message": "screenshot a.png: cannot write file",
+            })
         );
     }
 
@@ -741,6 +803,7 @@ mod tests {
         assert_eq!(
             json["failure"],
             json!({
+                "kind": "script",
                 "line": 4,
                 "text": null,
                 "message": "script missing.drive line 4: unknown command",
@@ -762,6 +825,108 @@ mod tests {
         assert_eq!(json["verdict"], "exited_early");
         assert_eq!(json["exit_code"], 3);
         assert_eq!(json["failure"]["line"], 9);
+        assert_eq!(json["failure"]["kind"], "exited");
+    }
+
+    fn failure_kind_of(counts: &RunCounts, with_context: &ReportContext) -> Value {
+        let report = RunReport::from_arguments(Vec::new());
+        let json = report.to_json(counts, &RunEnd::Quit { passed: false }, with_context);
+        json["failure"]["kind"].clone()
+    }
+
+    #[test]
+    fn a_failed_expect_has_the_check_kind() {
+        let mut counts = RunCounts::default();
+        counts.note_result(&result(1, 2, "expect hp == 1", CommandOutcome::Failed));
+        assert_eq!(failure_kind_of(&counts, &context(None)), "check");
+        let mut json_form = RunCounts::default();
+        json_form.note_result(&result(
+            1,
+            2,
+            r#"{"command":"expect","check":"hp"}"#,
+            CommandOutcome::Failed,
+        ));
+        assert_eq!(failure_kind_of(&json_form, &context(None)), "check");
+    }
+
+    #[test]
+    fn any_other_failed_command_has_the_command_kind() {
+        let mut counts = RunCounts::default();
+        counts.note_result(&result(1, 2, "wait_until hp == 3", CommandOutcome::Failed));
+        assert_eq!(failure_kind_of(&counts, &context(None)), "command");
+    }
+
+    #[test]
+    fn a_skipped_command_has_the_command_kind() {
+        let mut counts = RunCounts::default();
+        counts.note_result(&result(1, 2, "expect hp == 1", CommandOutcome::Skipped));
+        assert_eq!(failure_kind_of(&counts, &context(None)), "command");
+    }
+
+    #[test]
+    fn an_unsaved_screenshot_has_the_screenshot_kind() {
+        let mut with_error = context(None);
+        with_error.first_error = Some("screenshot a.png: cannot write file".to_owned());
+        with_error.first_error_is_screenshot = true;
+        assert_eq!(
+            failure_kind_of(&RunCounts::default(), &with_error),
+            "screenshot"
+        );
+    }
+
+    #[test]
+    fn any_other_recorded_error_has_the_error_kind() {
+        let mut with_error = context(None);
+        with_error.first_error = Some("gamepad: no such pad".to_owned());
+        assert_eq!(failure_kind_of(&RunCounts::default(), &with_error), "error");
+        assert_eq!(
+            failure_kind_of(&RunCounts::default(), &context(None)),
+            "error"
+        );
+    }
+
+    #[test]
+    fn a_script_that_did_not_run_has_the_script_kind() {
+        let report = RunReport::from_arguments(Vec::new());
+        let end = RunEnd::NotRun {
+            script: None,
+            line: None,
+            message: "no such file".to_owned(),
+        };
+        let json = report.to_json(&RunCounts::default(), &end, &context(None));
+        assert_eq!(json["failure"]["kind"], "script");
+    }
+
+    #[test]
+    fn the_status_tells_a_screenshot_error_from_another_one() {
+        let mut status = DriverStatus::default();
+        status.note_screenshot_failed("a.png", "disk full");
+        status.record_error("other");
+        assert!(status.first_error_is_screenshot());
+        let mut other_first = DriverStatus::default();
+        other_first.record_error("other");
+        other_first.note_screenshot_failed("a.png", "disk full");
+        assert!(!other_first.first_error_is_screenshot());
+    }
+
+    #[test]
+    fn errors_pushed_directly_by_a_game_never_panic_or_mislabel() {
+        let mut status = DriverStatus::default();
+        status
+            .errors
+            .extend((0..60).map(|index| format!("game error {index}")));
+        status.note_screenshot_failed("a.png", "disk full");
+        assert_eq!(status.errors.len(), 50);
+        assert!(!status.first_error_is_screenshot());
+    }
+
+    #[test]
+    fn a_game_clearing_the_errors_never_makes_its_own_error_a_screenshot() {
+        let mut status = DriverStatus::default();
+        status.note_screenshot_failed("a.png", "disk full");
+        status.errors.clear();
+        status.errors.push("game error".to_owned());
+        assert!(!status.first_error_is_screenshot());
     }
 
     #[test]

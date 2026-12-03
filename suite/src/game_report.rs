@@ -25,6 +25,10 @@ pub enum Verdict {
 /// The first command that went wrong.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Failure {
+    /// What kind of problem it was: `check`, `command`, `screenshot`, `error`, `script`, or
+    /// `exited`. Reports from older games have none.
+    #[serde(default)]
+    pub kind: Option<String>,
     /// The script line, when the problem came from one.
     #[serde(default)]
     pub line: Option<u64>,
@@ -154,10 +158,22 @@ mod tests {
         assert_eq!(
             report.failure,
             Some(Failure {
+                kind: None,
                 line: Some(5),
                 text: Some("expect hp == 80".to_owned()),
                 message: "got 100".to_owned(),
             })
+        );
+    }
+
+    #[test]
+    fn a_failure_keeps_its_kind_when_the_game_wrote_one() {
+        let text = r#"{"version":1,"verdict":"fail",
+            "failure":{"kind":"check","line":5,"text":"expect hp == 80","message":"got 100"}}"#;
+        let report = GameReport::parse(text).expect("valid report");
+        assert_eq!(
+            report.failure.expect("a failure").kind.as_deref(),
+            Some("check")
         );
     }
 

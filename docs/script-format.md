@@ -507,7 +507,7 @@ script a.drive line 9: unknown target "no_such_target"; registered targets: enti
  "verdict": "fail",
  "exit_code": 1,
  "seed": 42,
- "failure": {"line": 5, "text": "expect player_health == 80", "message": "expected 80, got 100"},
+ "failure": {"kind": "check", "line": 5, "text": "expect player_health == 80", "message": "expected 80, got 100"},
  "counts": {"commands": 12, "passed": 11, "failed": 1, "skipped": 0, "checks": 4, "screenshots": 2},
  "screenshots": [{"path": "open.png", "file": "tests/drive/out/02_inventory/open.png", "line": 7}],
  "duration_seconds": 2.4}
@@ -523,6 +523,13 @@ script a.drive line 9: unknown target "no_such_target"; registered targets: enti
 - A `quit` waits for pending screenshots first, so the report lists every screenshot that was saved. A panic writes no report, so a missing file means the game crashed. If the report cannot be written, the driver prints the reason to stderr and the exit code does not change.
 - `version` is the report format version, currently 1. `script` is the `--drive-script` path as given, or null when there is no script (a live run over BRP that ends with `quit`). `seed` is the seed in effect (`--seed`, the plugin field, or `set_seed`), or null. `exit_code` is the code the driver sets. For `exited_early` it is 3 even when the game's own error code wins, as described under exit codes above.
 - `failure` is null on `pass`. On `fail` it is the first command that failed: its script `line` (null for a live command), its `text`, and its `message`. When no command failed but the run still failed, such as a screenshot that could not be saved, `line` and `text` are null and `message` is the first recorded error. Only when there is neither is it the first skipped command. On `not_run` it is the load problem: `line` is the script line when the problem has one, `text` is null, and `message` is the problem. On `exited_early` it is the script line that was running or next, with its `text` and a `message`.
+- `failure.kind` is one of these words, so a runner need not guess from the text:
+  - `check`: a failed `expect`, in either format.
+  - `command`: any other failed command, or the first skipped command when nothing failed.
+  - `screenshot`: a screenshot that could not be saved.
+  - `error`: any other recorded driver error, or a failed run with no further detail.
+  - `script`: the script did not run (`not_run`).
+  - `exited`: the game exited early (`exited_early`).
 - `counts.commands` is the number of commands with a recorded result. The `quit` that ends the run is not counted, because the run exits before its result is recorded. `passed` counts commands that ended `ok`. `failed` counts commands that failed. `skipped` counts commands dropped before they ran: after a failure that stops the script, or by `drive/clear`, which marks every pending command skipped (so a live run that clears its queue reports them here). `passed` plus `failed` plus `skipped` is `commands`. `checks` counts `expect` commands, including `always expect`; `wait_until` is not counted. `screenshots` counts files written.
 - `screenshots` has one entry for each file written, in order. `path` is the path as given, `file` is where it was written, and `line` is the script line, or null for a live screenshot.
 - `duration_seconds` is wall-clock time from when the driver plugin was built (app start) to when the report is written.

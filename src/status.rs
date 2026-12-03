@@ -252,6 +252,9 @@ pub struct DriverStatus {
     /// 200. Read by the run report.
     #[serde(skip)]
     pub(crate) run_counts: RunCounts,
+    /// The messages in `errors` that came from a screenshot that could not be saved.
+    #[serde(skip)]
+    pub(crate) screenshot_errors: Vec<String>,
 }
 
 /// How one command ended.
@@ -754,11 +757,34 @@ impl DriverStatus {
 
     /// Logs an error and keeps it in [`DriverStatus::errors`], dropping the oldest past 50.
     pub fn record_error(&mut self, message: impl Into<String>) {
-        let message = message.into();
+        self.push_error(message.into(), false);
+    }
+
+    // `screenshot_errors` keeps the messages of screenshots that could not be saved, so the run
+    // report can tell what kind the first remaining error was without guessing from its text.
+    // It holds the messages, not one flag per error, because `errors` is public and a game may
+    // push to it or clear it directly.
+    fn push_error(&mut self, message: String, from_screenshot: bool) {
         error!("input driver: {message}");
+        if from_screenshot {
+            self.screenshot_errors.push(message.clone());
+            let excess = self
+                .screenshot_errors
+                .len()
+                .saturating_sub(MAXIMUM_RECORDED_ERRORS);
+            self.screenshot_errors.drain(..excess);
+        }
         self.errors.push(message);
         let excess = self.errors.len().saturating_sub(MAXIMUM_RECORDED_ERRORS);
         self.errors.drain(..excess);
+    }
+
+    /// True when the first error still in [`DriverStatus::errors`] came from a screenshot that
+    /// could not be saved.
+    pub(crate) fn first_error_is_screenshot(&self) -> bool {
+        self.errors
+            .first()
+            .is_some_and(|first| self.screenshot_errors.contains(first))
     }
 
     /// The driver cursor as a vector.
@@ -843,7 +869,7 @@ impl DriverStatus {
     pub fn note_screenshot_failed(&mut self, path: &str, problem: &str) {
         self.remove_one_pending_screenshot(path);
         self.screenshots_failed += 1;
-        self.record_error(format!("screenshot {path}: {problem}"));
+        self.push_error(format!("screenshot {path}: {problem}"), true);
     }
 
     // Two requests for one path are two captures, so each result clears only one entry.
