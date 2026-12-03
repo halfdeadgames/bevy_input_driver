@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::command::{Check, Command};
 use crate::error::DriverError;
+use crate::exit::GameExit;
 use crate::process::{GameProcess, Launch, TempFolder, pick_free_port};
 use crate::reply::{FinishedCommand, Outcome, RpcFailure, WaitReply, parse_queued_ids};
 use crate::reply::{parse_wait_reply, parse_wait_timeout, status_is_ready};
@@ -45,8 +46,8 @@ struct WaitContext {
 enum Shutdown {
     /// The driver does not own a game process.
     NotOwned,
-    /// The game exited by itself with this code.
-    Exited(i32),
+    /// The game exited by itself in this way.
+    Exited(GameExit),
     /// The game did not exit in time and was killed.
     Killed,
 }
@@ -163,13 +164,13 @@ impl Driver {
             {
                 return Ok(());
             }
-            if let Some(code) = process
+            if let Some(exit) = process
                 .wait_timeout(READY_POLL_INTERVAL)
                 .map_err(not_early)?
             {
                 return Err(StartupFailure {
                     error: DriverError::Launch {
-                        reason: format!("the game exited with code {code} before it was ready"),
+                        reason: format!("the game {exit} before it was ready"),
                         log_tail: process.log_tail(),
                     },
                     exited_early: true,
@@ -465,8 +466,8 @@ impl Driver {
         }
     }
 
-    /// Asks the game to quit and returns its exit code, killing it if it does not exit within 5
-    /// seconds. Dropping a driver does the same, without the code.
+    /// Asks the game to quit and returns how it exited, killing it if it does not exit within 5
+    /// seconds. Dropping a driver does the same, without the result.
     ///
     /// For a driver from [`Driver::connect`] this sends `quit` and returns `None`.
     ///
@@ -475,9 +476,9 @@ impl Driver {
     /// Returns [`DriverError::Timeout`] when the game did not exit within 5 seconds and had to be
     /// killed, since a killed game has no exit code of its own. Returns [`DriverError::Launch`]
     /// when the game cannot be ended, and the errors of [`Driver::send`] for an attached driver.
-    pub fn quit(mut self) -> Result<Option<i32>, DriverError> {
+    pub fn quit(mut self) -> Result<Option<GameExit>, DriverError> {
         match self.shutdown()? {
-            Shutdown::Exited(code) => Ok(Some(code)),
+            Shutdown::Exited(exit) => Ok(Some(exit)),
             Shutdown::Killed => Err(DriverError::Timeout {
                 what: "waiting for the game to exit after quit; it did not, so it was killed"
                     .to_owned(),
@@ -492,8 +493,8 @@ impl Driver {
         let Some(process) = self.process.as_mut() else {
             return Ok(Shutdown::NotOwned);
         };
-        if let Some(code) = process.wait_timeout(Duration::ZERO)? {
-            return Ok(Shutdown::Exited(code));
+        if let Some(exit) = process.wait_timeout(Duration::ZERO)? {
+            return Ok(Shutdown::Exited(exit));
         }
         if !self.quit_sent {
             self.quit_sent = true;
@@ -501,8 +502,8 @@ impl Driver {
             // The game may exit before it answers, so a failed call is not an error here.
             let _ = quick.call(SEND_METHOD, Command::Quit.to_json());
         }
-        if let Some(code) = process.wait_timeout(QUIT_WAIT)? {
-            return Ok(Shutdown::Exited(code));
+        if let Some(exit) = process.wait_timeout(QUIT_WAIT)? {
+            return Ok(Shutdown::Exited(exit));
         }
         process.kill()?;
         Ok(Shutdown::Killed)
@@ -515,8 +516,8 @@ impl Driver {
         };
         Ok(process
             .wait_timeout(Duration::ZERO)?
-            .map(|code| DriverError::GameExited {
-                code: Some(code),
+            .map(|exit| DriverError::GameExited {
+                exit,
                 log_tail: process.log_tail(),
             }))
     }
@@ -527,10 +528,10 @@ impl Driver {
         match failure {
             RpcFailure::Connection(reason) => {
                 if let Some(process) = self.process.as_mut()
-                    && let Ok(Some(code)) = process.wait_timeout(EXIT_GRACE)
+                    && let Ok(Some(exit)) = process.wait_timeout(EXIT_GRACE)
                 {
                     return DriverError::GameExited {
-                        code: Some(code),
+                        exit,
                         log_tail: process.log_tail(),
                     };
                 }
@@ -542,10 +543,10 @@ impl Driver {
             }
             RpcFailure::TimedOut => {
                 if let Some(process) = self.process.as_mut()
-                    && let Ok(Some(code)) = process.wait_timeout(Duration::ZERO)
+                    && let Ok(Some(exit)) = process.wait_timeout(Duration::ZERO)
                 {
                     return DriverError::GameExited {
-                        code: Some(code),
+                        exit,
                         log_tail: process.log_tail(),
                     };
                 }

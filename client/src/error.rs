@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::exit::GameExit;
+
 /// Why a client call failed.
 ///
 /// Every text names what went wrong and, where the caller can act on it, what to look at next.
@@ -28,8 +30,8 @@ pub enum DriverError {
     },
     /// The game process ended while the client was talking to it.
     GameExited {
-        /// The exit code. On Unix a game ended by a signal gives the negated signal number.
-        code: Option<i32>,
+        /// How the game ended: its exit code or signal, and whether this client killed it.
+        exit: GameExit,
         /// The last lines of the game's log, empty when there is none.
         log_tail: String,
     },
@@ -129,11 +131,8 @@ impl fmt::Display for DriverError {
                 command,
                 reason,
             } => write!(formatter, "command {index} ({command}) failed: {reason}"),
-            Self::GameExited { code, log_tail } => {
-                match code {
-                    Some(code) => write!(formatter, "the game exited with code {code}")?,
-                    None => write!(formatter, "the game exited without an exit code")?,
-                }
+            Self::GameExited { exit, log_tail } => {
+                write!(formatter, "the game {exit}")?;
                 write_log_tail(formatter, log_tail)
             }
             Self::Timeout { what, after } => write!(
@@ -238,7 +237,7 @@ mod tests {
     #[test]
     fn game_exited_shows_code_and_log_tail() {
         let error = DriverError::GameExited {
-            code: Some(3),
+            exit: GameExit::for_test(Some(3), None, false),
             log_tail: "panicked at main.rs".to_owned(),
         };
         assert_eq!(
@@ -248,12 +247,17 @@ mod tests {
     }
 
     #[test]
-    fn game_exited_without_code_and_log_is_one_line() {
+    fn game_exited_without_log_is_one_line() {
         let error = DriverError::GameExited {
-            code: None,
+            exit: GameExit::for_test(None, Some(9), false),
             log_tail: String::new(),
         };
-        assert_eq!(error.to_string(), "the game exited without an exit code");
+        assert_eq!(error.to_string(), "the game was ended by signal 9");
+        let killed = DriverError::GameExited {
+            exit: GameExit::for_test(Some(1), None, true),
+            log_tail: String::new(),
+        };
+        assert_eq!(killed.to_string(), "the game was killed by the driver");
     }
 
     #[test]

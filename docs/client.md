@@ -108,7 +108,7 @@ With no comparison, any value the check returns passes. Adding a second comparis
 
 Dropping a `Driver` that started its game sends `quit` (2 second HTTP limit), waits up to 5 seconds, then kills the game. This happens even when the test panicked. The per-launch temp folder is removed, unless the thread is panicking, so the log and screenshots stay for you.
 
-`driver.quit()` does the same and returns the exit code. If the game did not exit within 5 seconds and had to be killed, it returns `DriverError::Timeout` instead, because a killed game has no real exit code.
+`driver.quit()` does the same and returns `Result<Option<GameExit>, DriverError>`. If the game did not exit within 5 seconds and had to be killed, it returns `DriverError::Timeout` instead, because a killed game has no real exit code.
 
 While the game process lives, `send` keeps waiting for a slow game, up to the command's own time limit. A dead game gives `GameExited` at once.
 
@@ -117,11 +117,31 @@ While the game process lives, `send` keeps waiting for a slow game, up to the co
 `GameProcess` starts the game without waiting for it to be ready. A test runner can use it to run a script and wait for the exit.
 
 - `GameProcess::spawn(&launch)`
-- `id()`, `port()`, `log_path()`, and `log_tail()`
-- `wait_timeout(duration)` returns `Some(exit_code)` or `None` when the game still runs. On Unix a game ended by a signal gives the negated signal number.
+- `id()`, `port()`, `log_path()`, and `log_tail()` (the last 25 lines)
+- `log_tail_lines(count)` returns the last `count` lines. It reads the last 64 KiB of the log, so a large count can return fewer lines.
+- `wait_timeout(duration)` returns `Some(GameExit)` or `None` when the game still runs.
 - `kill()`
 
 Dropping a `GameProcess` kills a game that still runs.
+
+### GameExit: telling a crash from a kill
+
+`GameExit` says how the game ended:
+
+- `code()` is the exit code, or `None` when a signal ended the game.
+- `signal()` is the signal number. It is always `None` off Unix.
+- `was_killed()` is true when this client ended the game with `kill()`.
+- `success()` is true when the code is 0 and the client did not kill the game.
+
+`was_killed()` exists because on Windows a kill and a crash both look like plain exit codes. Check it before you call an exit a crash. `GameExit` implements `Display`: `exited with code 101`, `was killed by the driver`, or `was ended by signal 9`.
+
+```rust
+match driver.send(Command::Click(Target::Named("Play".to_owned()))) {
+    Err(DriverError::GameExited { exit, .. }) if exit.code() == Some(101) => { /* the game panicked */ }
+    Err(DriverError::GameExited { exit, .. }) if exit.was_killed() => { /* the driver stopped it */ }
+    other => { /* ... */ }
+}
+```
 
 ## Errors
 
@@ -131,7 +151,7 @@ Dropping a `GameProcess` kills a game that still runs.
 | --- | --- |
 | `Launch { reason, log_tail }` | The game could not start, ended while starting, or was not ready in time. |
 | `CommandFailed { index, command, reason }` | The game refused, failed, or skipped a command. |
-| `GameExited { code, log_tail }` | The game process ended while a command ran. |
+| `GameExited { exit, log_tail }` | The game process ended while a command ran. `exit` is a `GameExit`. |
 | `Timeout { what, after }` | Something took longer than the client allows. |
 | `CheckTimedOut { check, condition, last_value, after, note }` | A `wait_for` or `Command::WaitUntil` did not see the check hold in time. The text reads `check "state" did not equal "Playing" within 5s; last value "Menu"`. `last_value` is read from the game's message, so a shortened message gives none and `note` holds the game's text. |
 | `Connection { port, reason, attached }` | The game could not be reached. `attached` is true for a driver from `Driver::connect`, whose message then asks whether the game runs with `--drive-port`. |

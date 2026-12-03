@@ -34,6 +34,7 @@
 mod command;
 mod driver;
 mod error;
+mod exit;
 mod key;
 mod process;
 mod reply;
@@ -46,6 +47,7 @@ pub use driver::Driver;
 #[doc(hidden)]
 pub use driver::assert_check_matches;
 pub use error::DriverError;
+pub use exit::GameExit;
 pub use key::Key;
 pub use process::{GameProcess, Launch};
 pub use value::{CheckValue, CommandOutput, Screenshot};

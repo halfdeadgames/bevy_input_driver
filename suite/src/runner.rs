@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bevy_input_driver_client::{GameProcess, Launch};
+use bevy_input_driver_client::{GameExit, GameProcess, Launch};
 use image::RgbaImage;
 
 use crate::compare::{Comparison, Difference, compare, diff_image};
@@ -70,7 +70,7 @@ pub fn run_script(
             SuiteError::new(format!("cannot watch the game for \"{name}\": {problem}"))
         })?;
     let mut result = match waited {
-        Some(exit_code) => run.finish(&game, exit_code)?,
+        Some(exit) => run.finish(&game, exit)?,
         None => {
             game.kill().map_err(|problem| {
                 SuiteError::new(format!(
@@ -169,14 +169,8 @@ impl<'a> Run<'a> {
     fn log_details(&self, game: &GameProcess, with_tail: bool) -> Vec<String> {
         let mut details = vec![format!("log: {}", paths::show(&self.log_path))];
         if with_tail {
-            let tail = game.log_tail();
-            let lines: Vec<&str> = tail.lines().collect();
-            let start = lines.len().saturating_sub(LOG_LINES_SHOWN);
-            details.extend(
-                lines[start..]
-                    .iter()
-                    .map(|line| format!("  {}", line.trim_end())),
-            );
+            let tail = game.log_tail_lines(LOG_LINES_SHOWN);
+            details.extend(tail.lines().map(|line| format!("  {}", line.trim_end())));
         }
         details
     }
@@ -187,11 +181,11 @@ impl<'a> Run<'a> {
         result
     }
 
-    fn finish(&self, game: &GameProcess, exit_code: i32) -> Result<ScriptResult, SuiteError> {
+    fn finish(&self, game: &GameProcess, exit: GameExit) -> Result<ScriptResult, SuiteError> {
         let text = match fs::read_to_string(&self.report_path) {
             Ok(text) => text,
             Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
-                return Ok(self.crashed(game, missing_report_reason(exit_code)));
+                return Ok(self.crashed(game, missing_report_reason(exit)));
             }
             Err(problem) => {
                 return Ok(self.crashed(
@@ -540,16 +534,24 @@ fn failure_label(kind: Option<&str>, text: Option<&str>) -> &'static str {
     }
 }
 
-/// The message for a game that left no report. On Unix a negative code is a signal; on Windows
-/// a crash code is a large number, so it is shown as it is.
-fn missing_report_reason(exit_code: i32) -> String {
-    if cfg!(unix) && exit_code < 0 {
-        format!(
-            "game was killed by signal {} before writing its report (crash?)",
-            -exit_code
-        )
-    } else {
-        format!("game exited with code {exit_code} before writing its report (crash?)")
+/// The message for a game that left no report.
+fn missing_report_reason(exit: GameExit) -> String {
+    missing_report_reason_for(exit.code(), exit.signal())
+}
+
+/// A signal is named as a kill. On Windows a crash code is a large number, so it is shown as it
+/// is.
+fn missing_report_reason_for(code: Option<i32>, signal: Option<i32>) -> String {
+    match (signal, code) {
+        (Some(signal), _) => {
+            format!("game was killed by signal {signal} before writing its report (crash?)")
+        }
+        (None, Some(code)) => {
+            format!("game exited with code {code} before writing its report (crash?)")
+        }
+        (None, None) => {
+            "game exited without an exit code before writing its report (crash?)".to_owned()
+        }
     }
 }
 
@@ -720,17 +722,16 @@ mod tests {
 
     #[test]
     fn the_missing_report_message_names_the_exit_code() {
-        let message = missing_report_reason(101);
+        let message = missing_report_reason_for(Some(101), None);
         assert_eq!(
             message,
             "game exited with code 101 before writing its report (crash?)"
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_signal_is_named_as_a_kill() {
-        assert!(missing_report_reason(-9).contains("killed by signal 9"));
+        assert!(missing_report_reason_for(None, Some(9)).contains("killed by signal 9"));
     }
 
     #[test]

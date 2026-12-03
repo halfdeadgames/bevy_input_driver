@@ -5,12 +5,13 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::DriverError;
+use crate::exit::GameExit;
 
 /// How long `Launch` waits for the game to draw its first frame unless told otherwise.
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -216,21 +217,6 @@ impl Drop for TempFolder {
     }
 }
 
-#[cfg(unix)]
-fn code_of_signal(status: ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    status.signal().map_or(-1, |signal| -signal)
-}
-
-#[cfg(not(unix))]
-fn code_of_signal(_status: ExitStatus) -> i32 {
-    -1
-}
-
-fn exit_code_of(status: ExitStatus) -> i32 {
-    status.code().unwrap_or_else(|| code_of_signal(status))
-}
-
 /// A running game process, started but not yet talked to.
 ///
 /// Dropping it kills the game if it still runs, and removes its temp folder unless a panic is
@@ -242,8 +228,9 @@ fn exit_code_of(status: ExitStatus) -> i32 {
 ///
 /// # fn main() -> Result<(), bevy_input_driver_client::DriverError> {
 /// let mut game = GameProcess::spawn(&Launch::binary("target/debug/my_game"))?;
-/// let exit_code = game.wait_timeout(Duration::from_secs(60))?;
-/// # let _ = exit_code;
+/// if let Some(exit) = game.wait_timeout(Duration::from_secs(60))? {
+///     println!("the game {exit}");
+/// }
 /// # Ok(())
 /// # }
 /// ```
@@ -252,7 +239,7 @@ pub struct GameProcess {
     child: Child,
     port: u16,
     log_path: PathBuf,
-    exit_code: Option<i32>,
+    exit_code: Option<GameExit>,
     folder: TempFolder,
 }
 
@@ -356,9 +343,18 @@ impl GameProcess {
         &self.log_path
     }
 
-    /// The last lines of the game's log, or an empty string when it cannot be read.
+    /// The last 25 lines of the game's log, or an empty string when it cannot be read.
     #[must_use]
     pub fn log_tail(&self) -> String {
+        self.log_tail_lines(LOG_TAIL_LINES)
+    }
+
+    /// The last `count` lines of the game's log, or an empty string when it cannot be read.
+    ///
+    /// The tail is read from the last 64 KiB of the log, so a large `count` can return fewer
+    /// lines than asked for.
+    #[must_use]
+    pub fn log_tail_lines(&self, count: usize) -> String {
         let Ok(mut file) = File::open(&self.log_path) else {
             return String::new();
         };
@@ -373,7 +369,7 @@ impl GameProcess {
         if file.read_to_end(&mut bytes).is_err() {
             return String::new();
         }
-        tail_lines(&String::from_utf8_lossy(&bytes), LOG_TAIL_LINES)
+        tail_lines(&String::from_utf8_lossy(&bytes), count)
     }
 
     /// The temp folder for this launch, where screenshots go.
@@ -381,25 +377,24 @@ impl GameProcess {
         self.folder.path()
     }
 
-    /// Waits up to `timeout` for the game to exit. Returns its exit code, or `None` when it
-    /// still runs. A zero timeout only looks. On Unix a game ended by a signal gives the
-    /// negated signal number.
+    /// Waits up to `timeout` for the game to exit. Returns how it ended, or `None` when it
+    /// still runs. A zero timeout only looks.
     ///
     /// # Errors
     ///
     /// Returns [`DriverError::Launch`] when the operating system cannot say whether the process
     /// ended.
-    pub fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<i32>, DriverError> {
-        if let Some(code) = self.exit_code {
-            return Ok(Some(code));
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Result<Option<GameExit>, DriverError> {
+        if let Some(exit) = self.exit_code {
+            return Ok(Some(exit));
         }
         let deadline = Instant::now() + timeout;
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
-                    let code = exit_code_of(status);
-                    self.exit_code = Some(code);
-                    return Ok(Some(code));
+                    let exit = GameExit::from_status(status, false);
+                    self.exit_code = Some(exit);
+                    return Ok(Some(exit));
                 }
                 Ok(None) => {}
                 Err(problem) => {
@@ -425,11 +420,17 @@ impl GameProcess {
         if self.exit_code.is_some() {
             return Ok(());
         }
-        // A kill of a process that just exited fails; the wait below then finds its code.
+        // A game that already ended on its own was not killed, even if nobody had asked yet.
+        if let Ok(Some(status)) = self.child.try_wait() {
+            self.exit_code = Some(GameExit::from_status(status, false));
+            return Ok(());
+        }
+        // A kill fails when the game ends between the check above and here; then it was not
+        // killed, and the wait below finds its own exit.
         let kill_result = self.child.kill();
         match self.child.wait() {
             Ok(status) => {
-                self.exit_code = Some(exit_code_of(status));
+                self.exit_code = Some(GameExit::from_status(status, kill_result.is_ok()));
                 Ok(())
             }
             Err(problem) => Err(DriverError::launch(format!(

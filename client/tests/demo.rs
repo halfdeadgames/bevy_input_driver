@@ -38,9 +38,9 @@ fn drives_the_demo_example() -> Result<(), DriverError> {
     );
     // The driver still works after a failed command.
     driver.check("demo_score")?;
-    let code = driver.quit()?;
+    let exit = driver.quit()?;
     // The game exits with 1 because one command failed.
-    assert_eq!(code, Some(1));
+    assert_eq!(exit.and_then(|exit| exit.code()), Some(1));
     Ok(())
 }
 
