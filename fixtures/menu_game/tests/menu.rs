@@ -45,7 +45,10 @@ fn new_game_reaches_playing_state() -> Result<(), DriverError> {
     assert_eq!(hero_name, "Ayla");
 
     let screenshot = driver.screenshot()?;
-    assert!(screenshot.path().exists(), "screenshot was reported but not written");
+    assert!(
+        screenshot.path().exists(),
+        "screenshot was reported but not written"
+    );
     Ok(())
 }
 
@@ -95,7 +98,10 @@ fn unknown_target_reports_which_command_failed() -> Result<(), DriverError> {
     match &error {
         DriverError::CommandFailed { index, reason, .. } => {
             assert_eq!(*index, 1, "the click is the second command sent");
-            assert!(reason.contains("Nonexistent Button"), "reason was: {reason}");
+            assert!(
+                reason.contains("Nonexistent Button"),
+                "reason was: {reason}"
+            );
         }
         other => panic!("expected CommandFailed, got {other:?}"),
     }

@@ -219,7 +219,9 @@ fn a_panicking_game_is_named_with_its_line_and_message() {
         "{stdout}"
     );
     assert!(
-        stdout.lines().any(|line| line.trim_start().starts_with("panic: ")),
+        stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("panic: ")),
         "{stdout}"
     );
 }

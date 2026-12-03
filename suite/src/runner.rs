@@ -223,8 +223,7 @@ impl<'a> Run<'a> {
             Ok(text) => text,
             Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
                 let progress = self.read_progress();
-                let mut result =
-                    self.crashed(game, missing_report_reason(exit, progress.as_ref()));
+                let mut result = self.crashed(game, missing_report_reason(exit, progress.as_ref()));
                 if exit.code() == Some(PANIC_EXIT_CODE)
                     && let Some(message) = self.read_panic_message()
                 {
@@ -616,10 +615,9 @@ fn missing_report_reason_for(
 ) -> String {
     let (what, cause) = match (signal, code) {
         (Some(signal), _) => (format!("game was killed by signal {signal}"), "crash?"),
-        (None, Some(PANIC_EXIT_CODE)) => (
-            format!("game exited with code {PANIC_EXIT_CODE}"),
-            "panic",
-        ),
+        (None, Some(PANIC_EXIT_CODE)) => {
+            (format!("game exited with code {PANIC_EXIT_CODE}"), "panic")
+        }
         (None, Some(code)) => (format!("game exited with code {code}"), "crash?"),
         (None, None) => ("game exited without an exit code".to_owned(), "crash?"),
     };
@@ -893,10 +891,7 @@ mod tests {
                    demo/panic was called  \n\
                    note: run with `RUST_BACKTRACE=1`\n\
                    2026-12-03T10:00:01Z  WARN game: bye\n";
-        assert_eq!(
-            panic_message(log),
-            Some("demo/panic was called".to_owned())
-        );
+        assert_eq!(panic_message(log), Some("demo/panic was called".to_owned()));
     }
 
     #[test]

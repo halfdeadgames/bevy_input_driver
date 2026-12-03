@@ -571,9 +571,9 @@ impl DriverStatus {
             None if self.progress_written => {
                 self.progress_written = false;
                 match std::fs::remove_file(path) {
-                    Err(problem) if problem.kind() != std::io::ErrorKind::NotFound => Err(
-                        format!("cannot delete {}: {problem}", path.display()),
-                    ),
+                    Err(problem) if problem.kind() != std::io::ErrorKind::NotFound => {
+                        Err(format!("cannot delete {}: {problem}", path.display()))
+                    }
                     _ => Ok(()),
                 }
             }

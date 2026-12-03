@@ -78,10 +78,7 @@ fn main() -> AppExit {
                 .chain()
                 .run_if(in_state(GameState::NameEntry)),
         )
-        .add_systems(
-            Update,
-            position_thumb.run_if(in_state(GameState::Options)),
-        );
+        .add_systems(Update, position_thumb.run_if(in_state(GameState::Options)));
     #[cfg(feature = "drive")]
     drive::add_driver(&mut app);
     app.run()
