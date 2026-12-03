@@ -214,6 +214,11 @@ pub struct DriverStatus {
     /// not run, or the hook returned an error such as a missing file. Never capped, and
     /// `drive/clear` does not reset it, because a `quit` turns any failure into exit code 1.
     pub state_operations_failed: u64,
+    /// Requested screenshots that ended without a file: a write or crop error, a window that
+    /// could not be read, a minimized window, or a capture still pending when `quit` gave up
+    /// waiting. Never capped, and `drive/clear` does not reset it, because a `quit` turns any
+    /// failure into exit code 1.
+    pub screenshots_failed: u64,
     /// The latest 200 command results, oldest first. A `screenshot` result carries a `value` of
     /// `{"path", "region", "clipped"}`; see [`crate::screenshot::screenshot_result_value`]. `drive/clear` adds a `skipped` result, with
     /// the message `dropped by drive/clear`, for each command it drops and for the one that was
@@ -824,9 +829,11 @@ impl DriverStatus {
         self.screenshot_regions.drain(..excess);
     }
 
-    /// Removes one matching screenshot from the pending list after it failed.
+    /// Removes one matching screenshot from the pending list after it failed, and counts it in
+    /// [`DriverStatus::screenshots_failed`].
     pub fn note_screenshot_failed(&mut self, path: &str, problem: &str) {
         self.remove_one_pending_screenshot(path);
+        self.screenshots_failed += 1;
         self.record_error(format!("screenshot {path}: {problem}"));
     }
 
@@ -879,6 +886,21 @@ mod tests {
         status.note_screenshot_failed("a.png", "disk full");
         assert!(status.pending_screenshots.is_empty());
         assert_eq!(status.screenshots_saved, vec!["a.png".to_owned()]);
+    }
+
+    #[test]
+    fn a_failed_screenshot_is_counted_once_and_serialized() {
+        let mut status = DriverStatus {
+            pending_screenshots: vec!["a.png".to_owned()],
+            ..DriverStatus::default()
+        };
+        assert_eq!(status.screenshots_failed, 0);
+        status.note_screenshot_failed("a.png", "disk full");
+        assert_eq!(status.screenshots_failed, 1);
+        status.note_screenshot_saved("b.png");
+        assert_eq!(status.screenshots_failed, 1);
+        let json = serde_json::to_value(&status).expect("status should serialize");
+        assert_eq!(json["screenshots_failed"], 1);
     }
 
     #[test]

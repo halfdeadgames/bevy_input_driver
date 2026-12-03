@@ -236,7 +236,7 @@ pub fn request_screenshot(
 ) {
     // On Windows, capturing a 0 by 0 window breaks it for good: later captures are 1 by 1 images.
     if status.window_minimized {
-        status.record_error(format!("screenshot {path}: window is minimized, skipped"));
+        status.note_screenshot_failed(&path, "window is minimized, skipped");
         return;
     }
     status.pending_screenshots.push(path.clone());

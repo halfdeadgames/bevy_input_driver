@@ -1,0 +1,11 @@
+# A screenshot that cannot be saved makes the run exit with code 1, even though the screenshot
+# command itself finished "ok" earlier. `Cargo.toml` is a file, so a path below it can never be
+# created as a folder. That fails on every platform, whatever the image holds.
+# Run from the crate folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_screenshot_fail.drive --seed 42
+# expected exit code: 1
+# Expected: an error naming the path, no file is written, and exit code 1. `quit` waits for the
+# pending capture, so the failure is counted before the exit.
+wait_until_drawn
+screenshot Cargo.toml/shot.png
+quit

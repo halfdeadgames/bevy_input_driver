@@ -211,6 +211,9 @@ pub fn execute_driver_steps(
             status.record_error(format!(
                 "quit: screenshots still pending after 5 seconds: {paths}"
             ));
+            status.screenshots_failed += status.pending_screenshots.len() as u64;
+            // Counted once here: a capture that still ends during the exit frame must not count again.
+            status.pending_screenshots.clear();
             queue_quit(&mut commands);
             false
         }

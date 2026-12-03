@@ -479,7 +479,7 @@ Rules:
 | Code | Meaning |
 | --- | --- |
 | 0 | Every command ran and none failed. |
-| 1 | A command failed while the script ran. Every failure counter in `drive/status` (`checks_failed`, `targets_failed`, `remote_calls_failed`, `drawn_waits_failed`, `logs_failed`, `reads_failed`, `state_operations_failed`) turns a `quit` into this code. |
+| 1 | A command failed while the script ran. Every failure counter in `drive/status` (`checks_failed`, `targets_failed`, `remote_calls_failed`, `drawn_waits_failed`, `logs_failed`, `reads_failed`, `state_operations_failed`, `screenshots_failed`) turns a `quit` into this code. |
 | 2 | The script could not be used, so nothing ran. |
 | 3 | The game exited before the script finished. |
 | 101 | The game panicked. This is Rust's own code; the driver does not change it. |
