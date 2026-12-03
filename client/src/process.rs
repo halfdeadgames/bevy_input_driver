@@ -200,6 +200,26 @@ pub(crate) fn tail_lines(text: &str, count: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// `text` without ANSI control sequences (`ESC [`, then parameters, then one final letter), the
+/// codes loggers use for colors. A game can ignore `NO_COLOR`, so the tail is cleaned anyway.
+pub(crate) fn without_escape_codes(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' && characters.peek() == Some(&'[') {
+            characters.next();
+            for sequence_character in characters.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&sequence_character) {
+                    break;
+                }
+            }
+        } else {
+            clean.push(character);
+        }
+    }
+    clean
+}
+
 static FOLDER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A folder this client created for one launch. It is removed on drop, except while a panic is
@@ -330,6 +350,8 @@ impl GameProcess {
         let mut command = Command::new(&binary);
         command
             .args(game_arguments(launch, port))
+            // Bevy's logger honors NO_COLOR, so game.log holds plain text instead of color codes.
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error_log));
@@ -371,13 +393,15 @@ impl GameProcess {
         &self.log_path
     }
 
-    /// The last 25 lines of the game's log, or an empty string when it cannot be read.
+    /// The last 25 lines of the game's log, or an empty string when it cannot be read. Terminal
+    /// escape codes (log colors) are removed.
     #[must_use]
     pub fn log_tail(&self) -> String {
         self.log_tail_lines(LOG_TAIL_LINES)
     }
 
     /// The last `count` lines of the game's log, or an empty string when it cannot be read.
+    /// Terminal escape codes (log colors) are removed.
     ///
     /// The tail is read from the last 64 KiB of the log, so a large `count` can return fewer
     /// lines than asked for.
@@ -397,7 +421,8 @@ impl GameProcess {
         if file.read_to_end(&mut bytes).is_err() {
             return String::new();
         }
-        tail_lines(&String::from_utf8_lossy(&bytes), count)
+        let text = without_escape_codes(&String::from_utf8_lossy(&bytes));
+        tail_lines(&text, count)
     }
 
     /// The temp folder for this launch, where screenshots go.
@@ -559,6 +584,32 @@ mod tests {
         assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
         assert_eq!(tail_lines("a\nb", 5), "a\nb");
         assert_eq!(tail_lines("", 3), "");
+    }
+
+    #[test]
+    fn color_codes_are_removed_from_log_text() {
+        let colored = "\u{1b}[2m2026-12-03T16:32:34Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m ready";
+        assert_eq!(
+            without_escape_codes(colored),
+            "2026-12-03T16:32:34Z  INFO ready"
+        );
+        assert_eq!(
+            without_escape_codes("\u{1b}[1;31mred\u{1b}[0m\nnext"),
+            "red\nnext"
+        );
+    }
+
+    #[test]
+    fn text_without_control_sequences_is_kept_whole() {
+        assert_eq!(
+            without_escape_codes("a [32m b, ünïcode"),
+            "a [32m b, ünïcode"
+        );
+        assert_eq!(
+            without_escape_codes("lone \u{1b} escape"),
+            "lone \u{1b} escape"
+        );
+        assert_eq!(without_escape_codes(""), "");
     }
 
     #[test]

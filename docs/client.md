@@ -122,6 +122,7 @@ While the game process lives, `send` keeps waiting for a slow game, up to the co
 - `id()`, `port()`, `log_path()`, and `log_tail()` (the last 25 lines)
 - `port()` returns `Option<u16>`: `None` for a launch made with `without_remote()`.
 - `log_tail_lines(count)` returns the last `count` lines. It reads the last 64 KiB of the log, so a large count can return fewer lines.
+- Both tails drop terminal color codes. The client also starts the game with `NO_COLOR=1`, so Bevy writes the log file itself without them.
 - `wait_timeout(duration)` returns `Some(GameExit)` or `None` when the game still runs.
 - `kill()`
 
