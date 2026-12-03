@@ -97,9 +97,9 @@ impl fmt::Debug for Driver {
 }
 
 impl Driver {
-    fn with_process(process: GameProcess) -> Self {
+    fn with_process(process: GameProcess, port: u16) -> Self {
         Self {
-            rpc: Rpc::new(process.port(), DEFAULT_CALL_TIMEOUT),
+            rpc: Rpc::new(port, DEFAULT_CALL_TIMEOUT),
             process: Some(process),
             own_folder: None,
             next_index: 0,
@@ -118,8 +118,15 @@ impl Driver {
     /// # Errors
     ///
     /// Returns [`DriverError::Launch`] when the program cannot start, ends early, or is not ready
-    /// within the startup timeout. The error carries the end of the game's log.
+    /// within the startup timeout, and also, before anything starts, when the launch was made
+    /// [`without_remote`](Launch::without_remote). The error carries the end of the game's log.
     pub fn launch(launch: Launch) -> Result<Self, DriverError> {
+        if !launch.remote {
+            return Err(DriverError::launch(
+                "a driver talks to the game over its remote-control port, but this launch uses \
+                 without_remote(). Drop without_remote(), or use GameProcess for a script-only run",
+            ));
+        }
         let attempts = if launch.port == 0 { 2 } else { 1 };
         let mut last_error = None;
         for _ in 0..attempts {
@@ -128,9 +135,9 @@ impl Driver {
             } else {
                 launch.port
             };
-            let mut process = GameProcess::spawn_on_port(&launch, port)?;
-            match Self::wait_until_ready(&mut process, launch.startup_timeout) {
-                Ok(()) => return Self::finish_launch(process, &launch),
+            let mut process = GameProcess::spawn_on_port(&launch, Some(port))?;
+            match Self::wait_until_ready(&mut process, port, launch.startup_timeout) {
+                Ok(()) => return Self::finish_launch(process, port, &launch),
                 Err(failure) if failure.exited_early => last_error = Some(failure.error),
                 Err(failure) => return Err(failure.error),
             }
@@ -138,8 +145,12 @@ impl Driver {
         Err(last_error.unwrap_or_else(|| DriverError::launch("the game did not start")))
     }
 
-    fn finish_launch(process: GameProcess, launch: &Launch) -> Result<Self, DriverError> {
-        let mut driver = Self::with_process(process);
+    fn finish_launch(
+        process: GameProcess,
+        port: u16,
+        launch: &Launch,
+    ) -> Result<Self, DriverError> {
+        let mut driver = Self::with_process(process, port);
         if let Some(step) = launch.fixed_time_step {
             driver.send(Command::TimeFixedStep(step))?;
             // The step is part of the launch, not one of the commands the caller sent.
@@ -150,13 +161,14 @@ impl Driver {
 
     fn wait_until_ready(
         process: &mut GameProcess,
+        port: u16,
         timeout: Duration,
     ) -> Result<(), StartupFailure> {
         let not_early = |error: DriverError| StartupFailure {
             error,
             exited_early: false,
         };
-        let mut rpc = Rpc::new(process.port(), QUIT_CALL_TIMEOUT);
+        let mut rpc = Rpc::new(port, QUIT_CALL_TIMEOUT);
         let started = Instant::now();
         loop {
             if let Ok(status) = rpc.call(STATUS_METHOD, Value::Null)
@@ -182,7 +194,7 @@ impl Driver {
                         "the game was not ready after {}. It must answer on port {} and draw its \
                          first frame; raise startup_timeout if it needs longer",
                         crate::error::format_seconds(timeout),
-                        process.port()
+                        port
                     ),
                     log_tail: process.log_tail(),
                 }));
@@ -716,6 +728,20 @@ mod tests {
             matches!(error, DriverError::CommandFailed { index: 2, .. }),
             "{error}"
         );
+    }
+
+    #[test]
+    fn launching_without_the_remote_port_is_refused_before_any_spawn() {
+        let error = Driver::launch(Launch::binary("definitely/not/a/real/game").without_remote())
+            .expect_err("a driver needs the port");
+        let text = error.to_string();
+        // A spawn attempt would say "could not run"; the refusal comes first.
+        assert!(
+            matches!(&error, DriverError::Launch { .. }) && !text.contains("could not run"),
+            "{text}"
+        );
+        assert!(text.contains("without_remote()"), "{text}");
+        assert!(text.contains("GameProcess"), "{text}");
     }
 
     #[test]

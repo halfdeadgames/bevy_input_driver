@@ -42,6 +42,8 @@ pub struct RunSettings<'a> {
     pub tolerance: f64,
     /// How far a channel may differ and still count as equal.
     pub pixel_threshold: u8,
+    /// The game window's logical width and height, or `None` to keep the game's own size.
+    pub window_size: Option<(u32, u32)>,
     /// Replace missing and mismatching baselines instead of failing.
     pub update_baselines: bool,
     /// Arguments for every game run.
@@ -132,10 +134,15 @@ impl<'a> Run<'a> {
         let launch = Launch::binary(self.settings.game)
             .arg("--drive-script")
             .arg(&self.script_path)
-            .seed(self.seed);
+            .seed(self.seed)
+            .without_remote();
         let launch = match self.settings.window {
             Window::Offscreen => launch.offscreen(),
             Window::Onscreen => launch.onscreen(),
+        };
+        let launch = match self.settings.window_size {
+            Some((width, height)) => launch.window_size(width, height),
+            None => launch,
         };
         let launch = launch
             .arg("--drive-report")
@@ -780,6 +787,7 @@ mod tests {
             timeout_seconds: 1,
             tolerance: 0.0,
             pixel_threshold: 0,
+            window_size: None,
             update_baselines: false,
             extra_arguments: &[],
         };

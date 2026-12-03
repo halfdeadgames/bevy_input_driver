@@ -34,6 +34,8 @@ The game itself must add `InputDriverPlugin` and register the checks and targets
 | `seed(n)` | `--seed n`. |
 | `fixed_time_step(duration)` | Sends `time_fixed_step` once the game is ready. |
 | `port(n)` | The port to listen on. 0, the default, picks a free port. |
+| `window_size(width, height)` | `--drive-window-size WxH`. The size is logical, and the game runs with scale factor 1, so screenshots are exactly that many pixels. Each side is from 1 to 8192. |
+| `without_remote()` | `--drive-port off`. For script-only runs with `GameProcess`. `Driver::launch` refuses it at once, because a driver needs the port. |
 | `startup_timeout(duration)` | How long to wait for the first drawn frame. Default 30 seconds. |
 | `working_dir(path)` | The game's working folder. |
 | `log_file(path)` | Where the game's output goes. Default: a file in the per-launch temp folder. |
@@ -118,6 +120,7 @@ While the game process lives, `send` keeps waiting for a slow game, up to the co
 
 - `GameProcess::spawn(&launch)`
 - `id()`, `port()`, `log_path()`, and `log_tail()` (the last 25 lines)
+- `port()` returns `Option<u16>`: `None` for a launch made with `without_remote()`.
 - `log_tail_lines(count)` returns the last `count` lines. It reads the last 64 KiB of the log, so a large count can return fewer lines.
 - `wait_timeout(duration)` returns `Some(GameExit)` or `None` when the game still runs.
 - `kill()`

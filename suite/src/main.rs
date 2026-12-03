@@ -254,6 +254,7 @@ fn run_suite(cli: &Cli) -> Result<u8, SuiteError> {
         timeout_seconds,
         tolerance,
         pixel_threshold: config.pixel_threshold,
+        window_size: config.size,
         update_baselines: cli.update_baselines,
         extra_arguments: &cli.extra_arguments,
     };

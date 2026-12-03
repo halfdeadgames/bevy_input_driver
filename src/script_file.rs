@@ -12,7 +12,7 @@ use crate::{
     checks::DriverChecks,
     commands::{CommandParseError, DriverCommand, parse_marked_command_text},
     console,
-    plugin::DriverSettings,
+    plugin::{DriverSettings, DriverWithoutRemote},
     real_input::RealInputBlocking,
     report::{RunEnd, flag_value_problems, queue_run_report},
     status::DriverStatus,
@@ -461,15 +461,35 @@ fn fail_script_run(
 
 /// Startup system: logs the listening address and whether a script was loaded.
 pub fn log_driver_startup(settings: Res<DriverSettings>, status: Res<DriverStatus>) {
-    let listening = settings.port.map_or_else(
-        || "using the game's own RemotePlugin".to_owned(),
-        |port| format!("listening on 127.0.0.1:{port}"),
+    info!("{}", startup_line(&settings, &status, false));
+}
+
+/// The startup system the plugin adds: also says when the run has no remote-control port.
+pub(crate) fn log_driver_startup_with_remote(
+    settings: Res<DriverSettings>,
+    status: Res<DriverStatus>,
+    without_remote: Option<Res<DriverWithoutRemote>>,
+) {
+    info!(
+        "{}",
+        startup_line(&settings, &status, without_remote.is_some())
     );
+}
+
+fn startup_line(settings: &DriverSettings, status: &DriverStatus, without_remote: bool) -> String {
+    let listening = if without_remote {
+        "without a remote-control port (--drive-port off)".to_owned()
+    } else {
+        settings.port.map_or_else(
+            || "using the game's own RemotePlugin".to_owned(),
+            |port| format!("listening on 127.0.0.1:{port}"),
+        )
+    };
     let script = status.script_loaded.as_deref().map_or_else(
         || "no script loaded".to_owned(),
         |path| format!("script loaded: {path}"),
     );
-    info!("input driver {listening}, {script}");
+    format!("input driver {listening}, {script}")
 }
 
 #[cfg(test)]

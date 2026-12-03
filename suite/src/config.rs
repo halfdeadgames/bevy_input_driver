@@ -52,6 +52,9 @@ pub struct Config {
     pub screenshot_tolerance: f64,
     /// A channel that differs by at most this much (0 to 255) counts as equal.
     pub pixel_threshold: u8,
+    /// The game window's logical width and height, when `size` is set. The game then runs at
+    /// scale factor 1, so screenshots are exactly this many pixels.
+    pub size: Option<(u32, u32)>,
     /// Fixed seeds by script name.
     pub seeds: BTreeMap<String, u64>,
 }
@@ -63,6 +66,7 @@ impl Default for Config {
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
             screenshot_tolerance: DEFAULT_SCREENSHOT_TOLERANCE,
             pixel_threshold: DEFAULT_PIXEL_THRESHOLD,
+            size: None,
             seeds: BTreeMap::new(),
         }
     }
@@ -84,6 +88,7 @@ struct RawDefaults {
     timeout_seconds: Option<u64>,
     screenshot_tolerance: Option<f64>,
     pixel_threshold: Option<u8>,
+    size: Option<Vec<i64>>,
 }
 
 impl Config {
@@ -108,21 +113,11 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid TOML, a key or table that is not known, a `size` key, or a
-    /// value out of range.
+    /// Returns an error for invalid TOML, a key or table that is not known, or a value out of
+    /// range, including a `size` that is not two whole numbers from 1 to 8192.
     pub fn parse(text: &str, file: &str) -> Result<Self, SuiteError> {
         let table: toml::Table = toml::from_str(text)
             .map_err(|problem| SuiteError::new(format!("{file}: {problem}")))?;
-        let has_size = table
-            .get("defaults")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|defaults| defaults.contains_key("size"));
-        if has_size {
-            return Err(SuiteError::new(format!(
-                "{file}: `size` is not supported yet; the window size is the game's own. Remove \
-                 `size` from [defaults]"
-            )));
-        }
         check_known_keys(&table, text, file)?;
         let raw: RawConfig = toml::from_str(text)
             .map_err(|problem| SuiteError::new(format!("{file}: {problem}")))?;
@@ -141,6 +136,10 @@ impl Config {
                 .defaults
                 .pixel_threshold
                 .unwrap_or(defaults.pixel_threshold),
+            size: match &raw.defaults.size {
+                Some(numbers) => Some(validate_size(numbers, &format!("{file}: size"))?),
+                None => None,
+            },
             seeds: raw.seeds,
         };
         validate_timeout(config.timeout_seconds, &format!("{file}: timeout_seconds"))?;
@@ -212,6 +211,28 @@ pub fn validate_tolerance(fraction: f64, what: &str) -> Result<(), SuiteError> {
     Ok(())
 }
 
+/// The largest window width or height `size` accepts, as in the game's `resize` command.
+const MAXIMUM_SIZE: i64 = 8192;
+
+/// Checks a window size given as a list. `what` names the setting for the message.
+///
+/// # Errors
+///
+/// Returns an error unless the list holds two whole numbers from 1 to 8192.
+pub fn validate_size(numbers: &[i64], what: &str) -> Result<(u32, u32), SuiteError> {
+    let usable = |number: i64| (1..=MAXIMUM_SIZE).contains(&number);
+    match numbers {
+        [width, height] if usable(*width) && usable(*height) => {
+            // Both are within 1..=8192, so they fit in u32.
+            Ok((*width as u32, *height as u32))
+        }
+        _ => Err(SuiteError::new(format!(
+            "{what} is {numbers:?}; use two whole numbers from 1 to {MAXIMUM_SIZE}, such as \
+             [1280, 720]"
+        ))),
+    }
+}
+
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -235,11 +256,12 @@ pub fn stable_seed(name: &str) -> u64 {
 /// The keys `suite.toml` allows at the top level.
 const TOP_LEVEL_KEYS: [&str; 2] = ["defaults", "seeds"];
 /// The keys `suite.toml` allows under `[defaults]`.
-const DEFAULTS_KEYS: [&str; 4] = [
+const DEFAULTS_KEYS: [&str; 5] = [
     "window",
     "timeout_seconds",
     "screenshot_tolerance",
     "pixel_threshold",
+    "size",
 ];
 
 /// The one-based line where `key` is written as a key or a table name, if it can be found.
@@ -420,14 +442,30 @@ mod tests {
     }
 
     #[test]
-    fn size_has_its_own_message() {
-        let problem = parse("[defaults]\nsize = [800, 600]\n").expect_err("size");
-        assert!(
-            problem
-                .to_string()
-                .contains("`size` is not supported yet; the window size is the game's own"),
-            "{problem}"
-        );
+    fn a_good_size_is_read() {
+        let config = parse("[defaults]\nsize = [1280, 720]\n").expect("valid size");
+        assert_eq!(config.size, Some((1280, 720)));
+        let edge = parse("[defaults]\nsize = [1, 8192]\n").expect("edge sizes");
+        assert_eq!(edge.size, Some((1, 8192)));
+        assert_eq!(parse("").expect("empty").size, None);
+    }
+
+    #[test]
+    fn a_bad_size_names_the_value() {
+        for text in [
+            "size = [1280]",
+            "size = [1, 2, 3]",
+            "size = [0, 720]",
+            "size = [-5, 720]",
+            "size = [9000, 10]",
+        ] {
+            let problem = parse(&format!("[defaults]\n{text}\n")).expect_err("bad size");
+            let message = problem.to_string();
+            assert!(message.starts_with("suite.toml: size is ["), "{message}");
+            assert!(message.contains("1 to 8192"), "{message}");
+        }
+        assert!(parse("[defaults]\nsize = \"1280x720\"\n").is_err());
+        assert!(parse("[defaults]\nsize = [1.5, 720]\n").is_err());
     }
 
     #[test]

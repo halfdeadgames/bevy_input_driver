@@ -32,7 +32,8 @@ The suite starts your game with these flags. The driver plugin already handles a
 - `--drive-off-screen` or `--drive-on-screen` hides or shows the window.
 - `--drive-report <file>` makes the game write a JSON report when the run ends. The suite needs it to know how the script ended.
 - `--drive-screenshot-dir <folder>` makes the game write relative screenshot paths under that folder.
-- `--drive-port <port>` is added by the launcher, which picks a free port. The suite does not use it.
+- The suite runs every game with `--drive-port off`, so it needs no free port and runs scripts side by side without port clashes.
+- `--drive-window-size <width>x<height>` is added when `size` is set in `suite.toml`.
 
 Your game must build with the driver plugin turned on, as in the example above. A game that is built without it ignores the flags, writes no report, and shows up as a crash.
 
@@ -97,10 +98,11 @@ pixel_threshold = 2           # a channel differing by at most this (0-255) coun
 | `timeout_seconds` | `60` | Whole seconds, at least 1. |
 | `screenshot_tolerance` | `0.002` | A fraction from 0 to 1. `0.002` is 0.2% of the pixels. |
 | `pixel_threshold` | `2` | 0 to 255. A pixel differs when any of its four channels differs by more than this. |
+| `size` | the game's own | `[width, height]`, two whole numbers from 1 to 8192, such as `[1280, 720]`. The game window gets that logical size and a scale factor of 1, so screenshots are exactly that many pixels. |
 | `[seeds]` | none | A fixed seed for a script, by script name. |
 
 - A key or table that is not in the list stops the suite with exit code 2. The message is one line with the file, the line number, and the closest known name, such as `tests/drive/suite.toml: line 3: unknown key "timeout" in [defaults]; did you mean "timeout_seconds"?`.
-- `size` under `[defaults]` is not supported yet. The window size is the game's own.
+- `size` that is not two whole numbers from 1 to 8192 stops the suite with exit code 2. The message names the value you wrote.
 - A seed for a script that does not exist stops the suite with exit code 2. Without this check, a typo would silently use the default seed.
 - A seed in the file must fit in a signed 64-bit number (at most 9223372036854775807). TOML cannot hold more.
 

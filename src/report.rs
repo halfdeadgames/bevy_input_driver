@@ -84,16 +84,20 @@ pub(crate) fn screenshot_directory_from_arguments(
     path_after_flag(arguments, SCREENSHOT_DIRECTORY_ARGUMENT, "a folder")
 }
 
-/// The message for every flag of this module that has no value, report flag first. The startup
-/// system stops the run with these, like a bad `--drive-script`.
+/// The message for every flag of this module that has no value, report flag first, then the
+/// message for an unusable `--drive-window-size`. The startup system stops the run with these,
+/// like a bad `--drive-script`.
 pub(crate) fn flag_value_problems(arguments: impl IntoIterator<Item = String>) -> Vec<String> {
     let arguments: Vec<String> = arguments.into_iter().collect();
     let mut problems = Vec::new();
     if let Err(problem) = report_path_from_arguments(arguments.iter().cloned()) {
         problems.push(problem.to_string());
     }
-    if let Err(problem) = screenshot_directory_from_arguments(arguments) {
+    if let Err(problem) = screenshot_directory_from_arguments(arguments.iter().cloned()) {
         problems.push(problem.to_string());
+    }
+    if let Err(problem) = crate::window_control::window_size_from_arguments(arguments) {
+        problems.push(problem);
     }
     problems
 }
@@ -616,6 +620,14 @@ mod tests {
         let problems =
             flag_value_problems(arguments(&["--drive-report=", "--drive-screenshot-dir"]));
         assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn a_bad_window_size_is_a_startup_problem() {
+        assert!(flag_value_problems(arguments(&["--drive-window-size", "64x48"])).is_empty());
+        let problems = flag_value_problems(arguments(&["--drive-window-size=9000x10"]));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("9000x10"), "{}", problems[0]);
     }
 
     #[test]

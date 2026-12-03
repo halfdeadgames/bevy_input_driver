@@ -44,6 +44,8 @@ pub struct Launch {
     pub(crate) seed: Option<u64>,
     pub(crate) fixed_time_step: Option<Duration>,
     pub(crate) port: u16,
+    pub(crate) remote: bool,
+    pub(crate) window_size: Option<(u32, u32)>,
     pub(crate) startup_timeout: Duration,
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) log_file: Option<PathBuf>,
@@ -60,6 +62,8 @@ impl Launch {
             seed: None,
             fixed_time_step: None,
             port: 0,
+            remote: true,
+            window_size: None,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             working_dir: None,
             log_file: None,
@@ -116,6 +120,22 @@ impl Launch {
         self
     }
 
+    /// Sets the game window's size (`--drive-window-size`), in logical pixels. The game also runs
+    /// with scale factor 1, so screenshots are exactly `width` by `height` pixels on every
+    /// machine. Each side must be from 1 to 8192, or the game reports an error and fails.
+    pub fn window_size(mut self, width: u32, height: u32) -> Self {
+        self.window_size = Some((width, height));
+        self
+    }
+
+    /// Starts the game without its remote-control port (`--drive-port off`). Use it for
+    /// script-only runs with [`GameProcess`]. `Driver::launch` refuses such a launch, because a
+    /// driver talks to the game over that port.
+    pub fn without_remote(mut self) -> Self {
+        self.remote = false;
+        self
+    }
+
     /// How long `Driver::launch` waits for the game's first drawn frame.
     pub fn startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
@@ -137,8 +157,13 @@ impl Launch {
 }
 
 /// The game's command line for this launch, without the program name.
-pub(crate) fn game_arguments(launch: &Launch, port: u16) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = vec!["--drive-port".into(), port.to_string().into()];
+pub(crate) fn game_arguments(launch: &Launch, port: Option<u16>) -> Vec<OsString> {
+    let port_text = port.map_or_else(|| "off".to_owned(), |port| port.to_string());
+    let mut arguments: Vec<OsString> = vec!["--drive-port".into(), port_text.into()];
+    if let Some((width, height)) = launch.window_size {
+        arguments.push("--drive-window-size".into());
+        arguments.push(format!("{width}x{height}").into());
+    }
     if let Some(seed) = launch.seed {
         arguments.push("--seed".into());
         arguments.push(seed.to_string().into());
@@ -237,7 +262,7 @@ impl Drop for TempFolder {
 #[derive(Debug)]
 pub struct GameProcess {
     child: Child,
-    port: u16,
+    port: Option<u16>,
     log_path: PathBuf,
     exit_code: Option<GameExit>,
     folder: TempFolder,
@@ -252,15 +277,17 @@ impl GameProcess {
     /// Returns [`DriverError::Launch`] when no free port is found, the temp folder or log file
     /// cannot be created, or the program cannot be started.
     pub fn spawn(launch: &Launch) -> Result<Self, DriverError> {
-        let port = if launch.port == 0 {
-            pick_free_port()?
+        let port = if !launch.remote {
+            None
+        } else if launch.port == 0 {
+            Some(pick_free_port()?)
         } else {
-            launch.port
+            Some(launch.port)
         };
         Self::spawn_on_port(launch, port)
     }
 
-    pub(crate) fn spawn_on_port(launch: &Launch, port: u16) -> Result<Self, DriverError> {
+    pub(crate) fn spawn_on_port(launch: &Launch, port: Option<u16>) -> Result<Self, DriverError> {
         let folder = TempFolder::create()?;
         let log_path = launch
             .log_file
@@ -331,9 +358,10 @@ impl GameProcess {
         self.child.id()
     }
 
-    /// The port the game was told to listen on.
+    /// The port the game was told to listen on, or `None` for a launch made
+    /// [`without_remote`](Launch::without_remote).
     #[must_use]
-    pub fn port(&self) -> u16 {
+    pub fn port(&self) -> Option<u16> {
         self.port
     }
 
@@ -463,7 +491,7 @@ mod tests {
             .onscreen()
             .arg("--extra")
             .args(["a", "b"]);
-        let arguments: Vec<String> = game_arguments(&launch, 4000)
+        let arguments: Vec<String> = game_arguments(&launch, Some(4000))
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
@@ -484,8 +512,32 @@ mod tests {
 
     #[test]
     fn the_default_launch_is_off_screen_without_a_seed() {
-        let arguments = game_arguments(&Launch::binary("game"), 5);
+        let arguments = game_arguments(&Launch::binary("game"), Some(5));
         assert_eq!(arguments, ["--drive-port", "5", "--drive-off-screen"]);
+    }
+
+    #[test]
+    fn a_window_size_becomes_one_width_by_height_flag() {
+        let launch = Launch::binary("game").window_size(1280, 720);
+        let arguments = game_arguments(&launch, Some(5));
+        assert_eq!(
+            arguments,
+            [
+                "--drive-port",
+                "5",
+                "--drive-window-size",
+                "1280x720",
+                "--drive-off-screen"
+            ]
+        );
+    }
+
+    #[test]
+    fn without_remote_turns_the_port_off() {
+        let launch = Launch::binary("game").without_remote();
+        assert!(!launch.remote);
+        let arguments = game_arguments(&launch, None);
+        assert_eq!(arguments, ["--drive-port", "off", "--drive-off-screen"]);
     }
 
     #[test]

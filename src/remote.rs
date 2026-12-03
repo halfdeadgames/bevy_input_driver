@@ -19,7 +19,7 @@ use crate::{
     checks::DriverChecks,
     commands::{DriverCommand, parse_marked_command_value},
     discovery::{Described, DescribedMarker, list_method},
-    plugin::DriverIdle,
+    plugin::{DriverIdle, DriverWithoutRemote},
     real_input::RealInputBlocking,
     status::DriverStatus,
     steps::{DriverQueue, SourcedCommand},
@@ -200,8 +200,9 @@ fn drain_pending_remote_methods(world: &mut World) {
 // Startup runs after every plugin is built, so a game-added `RemotePlugin` exists by now.
 fn drain_pending_methods_at_startup(world: &mut World) {
     drain_pending_remote_methods(world);
-    // An idle driver serves nothing by design, so unserved methods are not a problem to report.
-    if world.contains_resource::<DriverIdle>() {
+    // An idle driver, or a run with `--drive-port off`, serves nothing by design, so unserved
+    // methods are not a problem to report.
+    if world.contains_resource::<DriverIdle>() || world.contains_resource::<DriverWithoutRemote>() {
         return;
     }
     let Some(pending) = world.get_resource::<PendingRemoteMethods>() else {

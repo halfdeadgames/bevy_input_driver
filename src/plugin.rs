@@ -17,13 +17,14 @@ use crate::{
     real_input::{DriverRealInputPlugin, place_window_off_screen_for_scripts},
     remote::{DriverRemotePlugin, add_driver_methods_to_game_remote},
     render_readiness::DriverRenderReadinessPlugin,
-    script_file::{load_script_file, log_driver_startup, script_path_from_arguments},
+    script_file::{load_script_file, log_driver_startup_with_remote, script_path_from_arguments},
     seed::{DriverSeedPlugin, seed_from_arguments},
     state_handlers::DriverStateHandlersPlugin,
     status::DriverStatus,
     steps::DriverQueue,
     targets::DriverTargetsPlugin,
     time_control::DriverTimeControlPlugin,
+    window_control::{apply_window_size_from_arguments, warn_window_size_flag_when_idle},
 };
 
 const PORT_ARGUMENT: &str = "--drive-port";
@@ -56,6 +57,9 @@ impl fmt::Display for PortArgumentError {
 
 impl std::error::Error for PortArgumentError {}
 
+/// The `--drive-port` value that turns the remote-control port off.
+const PORT_OFF_VALUE: &str = "off";
+
 fn parse_port_value(value: &str) -> Result<u16, PortArgumentError> {
     match value.parse::<u16>() {
         Ok(0) | Err(_) => Err(PortArgumentError::InvalidValue(value.to_owned())),
@@ -63,30 +67,47 @@ fn parse_port_value(value: &str) -> Result<u16, PortArgumentError> {
     }
 }
 
-/// Finds the port in process arguments, as `--drive-port <port>` or `--drive-port=<port>`. The
-/// first argument is the program name and is ignored by callers. The last occurrence wins, so an
-/// earlier bad value is ignored when a later flag is good.
-///
-/// # Errors
-///
-/// Returns [`PortArgumentError`] when the last flag has no value or the value is not a port from
-/// 1 to 65535.
-pub fn port_from_arguments(
+/// The value of the last `--drive-port` flag, as text. `Err` when the last flag has no value.
+fn last_port_value(
     arguments: impl IntoIterator<Item = String>,
-) -> Result<Option<u16>, PortArgumentError> {
+) -> Result<Option<String>, PortArgumentError> {
     let mut arguments = arguments.into_iter();
     let mut last = Ok(None);
     while let Some(argument) = arguments.next() {
         if argument == PORT_ARGUMENT {
-            last = match arguments.next() {
-                Some(value) => parse_port_value(&value).map(Some),
-                None => Err(PortArgumentError::MissingValue),
-            };
+            last = arguments
+                .next()
+                .map(Some)
+                .ok_or(PortArgumentError::MissingValue);
         } else if let Some(value) = argument.strip_prefix("--drive-port=") {
-            last = parse_port_value(value).map(Some);
+            last = Ok(Some(value.to_owned()));
         }
     }
     last
+}
+
+/// Whether the last `--drive-port` flag says `off`: no remote-control port at all.
+fn remote_turned_off(arguments: impl IntoIterator<Item = String>) -> bool {
+    matches!(last_port_value(arguments), Ok(Some(value)) if value == PORT_OFF_VALUE)
+}
+
+/// Finds the port in process arguments, as `--drive-port <port>` or `--drive-port=<port>`. The
+/// first argument is the program name and is ignored by callers. The last occurrence wins, so an
+/// earlier bad value is ignored when a later flag is good. The value `off` (no remote port) gives
+/// `Ok(None)`, as when the flag is absent.
+///
+/// # Errors
+///
+/// Returns [`PortArgumentError`] when the last flag has no value or the value is not a port from
+/// 1 to 65535 or `off`.
+pub fn port_from_arguments(
+    arguments: impl IntoIterator<Item = String>,
+) -> Result<Option<u16>, PortArgumentError> {
+    match last_port_value(arguments)? {
+        None => Ok(None),
+        Some(value) if value == PORT_OFF_VALUE => Ok(None),
+        Some(value) => parse_port_value(&value).map(Some),
+    }
 }
 
 /// Settings the startup systems read. Inserted only when the driver is active.
@@ -108,6 +129,11 @@ pub struct DriverSettings {
 #[derive(Resource, Debug)]
 pub(crate) struct DriverIdle;
 
+/// Present when the run has no remote-control port (`--drive-port off`): the driver still runs
+/// its script, but serves no `drive/*` methods.
+#[derive(Resource, Debug)]
+pub(crate) struct DriverWithoutRemote;
+
 /// A `--drive-port` problem found while building the plugin, reported once the status exists.
 #[derive(Resource, Debug)]
 struct PortArgumentProblem(String);
@@ -116,6 +142,8 @@ struct PortArgumentProblem(String);
 #[derive(Debug, PartialEq, Eq)]
 struct Activation {
     active: bool,
+    /// False for `--drive-port off`: no `RemotePlugin` is added and no methods are served.
+    remote: bool,
     port_requested: bool,
     port: u16,
     port_problem: Option<String>,
@@ -188,7 +216,9 @@ impl InputDriverPlugin {
     fn activation(&self, arguments: &[String]) -> Activation {
         let script = script_path_from_arguments(arguments.iter().cloned());
         let port = port_from_arguments(arguments.iter().cloned());
-        let port_requested = !matches!(port, Ok(None)) || self.port.is_some();
+        let remote = !remote_turned_off(arguments.iter().cloned());
+        // `off` beats the plugin's port, so a port alone never activates a run that said off.
+        let port_requested = remote && (!matches!(port, Ok(None)) || self.port.is_some());
         let active = !matches!(script, Ok(None)) || self.script_path.is_some() || port_requested;
         let resolved_port = match port {
             Ok(Some(flag_port)) => flag_port,
@@ -196,6 +226,7 @@ impl InputDriverPlugin {
         };
         Activation {
             active,
+            remote,
             port_requested,
             port: resolved_port,
             port_problem: port.err().map(|problem| problem.to_string()),
@@ -224,8 +255,10 @@ impl Plugin for InputDriverPlugin {
     // the operating system window, so it never shows on screen first.
     fn finish(&self, app: &mut App) {
         if app.world().contains_resource::<DriverIdle>() {
+            warn_window_size_flag_when_idle();
             return;
         }
+        apply_window_size_from_arguments(app.world_mut());
         place_window_off_screen_for_scripts(
             app.world_mut(),
             self.off_screen_for_scripts,
@@ -262,7 +295,7 @@ impl InputDriverPlugin {
         // A game that added its own `RemotePlugin` first keeps it, and its HTTP port.
         let reuse_game_remote = app.is_plugin_added::<RemotePlugin>();
         app.insert_resource(DriverSettings {
-            port: (!reuse_game_remote).then_some(activation.port),
+            port: (activation.remote && !reuse_game_remote).then_some(activation.port),
             script_path: self.script_path.clone(),
             update_window_cursor_position: self.update_window_cursor_position,
             off_screen_for_scripts: self.off_screen_for_scripts,
@@ -276,9 +309,14 @@ impl InputDriverPlugin {
             DriverTimeControlPlugin,
             DriverRenderReadinessPlugin,
         ))
-        .add_systems(Startup, (load_script_file, log_driver_startup).chain());
+        .add_systems(
+            Startup,
+            (load_script_file, log_driver_startup_with_remote).chain(),
+        );
 
-        if reuse_game_remote {
+        if !activation.remote {
+            app.insert_resource(DriverWithoutRemote);
+        } else if reuse_game_remote {
             add_driver_methods_to_game_remote(app);
             if activation.port_requested {
                 warn!(
@@ -440,6 +478,69 @@ mod tests {
                 .port_problem
                 .is_some_and(|message| message.contains("abc"))
         );
+    }
+
+    #[test]
+    fn port_off_is_read_in_both_forms_and_is_not_a_port() {
+        assert_eq!(
+            port_from_arguments(arguments(&["--drive-port", "off"])),
+            Ok(None)
+        );
+        assert_eq!(
+            port_from_arguments(arguments(&["--drive-port=off"])),
+            Ok(None)
+        );
+        assert!(remote_turned_off(arguments(&["--drive-port=off"])));
+        assert!(!remote_turned_off(arguments(&[
+            "--drive-port=off",
+            "--drive-port=9"
+        ])));
+        assert!(!remote_turned_off(arguments(&["--other"])));
+    }
+
+    #[test]
+    fn port_off_alone_stays_idle_and_with_a_script_runs_without_the_remote() {
+        let plugin = InputDriverPlugin {
+            port: Some(7000),
+            ..InputDriverPlugin::default()
+        };
+        let alone = plugin.activation(&arguments(&["--drive-port", "off"]));
+        assert!(!alone.active);
+        assert!(!alone.remote);
+
+        let with_script = plugin.activation(&arguments(&[
+            "--drive-port=off",
+            "--drive-script",
+            "a.drive",
+        ]));
+        assert!(with_script.active);
+        assert!(!with_script.remote);
+        assert!(with_script.port_problem.is_none());
+    }
+
+    #[test]
+    fn a_script_run_with_port_off_adds_no_remote_plugin() {
+        let mut app = App::new();
+        InputDriverPlugin::default().build_with_arguments(
+            &mut app,
+            &arguments(&["--drive-port", "off", "--drive-script", "a.drive"]),
+        );
+        assert!(!app.is_plugin_added::<RemotePlugin>());
+        assert!(!app.is_plugin_added::<bevy::remote::http::RemoteHttpPlugin>());
+        assert!(app.world().contains_resource::<DriverWithoutRemote>());
+        assert!(!app.world().contains_resource::<DriverIdle>());
+        assert_eq!(app.world().resource::<DriverSettings>().port, None);
+    }
+
+    #[test]
+    fn port_off_keeps_a_game_remote_plugin_free_of_driver_methods() {
+        let mut app = App::new();
+        app.add_plugins(RemotePlugin::default());
+        InputDriverPlugin::default().build_with_arguments(
+            &mut app,
+            &arguments(&["--drive-port=off", "--drive-script", "a.drive"]),
+        );
+        assert!(remote_names(&app).is_empty());
     }
 
     #[test]
