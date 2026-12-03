@@ -28,6 +28,7 @@ use crate::{
     discovery::{Described, DescribedMarker, EntryDetails, ListedName, listed_names},
     entity_names::{EntityNameError, resolve_entity_names},
     reflect_read::{register_reflect_checks, short_type_name},
+    report::{RunEnd, write_run_report},
     status::DriverStatus,
     steps::{CheckEvaluation, DriverQueue},
     text_script::{closest, did_you_mean},
@@ -380,7 +381,10 @@ pub fn queue_quit(commands: &mut Commands) {
             file_name.as_deref(),
             status.first_failed_script_line,
         ));
+        let passed = exit.is_success();
         world.resource_mut::<Messages<AppExit>>().write(exit);
+        // After the quit wait, so every screenshot that finished is listed.
+        write_run_report(world, &RunEnd::Quit { passed });
     });
 }
 

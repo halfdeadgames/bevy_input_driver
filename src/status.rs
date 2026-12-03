@@ -20,6 +20,7 @@ use crate::{
     console,
     remote_call::{RemoteCallError, failure_message},
     render_readiness::{FailedPipeline, RenderReadiness},
+    report::RunCounts,
     steps::{CommandOrigin, DriverQueue},
 };
 
@@ -247,6 +248,10 @@ pub struct DriverStatus {
     /// The script line of the first command that failed, for the final console verdict.
     #[serde(skip)]
     pub(crate) first_failed_script_line: Option<usize>,
+    /// Every result ever pushed, counted at push time because `results` keeps only the latest
+    /// 200. Read by the run report.
+    #[serde(skip)]
+    pub(crate) run_counts: RunCounts,
 }
 
 /// How one command ended.
@@ -689,7 +694,7 @@ impl DriverStatus {
         {
             console::print_line(&console::detail_line(message));
         }
-        self.results.push(CommandResult {
+        let result = CommandResult {
             id: origin.id,
             source: origin.source.clone(),
             line: origin.line,
@@ -697,7 +702,9 @@ impl DriverStatus {
             outcome,
             message,
             value,
-        });
+        };
+        self.run_counts.note_result(&result);
+        self.results.push(result);
         let excess = self.results.len().saturating_sub(MAXIMUM_RECORDED_RESULTS);
         self.results.drain(..excess);
     }

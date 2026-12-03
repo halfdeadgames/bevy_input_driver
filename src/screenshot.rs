@@ -9,7 +9,10 @@ use bevy::{
     window::PrimaryWindow,
 };
 
-use crate::status::{DriverStatus, ScreenshotRegion};
+use crate::{
+    report::RunReport,
+    status::{DriverStatus, ScreenshotRegion},
+};
 
 /// Why a captured screenshot could not be written.
 #[derive(Debug)]
@@ -221,7 +224,9 @@ pub fn screenshot_result_value(
 /// Queues a primary window capture and records it as pending.
 ///
 /// When the capture arrives, the image is saved to `path` (the format follows the file
-/// extension, so use `.png`) and [`DriverStatus`] is updated with the result. With a `crop`, only
+/// extension, so use `.png`) and [`DriverStatus`] is updated with the result. When the process was
+/// started with `--drive-screenshot-dir <dir>`, a relative `path` is saved under `<dir>`; the
+/// status still names the path as given. With a `crop`, only
 /// that part of the window is saved, and [`DriverStatus::screenshot_regions`] records what was
 /// kept; a region with nothing inside the window, or a capture whose size no longer matches the
 /// window as it was when this was called, records an error and writes no file.
@@ -239,9 +244,12 @@ pub fn request_screenshot(
         status.note_screenshot_failed(&path, "window is minimized, skipped");
         return;
     }
+    let line = status.active_origin().and_then(|origin| origin.line);
     status.pending_screenshots.push(path.clone());
     // A world command, so the window's size is read at the moment the capture is queued.
     commands.queue(move |world: &mut World| {
+        world.init_resource::<RunReport>();
+        let file = world.resource::<RunReport>().screenshot_file(&path);
         let crop_in_window = match crop {
             None => None,
             Some(crop) => match WindowSnapshot::of_primary_window(world) {
@@ -255,13 +263,21 @@ pub fn request_screenshot(
             },
         };
         world.spawn(Screenshot::primary_window()).observe(
-            move |captured: On<ScreenshotCaptured>, mut status: ResMut<DriverStatus>| {
-                match save_captured(&captured.image, Path::new(&path), crop_in_window.as_ref()) {
-                    Ok(None) => status.note_screenshot_saved(&path),
-                    Ok(Some(saved)) => status.note_region_screenshot_saved(ScreenshotRegion {
-                        path: path.clone(),
-                        ..saved
-                    }),
+            move |captured: On<ScreenshotCaptured>,
+                  mut status: ResMut<DriverStatus>,
+                  mut report: ResMut<RunReport>| {
+                match save_captured(&captured.image, &file, crop_in_window.as_ref()) {
+                    Ok(None) => {
+                        status.note_screenshot_saved(&path);
+                        report.note_screenshot_written(&path, &file, line);
+                    }
+                    Ok(Some(saved)) => {
+                        status.note_region_screenshot_saved(ScreenshotRegion {
+                            path: path.clone(),
+                            ..saved
+                        });
+                        report.note_screenshot_written(&path, &file, line);
+                    }
                     Err(problem) => status.note_screenshot_failed(&path, &problem.to_string()),
                 }
             },

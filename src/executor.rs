@@ -24,6 +24,7 @@ use crate::{
     real_input::RealInputBlocking,
     remote_call::queue_remote_call,
     render_readiness::RenderReadiness,
+    report::{RunEnd, RunReport, queue_run_report},
     screenshot::{ScreenshotCrop, request_screenshot, screenshot_result_value},
     script_file::GAME_EXITED_EARLY_EXIT_CODE,
     seed::queue_set_seed,
@@ -42,6 +43,7 @@ impl Plugin for DriverExecutorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DriverQueue>()
             .init_resource::<DriverStatus>()
+            .init_resource::<RunReport>()
             .add_systems(
                 PreUpdate,
                 (refresh_window_status, execute_driver_steps)
@@ -93,12 +95,25 @@ pub fn report_game_exit_before_script_end(
     let line = running
         .and_then(|origin| origin.line)
         .or_else(|| queue.next_script_command().and_then(|origin| origin.line));
+    let text = running.map(|origin| origin.text.clone()).or_else(|| {
+        queue
+            .next_script_command()
+            .map(|origin| origin.text.clone())
+    });
     let file_name = status.script_loaded.as_deref().map(console::file_name);
     console::print_line(&console::game_exited_verdict(file_name.as_deref(), line));
     status.record_error(format!(
         "{message} (exiting with code {GAME_EXITED_EARLY_EXIT_CODE})"
     ));
     status.driver_exit_written = true;
+    queue_run_report(
+        &mut commands,
+        RunEnd::ExitedEarly {
+            line,
+            text,
+            message,
+        },
+    );
     // A system cannot read and write `AppExit` at once; the command runs at the end of `Last`,
     // before the app checks for an exit.
     commands.write_message(AppExit::from_code(GAME_EXITED_EARLY_EXIT_CODE));

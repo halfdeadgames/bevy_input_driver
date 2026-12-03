@@ -83,6 +83,7 @@ mod reflect_read;
 pub mod remote;
 pub mod remote_call;
 pub mod render_readiness;
+mod report;
 pub mod screenshot;
 pub mod script_file;
 pub mod seed;

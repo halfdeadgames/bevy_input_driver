@@ -14,6 +14,7 @@ use crate::{
     console,
     plugin::DriverSettings,
     real_input::RealInputBlocking,
+    report::{RunEnd, flag_value_problems, queue_run_report},
     status::DriverStatus,
     steps::{DriverQueue, SourcedCommand},
     targets::DriverTargets,
@@ -136,6 +137,18 @@ impl fmt::Display for ScriptFileError {
 }
 
 impl std::error::Error for ScriptFileError {}
+
+impl ScriptFileError {
+    /// The script line the problem is on, when it has one.
+    fn line(&self) -> Option<usize> {
+        match self {
+            Self::MissingPathArgument | Self::Read { .. } => None,
+            Self::Line { line, .. }
+            | Self::TextLine { line, .. }
+            | Self::UnknownName { line, .. } => Some(*line),
+        }
+    }
+}
 
 /// Finds the script path in process arguments, as `--drive-script <path>` or
 /// `--drive-script=<path>`. The older spelling `--input-script` still works in both forms. The
@@ -330,7 +343,12 @@ fn unknown_name_errors(
 /// not end with `quit` gets one, so the run ends after its last command. On any error nothing is
 /// queued, every error is recorded in [`DriverStatus::errors`], and the app exits with
 /// [`SCRIPT_NOT_RUN_EXIT_CODE`]. A check or target name that nothing is registered under is such
-/// an error. A loaded script also starts blocking real input.
+/// an error. A loaded script also starts blocking real input. When the run does not start, the
+/// `--drive-report` file is written with the verdict `not_run`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a Bevy system takes one parameter per resource it reads"
+)]
 pub fn load_script_file(
     settings: Res<DriverSettings>,
     mut queue: ResMut<DriverQueue>,
@@ -339,11 +357,29 @@ pub fn load_script_file(
     mut exits: MessageWriter<AppExit>,
     checks: Res<DriverChecks>,
     targets: Res<DriverTargets>,
+    mut ecs: Commands,
 ) {
+    let flag_problems = flag_value_problems(std::env::args().skip(1));
+    if !flag_problems.is_empty() {
+        let path = script_path_from_arguments(std::env::args().skip(1))
+            .ok()
+            .flatten()
+            .or_else(|| settings.script_path.clone());
+        fail_script_run(
+            &flag_problems,
+            None,
+            path.as_deref(),
+            &mut status,
+            &mut exits,
+            &mut ecs,
+        );
+        return;
+    }
     let from_arguments = match script_path_from_arguments(std::env::args().skip(1)) {
         Ok(path) => path,
         Err(problem) => {
-            fail_script_run(&[problem], None, &mut status, &mut exits);
+            let messages = [problem.to_string()];
+            fail_script_run(&messages, None, None, &mut status, &mut exits, &mut ecs);
             return;
         }
     };
@@ -353,13 +389,29 @@ pub fn load_script_file(
     let commands = match load_script_commands(&path) {
         Ok(commands) => commands,
         Err(problem) => {
-            fail_script_run(&[problem], Some(&path), &mut status, &mut exits);
+            let messages = [problem.to_string()];
+            fail_script_run(
+                &messages,
+                problem.line(),
+                Some(&path),
+                &mut status,
+                &mut exits,
+                &mut ecs,
+            );
             return;
         }
     };
     let problems = unknown_name_errors(&path, &commands, &checks, &targets);
     if !problems.is_empty() {
-        fail_script_run(&problems, Some(&path), &mut status, &mut exits);
+        let messages: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        fail_script_run(
+            &messages,
+            problems[0].line(),
+            Some(&path),
+            &mut status,
+            &mut exits,
+            &mut ecs,
+        );
         return;
     }
     let source = path.display().to_string();
@@ -372,14 +424,29 @@ pub fn load_script_file(
     status.script_loaded = Some(source);
 }
 
+/// Ends the run before any command: prints and records every problem message, writes the
+/// `not_run` report (naming `first_line`, the script line of the first problem, when it has one),
+/// and exits with [`SCRIPT_NOT_RUN_EXIT_CODE`].
 fn fail_script_run(
-    problems: &[ScriptFileError],
+    problems: &[String],
+    first_line: Option<usize>,
     path: Option<&Path>,
     status: &mut DriverStatus,
     exits: &mut MessageWriter<AppExit>,
+    commands: &mut Commands,
 ) {
     for problem in problems {
-        console::print_line(&console::problem_line(&problem.to_string()));
+        console::print_line(&console::problem_line(problem));
+    }
+    if let Some(first) = problems.first() {
+        queue_run_report(
+            commands,
+            RunEnd::NotRun {
+                script: path.map(|path| path.display().to_string()),
+                line: first_line,
+                message: first.clone(),
+            },
+        );
     }
     let file_name = path.map(|path| console::file_name(&path.display().to_string()));
     console::print_line(&console::not_run_verdict(file_name.as_deref()));

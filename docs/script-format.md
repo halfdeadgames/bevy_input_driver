@@ -497,6 +497,38 @@ script a.drive line 8: unknown check "button_is_gren"; did you mean "button_is_g
 script a.drive line 9: unknown target "no_such_target"; registered targets: entity_center, name
 ```
 
+### Run report
+
+`--drive-report <file>` (or `--drive-report=<file>`) makes the driver write one JSON file when the run ends, so a test runner can read it instead of the console output. Folders above the file are created. The file is pretty-printed.
+
+```json
+{"version": 1,
+ "script": "tests/drive/02_inventory.drive",
+ "verdict": "fail",
+ "exit_code": 1,
+ "seed": 42,
+ "failure": {"line": 5, "text": "expect player_health == 80", "message": "expected 80, got 100"},
+ "counts": {"commands": 12, "passed": 11, "failed": 1, "skipped": 0, "checks": 4, "screenshots": 2},
+ "screenshots": [{"path": "open.png", "file": "tests/drive/out/02_inventory/open.png", "line": 7}],
+ "duration_seconds": 2.4}
+```
+
+| Verdict | Exit code | When |
+| --- | --- | --- |
+| `pass` | 0 | A `quit` ran and nothing failed. |
+| `fail` | 1 | A `quit` ran and a command, check, target, or screenshot failed. |
+| `not_run` | 2 | The script could not be used. |
+| `exited_early` | 3 | The game exited before the script reached its `quit`. |
+
+- A `quit` waits for pending screenshots first, so the report lists every screenshot that was saved. A panic writes no report, so a missing file means the game crashed. If the report cannot be written, the driver prints the reason to stderr and the exit code does not change.
+- `version` is the report format version, currently 1. `script` is the `--drive-script` path as given, or null when there is no script (a live run over BRP that ends with `quit`). `seed` is the seed in effect (`--seed`, the plugin field, or `set_seed`), or null. `exit_code` is the code the driver sets. For `exited_early` it is 3 even when the game's own error code wins, as described under exit codes above.
+- `failure` is null on `pass`. On `fail` it is the first command that failed: its script `line` (null for a live command), its `text`, and its `message`. When no command failed but the run still failed, such as a screenshot that could not be saved, `line` and `text` are null and `message` is the first recorded error. Only when there is neither is it the first skipped command. On `not_run` it is the load problem: `line` is the script line when the problem has one, `text` is null, and `message` is the problem. On `exited_early` it is the script line that was running or next, with its `text` and a `message`.
+- `counts.commands` is the number of commands with a recorded result. The `quit` that ends the run is not counted, because the run exits before its result is recorded. `passed` counts commands that ended `ok`. `failed` counts commands that failed. `skipped` counts commands dropped before they ran: after a failure that stops the script, or by `drive/clear`, which marks every pending command skipped (so a live run that clears its queue reports them here). `passed` plus `failed` plus `skipped` is `commands`. `checks` counts `expect` commands, including `always expect`; `wait_until` is not counted. `screenshots` counts files written.
+- `screenshots` has one entry for each file written, in order. `path` is the path as given, `file` is where it was written, and `line` is the script line, or null for a live screenshot.
+- `duration_seconds` is wall-clock time from when the driver plugin was built (app start) to when the report is written.
+
+`--drive-screenshot-dir <dir>` (or `--drive-screenshot-dir=<dir>`) saves every screenshot with a relative path under `<dir>`, and creates the folders. A screenshot named `open.png` goes to `<dir>/open.png`. An absolute path is not changed. The `value.path` in a screenshot command's result, and the paths in `drive/status`, stay as given.
+
 ## 8. Worked example
 
 Caller task S1, menu flow regression test, with `Name`-based targets (G2) and a state check. The `state` check and `Playing` value are game-registered.

@@ -439,6 +439,21 @@ cargo run -- --drive-script tests/smoke.jsonl
 
 `--drive-script` overrides `InputDriverPlugin::script_path`. The older spellings `--input-script` and `--on-screen` still work.
 
+### Report and screenshot flags
+
+Two more flags help a test runner that reads only exit codes and files:
+
+```text
+my_game --drive-script tests/inventory.drive --seed 42 --drive-off-screen \
+        --drive-screenshot-dir tests/out/inventory \
+        --drive-report tests/out/inventory/report.json
+```
+
+- `--drive-screenshot-dir <dir>` (or `--drive-screenshot-dir=<dir>`) saves every screenshot with a relative path under `<dir>` and creates any missing folders. An absolute path is not changed. The `path` in the command's result stays the path as given. Screenshots requested over BRP use the flag too.
+- `--drive-report <file>` (or `--drive-report=<file>`) writes a JSON report when the run ends: after a `quit` (exit code 0 or 1), when the script could not run (exit code 2), and when the game exited early (exit code 3). A panic writes nothing. If the report cannot be written, the driver prints the reason to stderr and the exit code stays the same.
+
+A flag with no value (for example `--drive-report` as the last argument, or `--drive-report=`) stops the run at startup like a bad `--drive-script` does. An argument that starts with `--` right after the flag also counts as no value, so `--drive-report --seed 42` stops at startup. The driver prints a message that names the flag, records it in `drive/status` under `errors`, and exits with code 2 before any command runs. If `--drive-report` has a valid value, the `not_run` report is still written. This applies to an active driver, with or without a script. The report fields are described in the "Run report" section of [docs/script-format.md](docs/script-format.md).
+
 ### Exit codes
 
 A launch script run ends with one of these codes:
