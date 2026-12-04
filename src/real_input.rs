@@ -701,7 +701,10 @@ mod tests {
                 .position(|existing| *existing == label)
         };
         // Built after the other plugin's schedule, the stash lands first after `Last`.
-        assert_eq!(position(&app, stash), position(&app, later).map(|at| at - 1));
+        assert_eq!(
+            position(&app, stash),
+            position(&app, later).map(|at| at - 1)
+        );
 
         app.finish();
         app.cleanup();
@@ -709,7 +712,11 @@ mod tests {
         assert_eq!(order.labels.last(), Some(&stash));
         assert_eq!(order.labels.first(), Some(&restore));
         for label in [stash, restore] {
-            let count = order.labels.iter().filter(|existing| **existing == label).count();
+            let count = order
+                .labels
+                .iter()
+                .filter(|existing| **existing == label)
+                .count();
             assert_eq!(count, 1);
         }
     }

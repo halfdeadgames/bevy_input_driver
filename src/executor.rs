@@ -1114,7 +1114,10 @@ mod tests {
         let (mut app, _window) = window_app(focused_window());
         run_command(&mut app, r#"{"command":"file_hover","path":"a.txt"}"#);
         assert_eq!(
-            app.world().resource::<DriverStatus>().hovered_file.as_deref(),
+            app.world()
+                .resource::<DriverStatus>()
+                .hovered_file
+                .as_deref(),
             Some("a.txt")
         );
         run_command(&mut app, r#"{"command":"release_all"}"#);
@@ -1150,10 +1153,7 @@ mod tests {
 
         let messages = written::<Ime>(&app);
         match messages.as_slice() {
-            [
-                Ime::Preedit { value, cursor, .. },
-                Ime::Disabled { .. },
-            ] => {
+            [Ime::Preedit { value, cursor, .. }, Ime::Disabled { .. }] => {
                 assert!(value.is_empty());
                 assert_eq!(*cursor, None);
             }
