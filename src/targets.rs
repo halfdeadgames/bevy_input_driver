@@ -14,10 +14,12 @@ use bevy::{
     a11y::AccessibilityNode,
     picking::hover::Hovered,
     text::TextSpan,
-    ui::{ComputedNode, Display, UiGlobalTransform, widget::Text},
+    ui::{
+        ComputedNode, Display, IsDefaultUiCamera, UiGlobalTransform, UiTargetCamera, widget::Text,
+    },
 };
 use bevy::{
-    camera::RenderTarget,
+    camera::{RenderTarget, visibility::RenderLayers},
     ecs::{
         entity_disabling::Disabled,
         error::BevyError,
@@ -686,8 +688,10 @@ pub(crate) fn register_driver_target<Marker>(
 ///
 /// A bare string such as `"New Game"` in a position slot means
 /// `{"target":"name","name":"New Game"}`. The object form also takes `fraction`, `[fx, fy]` from 0
-/// to 1 measured from a UI node's top-left corner, default `[0.5, 0.5]`. A game that registers its
-/// own target under this name replaces the built-in one, and the replacement is logged.
+/// to 1 measured from a UI node's top-left corner, default `[0.5, 0.5]`. It also takes `camera`,
+/// the `Name` of the camera that projects an entity without a UI node; without it, the driver picks
+/// the camera itself and fails when that is ambiguous. A game that registers its own target under
+/// this name replaces the built-in one, and the replacement is logged.
 pub const NAME_TARGET: &str = "name";
 
 #[derive(Deserialize)]
@@ -696,6 +700,8 @@ struct NameArguments {
     name: String,
     #[serde(default)]
     fraction: Option<[f32; 2]>,
+    #[serde(default)]
+    camera: Option<String>,
 }
 
 fn validate_fraction(fraction: [f32; 2]) -> Result<Vec2, String> {
@@ -1388,43 +1394,285 @@ fn quoted_listed_texts(shown: &[String]) -> String {
     )
 }
 
-fn camera_position(
-    cameras: &Query<(&Camera, &GlobalTransform, &RenderTarget)>,
-    primary_window: Entity,
-    name: &str,
-    world_position: Vec3,
-) -> Result<Vec2, String> {
-    let rendering: Vec<_> = cameras
-        .iter()
-        .filter(|(camera, _, target)| {
-            camera.is_active
-                && match target {
-                    RenderTarget::Window(WindowRef::Primary) => true,
-                    RenderTarget::Window(WindowRef::Entity(window)) => *window == primary_window,
-                    _ => false,
-                }
-        })
-        .collect();
-    match rendering.as_slice() {
-        [] => Err(format!(
-            "{name:?} has no UI node, and no active camera renders to the primary window to \
-             project it"
-        )),
+/// The furthest apart, in logical window pixels, that two cameras' projections of one point can be
+/// and still count as the same point.
+const SAME_POINT_TOLERANCE: f32 = 0.5;
+
+/// What the camera choice reads from each camera, inactive ones included.
+type CameraData = (
+    Entity,
+    &'static Camera,
+    &'static GlobalTransform,
+    &'static RenderTarget,
+    Option<&'static Name>,
+    Option<&'static RenderLayers>,
+);
+
+/// An active camera that renders to the primary window.
+struct WindowCamera<'a> {
+    entity: Entity,
+    camera: &'a Camera,
+    transform: &'a GlobalTransform,
+    name: Option<&'a str>,
+    layers: &'a RenderLayers,
+}
+
+impl WindowCamera<'_> {
+    /// The camera's `Name` in quotes, or its entity when it has none.
+    fn label(&self) -> String {
+        self.name
+            .map_or_else(|| self.entity.to_string(), |name| format!("{name:?}"))
+    }
+
+    /// Where `world_position` is in the window, in logical pixels. `subject` names what is placed.
+    fn project(&self, subject: &str, world_position: Vec3) -> Result<Vec2, String> {
         // `world_to_viewport` is relative to the camera's viewport, so add its origin.
-        [(camera, transform, _)] => camera
-            .world_to_viewport(transform, world_position)
+        self.camera
+            .world_to_viewport(self.transform, world_position)
             .map(|position| {
                 position
-                    + camera
+                    + self
+                        .camera
                         .logical_viewport_rect()
                         .map_or(Vec2::ZERO, |rectangle| rectangle.min)
             })
-            .map_err(|problem| format!("cannot project {name:?} to the window: {problem}")),
-        several => Err(format!(
-            "{name:?} has no UI node, and {} active cameras render to the primary window (only \
-             those are counted), so its screen position is ambiguous",
-            several.len()
-        )),
+            .map_err(|problem| format!("cannot project {subject:?} to the window: {problem}"))
+    }
+}
+
+fn renders_to_primary_window(target: &RenderTarget, primary_window: Entity) -> bool {
+    match target {
+        RenderTarget::Window(WindowRef::Primary) => true,
+        RenderTarget::Window(WindowRef::Entity(window)) => *window == primary_window,
+        _ => false,
+    }
+}
+
+/// Drops each UI-only camera that is drawn above every other camera in `cameras`: an overlay that
+/// shows no world content. A UI-only camera at or below another camera's order stays.
+fn drop_overlay_cameras(cameras: &mut Vec<WindowCamera>, marks: &UiCameraMarks) {
+    let orders: Vec<isize> = cameras
+        .iter()
+        .map(|candidate| candidate.camera.order)
+        .collect();
+    let mut position = 0;
+    cameras.retain(|candidate| {
+        let own_position = position;
+        position += 1;
+        let above_all_others = orders.len() > 1
+            && orders
+                .iter()
+                .enumerate()
+                .all(|(other, order)| other == own_position || *order < candidate.camera.order);
+        !(above_all_others && is_ui_only_camera(marks, candidate.entity))
+    });
+}
+
+/// Which cameras the game uses only for UI: the one marked `IsDefaultUiCamera` and any that a
+/// `UiTargetCamera` names.
+#[cfg(feature = "ui")]
+#[derive(SystemParam)]
+struct UiCameraMarks<'w, 's> {
+    default_cameras: Query<'w, 's, Entity, With<IsDefaultUiCamera>>,
+    targets: Query<'w, 's, &'static UiTargetCamera>,
+}
+#[cfg(not(feature = "ui"))]
+type UiCameraMarks<'w, 's> = ();
+
+#[cfg(feature = "ui")]
+fn is_ui_only_camera(marks: &UiCameraMarks, camera: Entity) -> bool {
+    marks.default_cameras.contains(camera)
+        || marks.targets.iter().any(|target| target.entity() == camera)
+}
+
+#[cfg(not(feature = "ui"))]
+fn is_ui_only_camera(_marks: &UiCameraMarks, _camera: Entity) -> bool {
+    false
+}
+
+/// Where a world entity at `world_position` is in the window, in logical pixels.
+///
+/// With `wanted`, only the active camera with that `Name` that renders to the primary window is
+/// used. Otherwise the cameras are narrowed in this order: those whose render layers meet
+/// `entity_layers` (an error when none do), then those not used only for UI as an overlay (see
+/// [`drop_overlay_cameras`]). Cameras are ordered by `Camera::order`, then by entity. Cameras that
+/// cannot project the point are ignored while another can. When the rest all project the point to
+/// the same place, the first gives it; otherwise the choice is ambiguous and the error says so.
+fn camera_position(
+    lookup: &ScreenLookup,
+    primary_window: Entity,
+    subject: &str,
+    world_position: Vec3,
+    entity_layers: &RenderLayers,
+    wanted: Option<&str>,
+) -> Result<Vec2, String> {
+    let mut rendering: Vec<WindowCamera> = lookup
+        .cameras
+        .iter()
+        .filter(|(_, camera, _, target, _, _)| {
+            camera.is_active && renders_to_primary_window(target, primary_window)
+        })
+        .map(
+            |(entity, camera, transform, _, name, layers)| WindowCamera {
+                entity,
+                camera,
+                transform,
+                name: name.map(Name::as_str),
+                layers: layers.unwrap_or_default(),
+            },
+        )
+        .collect();
+    rendering.sort_by_key(|candidate| (candidate.camera.order, entity_sort_key(candidate.entity)));
+    match wanted {
+        Some(wanted) => {
+            rendering.retain(|candidate| candidate.name == Some(wanted));
+            if rendering.is_empty() {
+                return Err(unusable_camera_message(
+                    lookup,
+                    primary_window,
+                    subject,
+                    wanted,
+                ));
+            }
+        }
+        None => {
+            if rendering.is_empty() {
+                return Err(format!(
+                    "{subject:?} has no UI node, and no active camera renders to the primary \
+                     window to project it"
+                ));
+            }
+            let all_cameras = std::mem::take(&mut rendering);
+            let (drawing, others): (Vec<_>, Vec<_>) = all_cameras
+                .into_iter()
+                .partition(|candidate| candidate.layers.intersects(entity_layers));
+            if drawing.is_empty() {
+                return Err(no_layer_match_message(subject, entity_layers, &others));
+            }
+            rendering = drawing;
+            drop_overlay_cameras(&mut rendering, &lookup.ui_cameras);
+        }
+    }
+    let mut placed = Vec::new();
+    let mut problems = Vec::new();
+    for candidate in &rendering {
+        match candidate.project(subject, world_position) {
+            Ok(point) => placed.push((candidate, point)),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    let points: Vec<Vec2> = placed.iter().map(|(_, point)| *point).collect();
+    match placed.first() {
+        None => Err(problems.join("; ")),
+        Some((_, first)) if all_within_tolerance(&points) => Ok(*first),
+        Some(_) => {
+            let cameras: Vec<&WindowCamera> =
+                placed.iter().map(|(candidate, _)| *candidate).collect();
+            Err(match wanted {
+                Some(wanted) => format!(
+                    "{} active cameras are named {wanted:?}; rename one so camera={wanted:?} \
+                     picks one",
+                    cameras.len()
+                ),
+                None => ambiguous_cameras_message(subject, &cameras),
+            })
+        }
+    }
+}
+
+/// The error for a world entity whose render layers no active window camera draws.
+fn no_layer_match_message(
+    subject: &str,
+    entity_layers: &RenderLayers,
+    cameras: &[WindowCamera],
+) -> String {
+    let advice = match cameras.iter().find_map(|candidate| candidate.name) {
+        Some(camera_name) => format!("pick one with camera={camera_name:?}"),
+        None => "give a camera a Name and pick it with camera=\"...\"".to_owned(),
+    };
+    format!(
+        "{subject:?} has no UI node and is on render layers {entity_layers:?}, but none of the {} \
+         active cameras that render to the primary window draws them; {advice}",
+        cameras.len()
+    )
+}
+
+fn entity_sort_key(entity: Entity) -> (u32, u32) {
+    (entity.index_u32(), entity.generation().to_bits())
+}
+
+fn all_within_tolerance(points: &[Vec2]) -> bool {
+    points.iter().all(|point| {
+        points
+            .iter()
+            .all(|other| point.distance(*other) <= SAME_POINT_TOLERANCE)
+    })
+}
+
+/// The error for a world entity that several cameras project to different places.
+fn ambiguous_cameras_message(subject: &str, cameras: &[&WindowCamera]) -> String {
+    let listed: Vec<String> = cameras.iter().map(|candidate| candidate.label()).collect();
+    let advice = match cameras.iter().find_map(|candidate| candidate.name) {
+        Some(camera_name) => format!("pick one with camera={camera_name:?}"),
+        None => "give a camera a Name and pick it with camera=\"...\"".to_owned(),
+    };
+    format!(
+        "{subject:?} has no UI node, and {} active cameras render to the primary window ({}), so \
+         its screen position is ambiguous; {advice}",
+        cameras.len(),
+        listed.join(", ")
+    )
+}
+
+/// Why `camera=wanted` names no active camera that renders to the primary window.
+fn unusable_camera_message(
+    lookup: &ScreenLookup,
+    primary_window: Entity,
+    subject: &str,
+    wanted: &str,
+) -> String {
+    let mut known_names = BTreeSet::new();
+    let mut named_active = false;
+    let mut named_on_primary_window = false;
+    for (_, camera, _, target, name, _) in &lookup.cameras {
+        let Some(name) = name else { continue };
+        known_names.insert(name.as_str());
+        if name.as_str() == wanted {
+            named_active |= camera.is_active;
+            named_on_primary_window |= renders_to_primary_window(target, primary_window);
+        }
+    }
+    if !known_names.contains(wanted) {
+        let suggestion = closest(wanted, known_names.iter().copied());
+        let hidden = known_names.len().saturating_sub(MAXIMUM_LISTED_MATCHES);
+        let mut listed: Vec<String> = known_names
+            .iter()
+            .take(MAXIMUM_LISTED_MATCHES)
+            .map(|known| format!("{known:?}"))
+            .collect();
+        if hidden > 0 {
+            listed.push(format!("and {hidden} more"));
+        }
+        let listed = if listed.is_empty() {
+            "none".to_owned()
+        } else {
+            listed.join(", ")
+        };
+        return format!(
+            "no camera named {wanted:?}{} (cameras with a Name now: {listed})",
+            did_you_mean(suggestion)
+        );
+    }
+    if named_on_primary_window && !named_active {
+        format!(
+            "camera {wanted:?} is not active, so it cannot place {subject:?}; activate it or \
+             pick another camera"
+        )
+    } else {
+        format!(
+            "camera {wanted:?} does not render to the primary window, so it cannot place \
+             {subject:?}; pick a camera that does"
+        )
     }
 }
 
@@ -1442,12 +1690,16 @@ fn name_target(
         return Err("a Name target needs a non-empty name".into());
     }
     let fraction = arguments.fraction.map(validate_fraction).transpose()?;
+    if arguments.camera.as_deref().is_some_and(str::is_empty) {
+        return Err("a Name target's camera needs a non-empty camera name".into());
+    }
     let entity = entity_named_or_text(&names, targets.as_deref(), &texts, name)?;
     screen.position(
         entity,
         name,
         &format!("the entity named {name:?}"),
         fraction,
+        arguments.camera.as_deref(),
     )
 }
 
@@ -1455,15 +1707,9 @@ fn name_target(
 #[derive(SystemParam)]
 struct ScreenLookup<'w, 's> {
     entities: Query<'w, 's, NamedEntityData, Allow<Disabled>>,
-    cameras: Query<
-        'w,
-        's,
-        (
-            &'static Camera,
-            &'static GlobalTransform,
-            &'static RenderTarget,
-        ),
-    >,
+    cameras: Query<'w, 's, CameraData>,
+    ui_cameras: UiCameraMarks<'w, 's>,
+    entity_layers: Query<'w, 's, Option<&'static RenderLayers>>,
     primary_window: Query<'w, 's, Entity, With<PrimaryWindow>>,
     ui_scale: UiScaleParam<'w>,
 }
@@ -1471,13 +1717,16 @@ struct ScreenLookup<'w, 's> {
 impl ScreenLookup<'_, '_> {
     /// Where `entity` is on screen. `subject` says what was looked up, for messages. A UI node
     /// gives the point at `fraction` (its center by default); anything else is projected through
-    /// the one camera that renders to the primary window.
+    /// a camera that renders to the primary window: `camera` names it, and without it the driver
+    /// chooses (see [`camera_position`]). A UI node refuses `camera`, as a world entity refuses
+    /// `fraction`.
     fn position(
         &self,
         entity: Entity,
         name: &str,
         subject: &str,
         fraction: Option<Vec2>,
+        camera: Option<&str>,
     ) -> Result<Vec2> {
         let (is_disabled, visibility, global_transform, ui) = self
             .entities
@@ -1493,6 +1742,13 @@ impl ScreenLookup<'_, '_> {
         if let Some(position) =
             ui_position(ui, ui_scale_value(&self.ui_scale), fraction_or_center, name)
         {
+            if let Some(camera) = camera {
+                return Err(format!(
+                    "camera only applies to entities without a UI node: {name:?} ({entity}) is a \
+                     UI node, so remove camera={camera:?}"
+                )
+                .into());
+            }
             return Ok(position?);
         }
         if fraction.is_some() {
@@ -1507,11 +1763,18 @@ impl ScreenLookup<'_, '_> {
             .primary_window
             .single()
             .map_err(|_| format!("no single primary window to place {name:?} on"))?;
+        let layers = self
+            .entity_layers
+            .get(entity)
+            .map_err(|_| format!("{subject} ({entity}) disappeared while looking it up"))?
+            .unwrap_or_default();
         Ok(camera_position(
-            &self.cameras,
+            self,
             primary_window,
             name,
             global_transform.translation(),
+            layers,
+            camera,
         )?)
     }
 }
@@ -1546,7 +1809,13 @@ fn ui_text_target(
         return Err("a ui_text target needs non-empty text".into());
     }
     let entity = entity_with_text(&names, &texts, wanted)?;
-    screen.position(entity, wanted, &format!("the UI text {wanted:?}"), None)
+    screen.position(
+        entity,
+        wanted,
+        &format!("the UI text {wanted:?}"),
+        None,
+        None,
+    )
 }
 
 /// Creates [`DriverTargets`] when no target was registered before the plugin was added, and adds
@@ -1581,6 +1850,7 @@ impl Plugin for DriverTargetsPlugin {
 #[cfg(test)]
 mod tests {
     use bevy::{
+        camera::{ComputedCameraValues, RenderTargetInfo},
         input::{
             gestures::{DoubleTapGesture, PanGesture, PinchGesture, RotationGesture},
             keyboard::KeyboardInput,
@@ -2590,10 +2860,271 @@ mod tests {
             .spawn((Name::new("Rock"), GlobalTransform::default()));
         let none = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
         assert!(none.contains("no active camera"), "{none}");
-        app.world_mut().spawn(Camera::default());
-        app.world_mut().spawn(Camera::default());
+        spawn_camera(&mut app, "First", 0.0);
+        spawn_camera(&mut app, "Second", 10.0);
         let several = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
         assert!(several.contains("2 active cameras"), "{several}");
+    }
+
+    /// A 100 by 100 pixel orthographic camera looking at the origin, moved `shift` along x. A point
+    /// at the origin lands at `(50 - shift, 50)` in the window.
+    fn spawn_camera(app: &mut App, name: &str, shift: f32) -> Entity {
+        let camera = Camera {
+            computed: ComputedCameraValues {
+                clip_from_view: bevy::math::proj::orthographic(
+                    -50.0, 50.0, -50.0, 50.0, 0.0, 100.0,
+                ),
+                target_info: Some(RenderTargetInfo {
+                    physical_size: UVec2::new(100, 100),
+                    scale_factor: 1.0,
+                }),
+                ..default()
+            },
+            ..default()
+        };
+        app.world_mut()
+            .spawn((
+                Name::new(name.to_owned()),
+                camera,
+                GlobalTransform::from_xyz(shift, 0.0, 10.0),
+            ))
+            .id()
+    }
+
+    fn spawn_rock(app: &mut App) -> Entity {
+        app.world_mut()
+            .spawn((Name::new("Rock"), GlobalTransform::default()))
+            .id()
+    }
+
+    fn rock_position(app: &mut App, arguments: Value) -> Vec2 {
+        let target = target_named(NAME_TARGET, arguments);
+        resolve_target(app.world_mut(), &target).expect("the rock should be placed")
+    }
+
+    fn assert_near(actual: Vec2, expected: Vec2) {
+        assert!(
+            actual.distance(expected) < 0.01,
+            "{actual} is not near {expected}"
+        );
+    }
+
+    #[test]
+    fn one_camera_places_a_world_entity() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        let position = rock_position(&mut app, serde_json::json!({"name": "Rock"}));
+        assert_eq!(position, Vec2::new(50.0, 50.0));
+    }
+
+    #[test]
+    fn render_layers_pick_the_camera_that_draws_the_entity() {
+        let mut app = name_app();
+        let rock = spawn_rock(&mut app);
+        let world = spawn_camera(&mut app, "WorldCamera", 0.0);
+        let overlay = spawn_camera(&mut app, "OverlayCamera", 10.0);
+        app.world_mut()
+            .entity_mut(world)
+            .insert(RenderLayers::layer(0));
+        app.world_mut()
+            .entity_mut(overlay)
+            .insert(RenderLayers::layer(1));
+        let arguments = serde_json::json!({"name": "Rock"});
+        assert_eq!(
+            rock_position(&mut app, arguments.clone()),
+            Vec2::new(50.0, 50.0)
+        );
+        app.world_mut()
+            .entity_mut(rock)
+            .insert(RenderLayers::layer(1));
+        assert_near(rock_position(&mut app, arguments), Vec2::new(40.0, 50.0));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_camera_used_only_for_ui_is_left_out() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        let overlay = spawn_camera(&mut app, "UiCamera", 10.0);
+        set_camera_order(&mut app, overlay, 1);
+        app.world_mut()
+            .entity_mut(overlay)
+            .insert(IsDefaultUiCamera);
+        let position = rock_position(&mut app, serde_json::json!({"name": "Rock"}));
+        assert_eq!(position, Vec2::new(50.0, 50.0));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_marked_camera_that_is_not_on_top_stays() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        let world = spawn_camera(&mut app, "WorldCamera", 0.0);
+        let minimap = spawn_camera(&mut app, "MinimapCamera", 10.0);
+        app.world_mut().entity_mut(world).insert(IsDefaultUiCamera);
+        set_camera_order(&mut app, minimap, 1);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
+        assert!(
+            problem.ends_with(r#"("WorldCamera", "MinimapCamera"), so its screen position is ambiguous; pick one with camera="WorldCamera""#),
+            "{problem}"
+        );
+    }
+
+    fn set_camera_order(app: &mut App, camera: Entity, order: isize) {
+        app.world_mut()
+            .get_mut::<Camera>(camera)
+            .expect("the camera was just spawned")
+            .order = order;
+    }
+
+    #[test]
+    fn no_camera_drawing_the_entity_layers_is_an_error() {
+        let mut app = name_app();
+        let rock = spawn_rock(&mut app);
+        let world = spawn_camera(&mut app, "WorldCamera", 0.0);
+        app.world_mut()
+            .entity_mut(world)
+            .insert(RenderLayers::layer(0));
+        app.world_mut()
+            .entity_mut(rock)
+            .insert(RenderLayers::layer(3));
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
+        assert!(
+            problem.contains("render layers RenderLayers([3])")
+                && problem.ends_with(r#"pick one with camera="WorldCamera""#),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn a_camera_that_cannot_project_is_ignored_while_another_can() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        app.world_mut()
+            .spawn((Name::new("Broken"), Camera::default()));
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        let position = rock_position(&mut app, serde_json::json!({"name": "Rock"}));
+        assert_eq!(position, Vec2::new(50.0, 50.0));
+    }
+
+    #[test]
+    fn two_cameras_with_the_wanted_name_do_not_suggest_camera_again() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "Twin", 0.0);
+        spawn_camera(&mut app, "Twin", 10.0);
+        let problem = name_failure(
+            &mut app,
+            serde_json::json!({"name": "Rock", "camera": "Twin"}),
+        );
+        assert_eq!(
+            problem,
+            r#"2 active cameras are named "Twin"; rename one so camera="Twin" picks one"#
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_camera_named_by_a_ui_target_is_left_out() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        let overlay = spawn_camera(&mut app, "UiCamera", 10.0);
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        set_camera_order(&mut app, overlay, 1);
+        app.world_mut().spawn(UiTargetCamera(overlay));
+        let position = rock_position(&mut app, serde_json::json!({"name": "Rock"}));
+        assert_eq!(position, Vec2::new(50.0, 50.0));
+    }
+
+    #[test]
+    fn cameras_that_agree_on_the_point_give_the_first() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "First", 0.0);
+        spawn_camera(&mut app, "Second", 0.2);
+        let position = rock_position(&mut app, serde_json::json!({"name": "Rock"}));
+        assert_eq!(position, Vec2::new(50.0, 50.0));
+    }
+
+    #[test]
+    fn cameras_that_disagree_make_the_error_list_them() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        spawn_camera(&mut app, "UiCamera", 10.0);
+        let problem = name_failure(&mut app, serde_json::json!({"name": "Rock"}));
+        assert_eq!(
+            problem,
+            r#""Rock" has no UI node, and 2 active cameras render to the primary window ("WorldCamera", "UiCamera"), so its screen position is ambiguous; pick one with camera="WorldCamera""#
+        );
+    }
+
+    #[test]
+    fn the_camera_argument_picks_the_named_camera() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        spawn_camera(&mut app, "UiCamera", 10.0);
+        let position = rock_position(
+            &mut app,
+            serde_json::json!({"name": "Rock", "camera": "UiCamera"}),
+        );
+        assert_near(position, Vec2::new(40.0, 50.0));
+    }
+
+    #[test]
+    fn a_mistyped_camera_name_gets_a_suggestion() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        spawn_camera(&mut app, "UiCamera", 10.0);
+        let problem = name_failure(
+            &mut app,
+            serde_json::json!({"name": "Rock", "camera": "WorldCmera"}),
+        );
+        assert_eq!(
+            problem,
+            r#"no camera named "WorldCmera"; did you mean "WorldCamera"? (cameras with a Name now: "UiCamera", "WorldCamera")"#
+        );
+    }
+
+    #[test]
+    fn the_camera_argument_refuses_an_inactive_camera() {
+        let mut app = name_app();
+        spawn_rock(&mut app);
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        let hidden = spawn_camera(&mut app, "Spare", 10.0);
+        app.world_mut()
+            .get_mut::<Camera>(hidden)
+            .expect("the camera was just spawned")
+            .is_active = false;
+        let problem = name_failure(
+            &mut app,
+            serde_json::json!({"name": "Rock", "camera": "Spare"}),
+        );
+        assert!(
+            problem.starts_with(r#"camera "Spare" is not active"#),
+            "{problem}"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn the_camera_argument_is_refused_for_a_ui_node() {
+        let mut app = name_app();
+        app.world_mut()
+            .spawn((Name::new("Panel"), laid_out(Vec2::new(10.0, 10.0))));
+        spawn_camera(&mut app, "WorldCamera", 0.0);
+        let problem = name_failure(
+            &mut app,
+            serde_json::json!({"name": "Panel", "camera": "WorldCamera"}),
+        );
+        assert!(
+            problem.starts_with("camera only applies to entities without a UI node"),
+            "{problem}"
+        );
     }
 
     #[cfg(feature = "ui")]

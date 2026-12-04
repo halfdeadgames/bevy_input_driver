@@ -102,9 +102,12 @@ Instead of `to`, `drag` and `touch_drag` can take `by`, an `[dx, dy]` offset in 
 | `[140, 80]` | Pixel position, logical pixels | `{"x":140,"y":80}` for `click`, `mouse_move`, `touch`; `[140,80]` for `from` and `to` |
 | `"Start"` | Entity with `Name` "Start", its center (built-in `name` target) | `"Start"` for an `at`, `from`, or `to` slot; the object form `{"target":"name","name":"Start","fraction":[0.9,0.5]}` adds options (see Settled question 2) |
 | `name(name="Start", fraction=[0.9, 0.5])` | A point inside the UI node named "Start": `fraction` is `[x, y]` from its top-left corner, 0.0 to 1.0, for UI nodes only (the built-in `name` target with options) | `{"target":"name","name":"Start","fraction":[0.9,0.5]}` |
+| `name(name="Player", camera="WorldCamera")` | A world entity (no UI node) projected through the camera with `Name` "WorldCamera"; the built-in `name` target with options | `{"target":"name","name":"Player","camera":"WorldCamera"}` |
 | `ui_text(text="New Game")` | The button or node that shows this visible UI text (built-in `ui_text` target) | `{"target":"ui_text","text":"New Game"}` |
 | `cell(column=3, row=5)` | Game-registered target `cell` with arguments | `{"target":"cell","column":3,"row":5}` |
 | `cell` | Target with no arguments (bare word in a position slot) | `{"target":"cell"}` |
+
+A world entity is projected through an active camera that renders to the primary window. With several, the driver keeps the cameras whose render layers meet the entity's (none left is an error), then drops a camera used only for UI (`IsDefaultUiCamera` or a `UiTargetCamera` target, `ui` feature) when its `order` is above every other remaining camera's. Cameras that cannot project the point are ignored while another can. It uses the first camera (lowest `order`) when all the rest give the same point (within 0.5 pixels). Otherwise it fails and lists the cameras, and `camera="Name"` picks one. A UI node refuses `camera`.
 
 The `"Quoted text"` position form needs no game code: the driver registers the built-in `name` target. A game that registers its own target called `name` replaces it (registering any other name twice panics at startup).
 

@@ -76,6 +76,7 @@ Before it sends anything, `send` checks the command and returns `DriverError::In
 ```rust
 Target::named("New Game")                          // an entity by Name
 Target::named("Volume Slider").at_fraction(0.25, 0.5)  // a point inside the node
+Target::named("Player").camera("WorldCamera")      // a world entity, through one named camera
 Target::text("Options")                            // visible text (the ui_text target)
 Target::pixel(10.0, 20.0)                          // logical pixels
 Target::kind("cell").with("column", 3).with("row", 5)  // a target the game registered

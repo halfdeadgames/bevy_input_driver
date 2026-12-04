@@ -9,6 +9,7 @@ click cell(column=3, row=5)	{"command":"click","at":{"target":"cell","column":3,
 click "Start"	{"command":"click","at":"Start"}
 click name(name="Start", fraction=[0.9, 0.5])	{"command":"click","at":{"target":"name","name":"Start","fraction":[0.9,0.5]}}
 click ui_text(text="New Game")	{"command":"click","at":{"target":"ui_text","text":"New Game"}}
+click name(name="Player", camera="WorldCamera")	{"command":"click","at":{"target":"name","name":"Player","camera":"WorldCamera"}}
 screenshot shots/menu.png region={"target":"ui_text","text":"Options"}	{"command":"screenshot","path":"shots/menu.png","region":{"target":"ui_text","text":"Options"}}
 expect exists(text="New Game") == true	{"command":"expect","check":"exists","arguments":{"text":"New Game"},"equals":true}
 drag [10, 20] [200, 20] frames=30 button=Right	{"command":"drag","from":[10,20],"to":[200,20],"button":"Right","frames":30}

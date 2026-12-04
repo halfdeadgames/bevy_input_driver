@@ -59,6 +59,7 @@ fn timeout_problem(timeout: Duration) -> Option<String> {
 pub struct Target {
     kind: TargetKind,
     fraction: Option<[f32; 2]>,
+    camera: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +78,7 @@ impl Target {
         Self {
             kind,
             fraction: None,
+            camera: None,
         }
     }
 
@@ -132,9 +134,32 @@ impl Target {
         self
     }
 
-    /// A non-finite position or fraction, which JSON would turn into `null`. `prefix` names which
-    /// target of the command this is, such as `"from "`.
+    /// Projects a world entity through the camera with this `Name`, for a game with several
+    /// cameras on the primary window. Only a [`Target::named`] target takes it: `send` refuses
+    /// it on any other target, and refuses an empty name. The game refuses it for a UI node.
+    #[must_use]
+    pub fn camera(mut self, name: impl Into<String>) -> Self {
+        self.camera = Some(name.into());
+        self
+    }
+
+    /// A camera on a target that cannot take one, an empty camera name, or a non-finite position
+    /// or fraction, which JSON would turn into `null`. `prefix` names which target of the
+    /// command this is, such as `"from "`.
     fn problem(&self, command: &str, prefix: &str) -> Option<String> {
+        if let Some(camera) = &self.camera {
+            if !matches!(self.kind, TargetKind::Named(_)) {
+                return Some(format!(
+                    "{command} {prefix}camera only applies to a Name target; remove \
+                     .camera({camera:?})"
+                ));
+            }
+            if camera.is_empty() {
+                return Some(format!(
+                    "{command} {prefix}camera name is empty; give the camera's Name"
+                ));
+            }
+        }
         let mut numbers = Vec::new();
         if let TargetKind::Pixel([x, y]) = self.kind {
             numbers.extend([("x", x), ("y", y)]);
@@ -162,6 +187,9 @@ impl Target {
             TargetKind::Named(name) => {
                 object.insert("target".to_owned(), json!("name"));
                 object.insert("name".to_owned(), json!(name));
+                if let Some(camera) = &self.camera {
+                    object.insert("camera".to_owned(), json!(camera));
+                }
             }
             TargetKind::Text(text) => {
                 object.insert("target".to_owned(), json!("ui_text"));
@@ -210,6 +238,9 @@ impl fmt::Display for Target {
         }
         if let Some([x, y]) = self.fraction {
             write!(formatter, " at ({x}, {y})")?;
+        }
+        if let Some(camera) = &self.camera {
+            write!(formatter, " through camera {camera:?}")?;
         }
         Ok(())
     }
@@ -588,6 +619,41 @@ mod tests {
         assert_eq!(
             pixels.to_json(),
             json!({"command":"drag","from":[1.0,2.0],"to":[3.0,4.0]})
+        );
+    }
+
+    #[test]
+    fn a_named_target_carries_its_camera() {
+        let target = Target::named("Player").camera("WorldCamera");
+        assert_eq!(
+            target.to_string(),
+            "\"Player\" through camera \"WorldCamera\""
+        );
+        let command = Command::Click(target);
+        assert_eq!(command.problem(), None);
+        assert_eq!(
+            command.to_json(),
+            json!({"command":"click","at":{"target":"name","name":"Player","camera":"WorldCamera"}})
+        );
+    }
+
+    #[test]
+    fn a_camera_is_refused_unless_the_target_is_named() {
+        for target in [
+            Target::pixel(1.0, 2.0).camera("WorldCamera"),
+            Target::text("Play").camera("WorldCamera"),
+            Target::kind("cell").camera("WorldCamera"),
+        ] {
+            assert_eq!(
+                Command::Click(target).problem().as_deref(),
+                Some("click camera only applies to a Name target; remove .camera(\"WorldCamera\")")
+            );
+        }
+        assert_eq!(
+            Command::Click(Target::named("a").camera(""))
+                .problem()
+                .as_deref(),
+            Some("click camera name is empty; give the camera's Name")
         );
     }
 
