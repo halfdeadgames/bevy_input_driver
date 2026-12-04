@@ -56,8 +56,20 @@ impl Rpc {
             .header("Content-Type", "application/json")
             .send(request.to_string().as_str())
             .map_err(failure_of)?;
-        let body = response.body_mut().read_to_string().map_err(failure_of)?;
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(body_failure_of)?;
         parse_reply(&body)
+    }
+}
+
+fn body_failure_of(problem: ureq::Error) -> RpcFailure {
+    match problem {
+        ureq::Error::BodyExceedsLimit(limit) => RpcFailure::Protocol(format!(
+            "the game's reply was larger than the limit of {limit} bytes"
+        )),
+        other => failure_of(other),
     }
 }
 
@@ -65,5 +77,20 @@ fn failure_of(problem: ureq::Error) -> RpcFailure {
     match problem {
         ureq::Error::Timeout(_) => RpcFailure::TimedOut,
         other => RpcFailure::Connection(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_over_the_limit_is_a_protocol_failure() {
+        let failure = body_failure_of(ureq::Error::BodyExceedsLimit(10_485_760));
+        assert!(
+            matches!(&failure, RpcFailure::Protocol(reason)
+                if reason == "the game's reply was larger than the limit of 10485760 bytes"),
+            "{failure:?}"
+        );
     }
 }

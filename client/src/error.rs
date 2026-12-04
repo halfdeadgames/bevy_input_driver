@@ -80,6 +80,12 @@ pub enum DriverError {
         /// The value the check returned, with its type, such as `a string "high"`.
         actual: String,
     },
+    /// The command cannot work as built, such as a non-finite number or a wait time the game
+    /// does not allow. Returned before anything is sent to the game.
+    InvalidCommand {
+        /// What is wrong and what to use instead.
+        reason: String,
+    },
 }
 
 impl DriverError {
@@ -184,6 +190,7 @@ impl fmt::Display for DriverError {
                 formatter,
                 "check \"{check}\" holds {actual}, but {expected} was asked for"
             ),
+            Self::InvalidCommand { reason } => write!(formatter, "invalid command: {reason}"),
         }
     }
 }
@@ -232,6 +239,14 @@ mod tests {
             without_value.to_string(),
             "check \"hp\" did not return a value within 1.5s; last error: not ready"
         );
+    }
+
+    #[test]
+    fn invalid_command_text() {
+        let error = DriverError::InvalidCommand {
+            reason: "click x is NaN".to_owned(),
+        };
+        assert_eq!(error.to_string(), "invalid command: click x is NaN");
     }
 
     #[test]

@@ -12,6 +12,37 @@ fn milliseconds(duration: Duration) -> f64 {
     duration.as_nanos() as f64 / 1_000_000.0
 }
 
+/// The longest `wait_until` timeout the game accepts, in seconds.
+const MAXIMUM_WAIT_UNTIL_TIMEOUT_SECONDS: u64 = 3600;
+
+fn non_finite_problem(command: &str, field: &str, value: f64) -> Option<String> {
+    (!value.is_finite()).then(|| format!("{command} {field} is {value}; numbers must be finite"))
+}
+
+/// The longest `time_fixed_step` the game accepts, in milliseconds.
+const MAXIMUM_FIXED_STEP_MILLISECONDS: u64 = 10_000;
+
+fn fixed_step_problem(step: Duration) -> Option<String> {
+    (step > Duration::from_millis(MAXIMUM_FIXED_STEP_MILLISECONDS)).then(|| {
+        format!(
+            "time_fixed_step is {} milliseconds; it must be at most \
+             {MAXIMUM_FIXED_STEP_MILLISECONDS} milliseconds",
+            milliseconds(step)
+        )
+    })
+}
+
+fn timeout_problem(timeout: Duration) -> Option<String> {
+    let allowed = Duration::from_secs(MAXIMUM_WAIT_UNTIL_TIMEOUT_SECONDS);
+    (timeout.is_zero() || timeout > allowed).then(|| {
+        format!(
+            "wait_until timeout is {}; it must be above 0 and at most \
+             {MAXIMUM_WAIT_UNTIL_TIMEOUT_SECONDS} seconds",
+            crate::error::format_seconds(timeout)
+        )
+    })
+}
+
 /// A place on screen the game can find: a named entity, visible text, a pixel, or a target the
 /// game registered itself.
 ///
@@ -99,6 +130,21 @@ impl Target {
     pub fn at_fraction(mut self, x: f32, y: f32) -> Self {
         self.fraction = Some([x, y]);
         self
+    }
+
+    /// A non-finite position or fraction, which JSON would turn into `null`. `prefix` names which
+    /// target of the command this is, such as `"from "`.
+    fn problem(&self, command: &str, prefix: &str) -> Option<String> {
+        let mut numbers = Vec::new();
+        if let TargetKind::Pixel([x, y]) = self.kind {
+            numbers.extend([("x", x), ("y", y)]);
+        }
+        if let Some([x, y]) = self.fraction {
+            numbers.extend([("fraction x", x), ("fraction y", y)]);
+        }
+        numbers.into_iter().find_map(|(field, value)| {
+            non_finite_problem(command, &format!("{prefix}{field}"), f64::from(value))
+        })
     }
 
     /// The pixel position, when this is a pixel target.
@@ -247,6 +293,18 @@ impl Check {
         &self.name
     }
 
+    fn problem(&self) -> Option<String> {
+        match self.comparison {
+            Some(Comparison::LessThan(limit)) => {
+                non_finite_problem("wait_until", "less_than", limit)
+            }
+            Some(Comparison::GreaterThan(limit)) => {
+                non_finite_problem("wait_until", "greater_than", limit)
+            }
+            _ => None,
+        }
+    }
+
     /// The condition in words that finish "did not ...", such as `equal "Playing"`.
     pub(crate) fn condition_text(&self) -> String {
         match &self.comparison {
@@ -334,6 +392,14 @@ pub enum Command {
     StepFrames(u32),
     /// Read a check's value. `Driver::check` does this and gives you the value.
     Read(String),
+    /// Read a check's value, giving the check this input. `Driver::check_with` does this and
+    /// gives you the value.
+    ReadWith {
+        /// The name the check was registered under.
+        check: String,
+        /// The input the check receives.
+        arguments: Value,
+    },
     /// Save the primary window, or only the part inside `region`, to a PNG file.
     Screenshot {
         /// Where to write the file. Relative paths are relative to the game's working folder.
@@ -385,6 +451,9 @@ impl Command {
             Self::ReleaseKey(key) => json!({ "command": "key_up", "key": key.name() }),
             Self::StepFrames(frames) => json!({ "command": "step_frames", "frames": frames }),
             Self::Read(check) => json!({ "command": "read", "check": check }),
+            Self::ReadWith { check, arguments } => {
+                json!({ "command": "read", "check": check, "arguments": arguments })
+            }
             Self::Screenshot { path, region } => {
                 let mut object = Map::new();
                 object.insert("command".to_owned(), json!("screenshot"));
@@ -411,12 +480,31 @@ impl Command {
         }
     }
 
+    /// Why the game would misread or refuse this command, found before anything is sent.
+    pub(crate) fn problem(&self) -> Option<String> {
+        match self {
+            Self::Click(target) => target.problem("click", ""),
+            Self::Drag { from, to } => from
+                .problem("drag", "from ")
+                .or_else(|| to.problem("drag", "to ")),
+            Self::Screenshot {
+                region: Some(region),
+                ..
+            } => region.problem("screenshot", "region "),
+            Self::WaitUntil { check, timeout } => {
+                timeout_problem(*timeout).or_else(|| check.problem())
+            }
+            Self::TimeFixedStep(step) => fixed_step_problem(*step),
+            _ => None,
+        }
+    }
+
     /// How long the client lets the game take for this command before it gives up.
     pub(crate) fn time_limit(&self) -> Duration {
         const DEFAULT_LIMIT: Duration = Duration::from_secs(120);
         const MARGIN: Duration = Duration::from_secs(30);
         match self {
-            Self::WaitUntil { timeout, .. } => *timeout + MARGIN,
+            Self::WaitUntil { timeout, .. } => timeout.saturating_add(MARGIN),
             // The game gives up on its own after 60 seconds.
             Self::WaitForFirstFrame => Duration::from_secs(60) + MARGIN,
             _ => DEFAULT_LIMIT,
@@ -436,6 +524,7 @@ impl fmt::Display for Command {
             Self::ReleaseKey(key) => write!(formatter, "key_up {key}"),
             Self::StepFrames(frames) => write!(formatter, "step_frames {frames}"),
             Self::Read(check) => write!(formatter, "read {check}"),
+            Self::ReadWith { check, arguments } => write!(formatter, "read {check} {arguments}"),
             Self::Screenshot { path, region } => {
                 write!(formatter, "screenshot {path:?}")?;
                 match region {
@@ -650,6 +739,110 @@ mod tests {
     fn the_last_comparison_wins() {
         let check = Check::new("hp").equals(1).greater_than(3);
         assert_eq!(check.to_string(), "hp > 3");
+    }
+
+    #[test]
+    fn read_with_carries_its_arguments() {
+        let command = Command::ReadWith {
+            check: "resource".to_owned(),
+            arguments: json!({"type": "Score", "path": ".points"}),
+        };
+        assert_eq!(
+            command.to_json(),
+            json!({
+                "command": "read",
+                "check": "resource",
+                "arguments": {"type": "Score", "path": ".points"},
+            })
+        );
+        let single = Command::ReadWith {
+            check: "hp".to_owned(),
+            arguments: json!({"slot": 1}),
+        };
+        assert_eq!(single.to_string(), "read hp {\"slot\":1}");
+    }
+
+    #[test]
+    fn time_limit_survives_a_huge_timeout() {
+        let command = Command::WaitUntil {
+            check: Check::new("state"),
+            timeout: Duration::MAX,
+        };
+        assert_eq!(command.time_limit(), Duration::MAX);
+    }
+
+    #[test]
+    fn a_wait_until_timeout_must_be_above_zero_and_at_most_an_hour() {
+        let wait = |timeout| Command::WaitUntil {
+            check: Check::new("state"),
+            timeout,
+        };
+        assert_eq!(wait(Duration::from_secs(3600)).problem(), None);
+        assert_eq!(wait(Duration::from_millis(1)).problem(), None);
+        for timeout in [Duration::ZERO, Duration::from_secs(3601), Duration::MAX] {
+            let problem = wait(timeout).problem().expect("refused");
+            assert!(problem.contains("above 0 and at most 3600"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_step_must_be_at_most_ten_seconds() {
+        assert_eq!(Command::TimeFixedStep(Duration::ZERO).problem(), None);
+        assert_eq!(
+            Command::TimeFixedStep(Duration::from_secs(10)).problem(),
+            None
+        );
+        let problem = Command::TimeFixedStep(Duration::from_millis(10_001))
+            .problem()
+            .expect("refused");
+        assert!(problem.contains("at most 10000 milliseconds"), "{problem}");
+    }
+
+    #[test]
+    fn non_finite_numbers_are_named_with_their_command_and_field() {
+        assert_eq!(
+            Command::Click(Target::pixel(f32::NAN, 1.0))
+                .problem()
+                .as_deref(),
+            Some("click x is NaN; numbers must be finite")
+        );
+        assert_eq!(
+            Command::Click(Target::pixel(1.0, f32::INFINITY))
+                .problem()
+                .as_deref(),
+            Some("click y is inf; numbers must be finite")
+        );
+        assert_eq!(
+            Command::Click(Target::named("a").at_fraction(0.5, f32::NEG_INFINITY))
+                .problem()
+                .as_deref(),
+            Some("click fraction y is -inf; numbers must be finite")
+        );
+        let drag = Command::Drag {
+            from: Target::pixel(0.0, 0.0),
+            to: Target::pixel(f32::NAN, 0.0),
+        };
+        assert_eq!(
+            drag.problem().as_deref(),
+            Some("drag to x is NaN; numbers must be finite")
+        );
+        let screenshot = Command::Screenshot {
+            path: "a.png".to_owned(),
+            region: Some(Target::pixel(0.0, f32::NAN)),
+        };
+        assert_eq!(
+            screenshot.problem().as_deref(),
+            Some("screenshot region y is NaN; numbers must be finite")
+        );
+        let wait = Command::WaitUntil {
+            check: Check::new("hp").less_than(f64::NAN),
+            timeout: Duration::from_secs(1),
+        };
+        assert_eq!(
+            wait.problem().as_deref(),
+            Some("wait_until less_than is NaN; numbers must be finite")
+        );
+        assert_eq!(Command::Click(Target::pixel(1.0, 2.0)).problem(), None);
     }
 
     #[test]

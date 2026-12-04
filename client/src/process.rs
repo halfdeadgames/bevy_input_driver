@@ -193,6 +193,16 @@ pub(crate) fn pick_free_port() -> Result<u16, DriverError> {
         .map_err(|problem| DriverError::launch(format!("could not find a free port: {problem}")))
 }
 
+/// The moment `duration` from now. A duration too large for the clock gives a far deadline
+/// instead of an overflow panic.
+pub(crate) fn deadline_after(duration: Duration) -> Instant {
+    const FAR_AWAY: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+    let now = Instant::now();
+    now.checked_add(duration)
+        .or_else(|| now.checked_add(FAR_AWAY))
+        .unwrap_or(now)
+}
+
 /// The last `count` lines of `text`, joined with newlines.
 pub(crate) fn tail_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -441,7 +451,7 @@ impl GameProcess {
         if let Some(exit) = self.exit_code {
             return Ok(Some(exit));
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
@@ -508,6 +518,12 @@ impl Drop for GameProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_duration_gives_a_deadline_without_panicking() {
+        let deadline = deadline_after(Duration::MAX);
+        assert!(deadline > Instant::now());
+    }
 
     #[test]
     fn game_arguments_follow_the_launch() {

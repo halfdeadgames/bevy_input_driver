@@ -59,6 +59,7 @@ The game itself must add `InputDriverPlugin` and register the checks and targets
 | `ReleaseKey(key)` | Lets go of a key that `HoldKey` pressed. |
 | `StepFrames(n)` | From a paused state, runs `n` frames and pauses again. |
 | `Read(check)` | Reads a check. `driver.check(name)` is the easier way. |
+| `ReadWith { check, arguments }` | Reads a check and gives it an input. `driver.check_with(name, arguments)` is the easier way. |
 | `Screenshot { path, region }` | Saves a PNG. `driver.screenshot()` is the easier way. |
 | `WaitUntil { check, timeout }` | Waits in the game until a check holds. `driver.wait_for` does this. |
 | `TimeFixedStep(duration)` | Every frame advances time by exactly this much. |
@@ -67,6 +68,8 @@ The game itself must add `InputDriverPlugin` and register the checks and targets
 | `Command::line(text)` | Sends a `.drive` text line, such as `key_tap Escape`. |
 
 `Command` is `#[non_exhaustive]`. `command.to_json()` shows the JSON the game receives.
+
+Before it sends anything, `send` checks the command and returns `DriverError::InvalidCommand` for a position, fraction, or comparison limit that is NaN or infinite, and for a `WaitUntil` timeout that is zero or above 3600 seconds, and for a `TimeFixedStep` above 10,000 milliseconds (the game's own limits). The builders never fail, so the error comes from `send`. Some mistakes are not caught: a NaN or infinity given inside a `serde_json::Value` (in `equals`, `not_equals`, `with_arguments`, `Target::with`, or the arguments of `check_with`) has already become `null` before `send` sees it, and `Command::line` and `Custom` are sent unchecked.
 
 ### Targets
 
@@ -99,6 +102,12 @@ With no comparison, any value the check returns passes. Adding a second comparis
 ## Reading values
 
 `driver.check("player_hp")` returns a `CheckValue`. Read it with `as_i64()`, `as_f64()`, `as_bool()`, `into_string()`, or `as_json()`. A wrong type gives `DriverError::WrongType`, which names the check and the value it holds.
+
+`driver.check_with(name, arguments)` does the same for a check that takes input:
+
+```rust
+let points = driver.check_with("resource", json!({"type": "Score", "path": ".points"}))?;
+```
 
 `driver.screenshot()` saves a PNG in the per-launch temp folder and returns a `Screenshot` once the file exists. `shot.path()` is an absolute path.
 
@@ -159,7 +168,8 @@ match driver.send(Command::Click(Target::Named("Play".to_owned()))) {
 | `Timeout { what, after }` | Something took longer than the client allows. |
 | `CheckTimedOut { check, condition, last_value, after, note }` | A `wait_for` or `Command::WaitUntil` did not see the check hold in time. The text reads `check "state" did not equal "Playing" within 5s; last value "Menu"`. `last_value` is read from the game's message, so a shortened message gives none and `note` holds the game's text. |
 | `Connection { port, reason, attached }` | The game could not be reached. `attached` is true for a driver from `Driver::connect`, whose message then asks whether the game runs with `--drive-port`. |
-| `Protocol { reason }` | The game's reply was not understood. |
+| `Protocol { reason }` | The game's reply was not understood, or was larger than the client's 10 MiB limit. |
+| `InvalidCommand { reason }` | The command holds a non-finite number or an unallowed `WaitUntil` timeout. Returned before anything is sent. |
 | `WrongType { check, expected, actual }` | A check's value has another type than asked for. |
 
 `index` counts the commands this driver sent, from 0, failed ones included. The launch's time step is not counted. A failed command does not stop the driver: you can send the next one.

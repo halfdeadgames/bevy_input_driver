@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 
 use crate::command::{Check, Command};
 use crate::error::DriverError;
 use crate::exit::GameExit;
-use crate::process::{GameProcess, Launch, TempFolder, pick_free_port};
+use crate::process::{GameProcess, Launch, TempFolder, deadline_after, pick_free_port};
 use crate::reply::{FinishedCommand, Outcome, RpcFailure, WaitReply, parse_queued_ids};
 use crate::reply::{parse_wait_reply, parse_wait_timeout, status_is_ready};
 use crate::rpc::{DEFAULT_CALL_TIMEOUT, Rpc};
@@ -262,12 +262,17 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// Returns [`DriverError::CommandFailed`] when the game refuses, fails, or skips the command.
-    /// Returns [`DriverError::GameExited`] when the game process ends first,
+    /// Returns [`DriverError::InvalidCommand`], before anything is sent, when the command holds a
+    /// non-finite number (NaN or infinity) or a `WaitUntil` timeout that is zero or above 3600
+    /// seconds. Returns [`DriverError::CommandFailed`] when the game refuses, fails, or skips the
+    /// command. Returns [`DriverError::GameExited`] when the game process ends first,
     /// [`DriverError::Timeout`] when the command takes too long, and
     /// [`DriverError::Connection`] or [`DriverError::Protocol`] when the game cannot be reached
     /// or answers wrongly.
     pub fn send(&mut self, command: Command) -> Result<CommandOutput, DriverError> {
+        if let Some(reason) = command.problem() {
+            return Err(DriverError::InvalidCommand { reason });
+        }
         let index = self.next_index;
         self.next_index += 1;
         let text = command.to_string();
@@ -307,7 +312,7 @@ impl Driver {
             return self.finish_quit(index, text);
         }
         let limit = command.time_limit();
-        let deadline = Instant::now() + limit;
+        let deadline = deadline_after(limit);
         loop {
             if let Some(error) = self.exited_error()? {
                 return Err(error);
@@ -411,7 +416,38 @@ impl Driver {
     /// Returns [`DriverError::CommandFailed`] when no check has this name or the check returned
     /// an error, and the other errors of [`Driver::send`].
     pub fn check(&mut self, name: &str) -> Result<CheckValue, DriverError> {
-        let output = self.send(Command::Read(name.to_owned()))?;
+        self.read_check(name, Command::Read(name.to_owned()))
+    }
+
+    /// Reads a check's current value, giving the check this input.
+    ///
+    /// ```no_run
+    /// # use bevy_input_driver_client::{Driver, DriverError};
+    /// # use serde_json::json;
+    /// # fn demo(mut driver: Driver) -> Result<(), DriverError> {
+    /// let points = driver.check_with("resource", json!({"type": "Score", "path": ".points"}))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriverError::CommandFailed`] when no check has this name or the check returned
+    /// an error, and the other errors of [`Driver::send`].
+    pub fn check_with(
+        &mut self,
+        name: &str,
+        arguments: impl Into<Value>,
+    ) -> Result<CheckValue, DriverError> {
+        let command = Command::ReadWith {
+            check: name.to_owned(),
+            arguments: arguments.into(),
+        };
+        self.read_check(name, command)
+    }
+
+    fn read_check(&mut self, name: &str, command: Command) -> Result<CheckValue, DriverError> {
+        let output = self.send(command)?;
         match output.value {
             Some(value) => Ok(CheckValue::new(name, value)),
             None => Err(DriverError::CommandFailed {
@@ -593,10 +629,31 @@ impl Drop for Driver {
 fn values_match(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Number(left_number), Value::Number(right_number)) => {
-            left_number.as_f64() == right_number.as_f64()
+            match (whole_number(left_number), whole_number(right_number)) {
+                (Some(left_whole), Some(right_whole)) => left_whole == right_whole,
+                (Some(whole), None) => whole_matches_float(whole, right_number),
+                (None, Some(whole)) => whole_matches_float(whole, left_number),
+                (None, None) => left_number.as_f64() == right_number.as_f64(),
+            }
         }
         _ => left == right,
     }
+}
+
+/// True when a float holds exactly this integer. Converting the integer to `f64` instead would
+/// round integers above 2^53 onto their neighbors.
+fn whole_matches_float(whole: i128, float: &Number) -> bool {
+    float.as_f64().is_some_and(|value| {
+        value.fract() == 0.0 && value.abs() < 2f64.powi(127) && value as i128 == whole
+    })
+}
+
+/// The exact value of an integer, wide enough for both `i64` and `u64`.
+fn whole_number(number: &Number) -> Option<i128> {
+    number
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| number.as_u64().map(i128::from))
 }
 
 /// The work of `assert_check!`.
@@ -663,6 +720,7 @@ macro_rules! assert_check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::Target;
 
     #[test]
     fn numbers_match_by_value_and_other_values_exactly() {
@@ -670,6 +728,49 @@ mod tests {
         assert!(!values_match(&json!(20), &json!(21)));
         assert!(values_match(&json!("Playing"), &json!("Playing")));
         assert!(!values_match(&json!("1"), &json!(1)));
+    }
+
+    #[test]
+    fn big_integers_match_exactly() {
+        assert!(!values_match(
+            &json!(9_007_199_254_740_992_u64),
+            &json!(9_007_199_254_740_993_u64)
+        ));
+        assert!(!values_match(&json!(-1), &json!(u64::MAX)));
+        assert!(values_match(&json!(u64::MAX), &json!(u64::MAX)));
+        assert!(values_match(&json!(1), &json!(1.0)));
+        assert!(!values_match(&json!(1), &json!(1.5)));
+        assert!(!values_match(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_992.0)
+        ));
+        assert!(values_match(
+            &json!(9_007_199_254_740_992.0),
+            &json!(9_007_199_254_740_992_u64)
+        ));
+        assert!(!values_match(&json!(1), &json!(1e300)));
+    }
+
+    #[test]
+    fn send_refuses_an_invalid_command_before_any_connection() {
+        let port = pick_free_port().expect("a free port");
+        let mut driver = Driver {
+            rpc: Rpc::new(port, DEFAULT_CALL_TIMEOUT),
+            process: None,
+            own_folder: None,
+            next_index: 0,
+            screenshot_count: 0,
+            last_screenshot: None,
+            quit_sent: false,
+        };
+        let error = driver
+            .send(Command::Click(Target::pixel(f32::NAN, 0.0)))
+            .expect_err("NaN is refused");
+        assert!(
+            matches!(error, DriverError::InvalidCommand { .. }),
+            "{error}"
+        );
+        assert_eq!(driver.next_index, 0);
     }
 
     fn failed_result(message: &str) -> FinishedCommand {
