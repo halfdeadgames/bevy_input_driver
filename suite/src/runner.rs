@@ -246,7 +246,10 @@ impl<'a> Run<'a> {
             Err(problem) => return Ok(self.crashed(game, problem)),
         };
         let mut result = match report.verdict {
-            Verdict::Pass => self.compare_screenshots(&report)?,
+            Verdict::Pass => match pass_exit_reason(exit.success(), exit) {
+                Some(reason) => self.crashed(game, reason),
+                None => self.compare_screenshots(&report)?,
+            },
             Verdict::Fail => self.game_failure(game, &report),
             Verdict::NotRun => self.script_error(game, &report),
             Verdict::ExitedEarly => self.exited_early(game, &report),
@@ -704,7 +707,8 @@ fn write_diff(
 }
 
 /// Deletes what an earlier run left that a new run must not mistake for its own: the game's
-/// report and log (top level only) and every diff image.
+/// report and log (top level only) and every diff image `X.diff.png` that sits next to its
+/// screenshot `X.png`. A diff without a screenshot beside it is not the suite's and stays.
 fn remove_stale_files(folder: &Path, top_level: bool) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
@@ -718,11 +722,24 @@ fn remove_stale_files(folder: &Path, top_level: bool) -> io::Result<()> {
             && (file_name == REPORT_FILE_NAME
                 || file_name == PROGRESS_FILE_NAME
                 || file_name == LOG_FILE_NAME);
-        if own_file || file_name.ends_with(DIFF_SUFFIX) {
+        if own_file || is_diff_beside_screenshot(folder, &file_name) {
             fs::remove_file(&path)?;
         }
     }
     Ok(())
+}
+
+/// True when `file_name` is `X.diff.png` and `X.png` or `X` (a screenshot saved without the
+/// `.png` ending) exists in `folder`.
+fn is_diff_beside_screenshot(folder: &Path, file_name: &str) -> bool {
+    file_name.strip_suffix(DIFF_SUFFIX).is_some_and(|stem| {
+        folder.join(format!("{stem}.png")).is_file() || folder.join(stem).is_file()
+    })
+}
+
+/// Why a script whose report says pass is still a crash: the game did not exit cleanly after it.
+fn pass_exit_reason(clean_exit: bool, exit: impl std::fmt::Display) -> Option<String> {
+    (!clean_exit).then(|| format!("the game reported a pass but {exit}"))
 }
 
 #[cfg(test)]
@@ -941,8 +958,13 @@ mod tests {
             "report.json",
             "game.log",
             "a.diff.png",
+            "a.png",
             "keep.png",
+            "notes.diff.png",
             "menu/b.diff.png",
+            "menu/b.png",
+            "shot",
+            "shot.diff.png",
         ] {
             fs::write(folder.join(name), b"x").expect("write file");
         }
@@ -954,8 +976,22 @@ mod tests {
         assert!(!exists("a.diff.png"));
         assert!(!exists("menu/b.diff.png"));
         assert!(exists("keep.png"));
+        assert!(exists("a.png"));
+        assert!(exists("menu/b.png"));
+        assert!(exists("notes.diff.png"));
+        assert!(exists("shot"));
+        assert!(!exists("shot.diff.png"));
         assert!(exists("menu/report.json"));
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_pass_report_needs_a_clean_exit() {
+        assert_eq!(pass_exit_reason(true, "exited with code 0"), None);
+        assert_eq!(
+            pass_exit_reason(false, "exited with code 101").as_deref(),
+            Some("the game reported a pass but exited with code 101")
+        );
     }
 
     #[test]

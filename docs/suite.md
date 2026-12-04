@@ -51,6 +51,8 @@ tests/drive/
 ```
 
 - Scripts are the `*.drive` files directly in the folder. Subfolders are not searched.
+- A script that is a link to a file counts. A `.drive` entry the suite cannot use (a name that is not valid UTF-8, or a link that points nowhere) is skipped, and the suite prints `drive-suite: warning: skipped <path>: <reason>` to stderr.
+- Script names that are refused before any script runs, with exit code 2: a name that ends with a dot or a space (a file named `..drive` or `report.json..drive`, because Windows drops those characters), a name with a path separator, and a name whose results folder `<out>/<name>` is or holds the suite's own `<out>/report.json` or the `--junit` file (a script `report.json.drive`). The message names the file to rename.
 - Scripts run in order of their file names. Name them `01_`, `02_`, and so on to control the order.
 - A script's baselines are in a folder with the same name, with the same relative path the script gives to `screenshot`. The script `screenshot menu/open.png` is compared with `<folder>/<name>/menu/open.png`.
 - A screenshot path in a script must be relative and must not contain `..`. The suite keeps baselines under the script's folder, and reports a script error for any other path.
@@ -139,6 +141,7 @@ drive-suite: 1 passed, 2 failed (7.9s)
   - Without a progress file, a crash reads `game exited with code 3 before writing its report (crash?)`, and a panic reads `game exited with code 101 (panic) before writing its report`.
   - `line N: <command>: <message>`: a command in the script failed. The command text and the message are the game's own, such as `line 3: expect button_is_green == true: expected true, got false`.
   - `script error at line N, column M: <message>`: the script could not be used, such as a syntax error or an unknown name. Nothing ran. The column is left out when the game gives none. The suite removes the game's `script <path> line N` prefix, because the line is already named.
+  - `the game reported a pass but exited with code 101`: the report says pass, but the game did not exit with code 0 (a panic or error during shutdown, a signal, or a kill), including a nonzero exit code of the game's own after the script passed. The script counts as crashed, its screenshots are not compared, and the last lines of the log are shown.
   - `game exited before the script finished`: the game quit by itself, for example when its window closed.
   - `no baseline for screenshot "<path>" (run with --update-baselines)`
   - `screenshot "<path>" differs from baseline: 3.41% of pixels (limit 0.20%)`
@@ -181,7 +184,7 @@ out/
     open.diff.png         only after a mismatch
 ```
 
-Before each script runs, the suite removes that script's old `report.json`, `game.log`, and `*.diff.png`. Other files stay.
+Before each script runs, the suite removes these files from that script's out folder: `report.json`, `report.progress.json`, and `game.log` at the top level, and, at any depth, each `X.diff.png` that has an `X.png` in the same folder. A `.diff.png` with no matching screenshot beside it stays, and so does every other file.
 
 ### report.json (the whole suite)
 

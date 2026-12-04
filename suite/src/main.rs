@@ -14,6 +14,7 @@ mod output;
 mod paths;
 mod result;
 mod runner;
+mod script_names;
 mod suggest;
 mod suite_report;
 
@@ -64,22 +65,34 @@ fn find_scripts(folder: &Path) -> Result<Vec<String>, SuiteError> {
     let mut names = Vec::new();
     for entry in fs::read_dir(folder).map_err(read_problem)? {
         let entry = entry.map_err(read_problem)?;
-        if !entry.file_type().map_err(read_problem)?.is_file() {
-            continue;
-        }
         let file_name = entry.file_name();
         let Some(file_name) = file_name.to_str() else {
+            if file_name.to_string_lossy().ends_with(SCRIPT_SUFFIX) {
+                warn_skipped(&entry.path(), "its name is not valid UTF-8");
+            }
             continue;
         };
-        if let Some(name) = file_name
+        let Some(name) = file_name
             .strip_suffix(SCRIPT_SUFFIX)
             .filter(|name| !name.is_empty())
-        {
-            names.push(name.to_owned());
+        else {
+            continue;
+        };
+        match fs::metadata(entry.path()) {
+            Ok(metadata) if metadata.is_file() => names.push(name.to_owned()),
+            Ok(_) => {}
+            Err(problem) => warn_skipped(&entry.path(), &format!("cannot read it: {problem}")),
         }
     }
     names.sort();
     Ok(names)
+}
+
+fn warn_skipped(path: &Path, reason: &str) {
+    eprintln!(
+        "drive-suite: warning: skipped {}: {reason}",
+        paths::show(path)
+    );
 }
 
 /// Keeps the scripts named by `--only`, in folder order. No `--only` keeps them all.
@@ -133,7 +146,7 @@ fn launch_game_path(game: &Path) -> PathBuf {
 
 /// An absolute path with links resolved as far as the path exists, so two spellings of one
 /// place compare equal. The part that does not exist yet is added back unchanged.
-fn resolve_path(path: &Path) -> PathBuf {
+pub(crate) fn resolve_path(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut existing = absolute.as_path();
     let mut missing: Vec<&OsStr> = Vec::new();
@@ -241,6 +254,7 @@ fn run_suite(cli: &Cli) -> Result<u8, SuiteError> {
 
     let out = cli.out_folder();
     check_out_folder(&cli.folder, &out, &selected)?;
+    script_names::check_script_names(&cli.folder, &out, cli.junit.as_deref(), &selected)?;
     // Results from an earlier run must not survive a run that stops early.
     let _ = fs::remove_file(out.join("report.json"));
     if let Some(junit_path) = &cli.junit {
@@ -439,5 +453,27 @@ mod tests {
         let found = find_scripts(&folder);
         let _ = fs::remove_dir_all(&folder);
         assert_eq!(found.expect("readable folder"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_folder_named_like_a_script_is_not_a_script() {
+        let folder = temp_folder("dir_script");
+        fs::create_dir_all(folder.join("odd.drive")).expect("create folder");
+        let found = find_scripts(&folder);
+        let _ = fs::remove_dir_all(&folder);
+        assert!(found.expect("readable folder").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_script_is_found_and_a_broken_link_is_skipped() {
+        let folder = temp_folder("links");
+        let target = folder.join("real.txt");
+        fs::write(&target, b"").expect("write file");
+        std::os::unix::fs::symlink(&target, folder.join("linked.drive")).expect("link");
+        std::os::unix::fs::symlink(folder.join("gone"), folder.join("broken.drive")).expect("link");
+        let found = find_scripts(&folder);
+        let _ = fs::remove_dir_all(&folder);
+        assert_eq!(found.expect("readable folder"), ["linked"]);
     }
 }
