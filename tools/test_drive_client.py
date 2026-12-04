@@ -1,11 +1,13 @@
 """Tests for tools/drive_client.py. No game is started. Run: python -I -m unittest discover -s tools -p test_drive_client.py"""
 
+import http.client
 import json
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -236,6 +238,41 @@ class CloseTests(unittest.TestCase):
             with self.assertRaises(KeyError):
                 with Game(1, process):
                     raise KeyError("original")
+
+
+class BrokenReplyTests(unittest.TestCase):
+    """Every broken reply becomes a DriveError, and close() still returns quietly."""
+
+    broken_connections = [
+        http.client.IncompleteRead(b"par"),
+        http.client.BadStatusLine("garbage"),
+        http.client.RemoteDisconnected("closed"),
+        urllib.error.HTTPError("http://127.0.0.1:1/", 500, "Internal Server Error", {}, None),
+    ]
+
+    def test_http_layer_problems_raise_drive_error(self):
+        for problem in self.broken_connections:
+            with mock.patch.object(
+                drive_client.urllib.request, "urlopen", side_effect=problem
+            ):
+                with self.assertRaises(DriveError, msg=repr(problem)):
+                    Game.connect(1).rpc("drive/status")
+                self.assertIsNone(Game.connect(1).close())
+
+    def test_an_http_error_names_the_status(self):
+        problem = urllib.error.HTTPError("http://127.0.0.1:1/", 503, "Busy", {}, None)
+        with mock.patch.object(drive_client.urllib.request, "urlopen", side_effect=problem):
+            with self.assertRaises(DriveError) as caught:
+                Game.connect(1).rpc("drive/status")
+        self.assertIn("HTTP error 503 (Busy)", str(caught.exception))
+
+    def test_json_that_is_not_an_object_raises_drive_error(self):
+        for reply in ([1, 2], None, "text", 7):
+            with FakeServer(lambda body, reply=reply: reply) as server:
+                with self.assertRaises(DriveError, msg=repr(reply)) as caught:
+                    Game.connect(server.port).rpc("drive/status")
+                self.assertIn("not a JSON-RPC object", str(caught.exception))
+                self.assertIsNone(Game.connect(server.port).close())
 
 
 if __name__ == "__main__":

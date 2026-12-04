@@ -2,9 +2,10 @@
 """Checks that every failure counter in DriverStatus decides the exit code.
 
 `exit_for_failures` in src/checks.rs reads only the counters it names. A new kind of failure that
-adds a `*_failed: u64` field to `DriverStatus` in src/status.rs but is missing from that function
-lets a failing script exit 0. This script lists the counter fields, lists the counters the
-function reads, and prints every field the function does not read.
+adds a `*_failed` integer field to `DriverStatus` in src/status.rs but is missing from that
+function lets a failing script exit 0. This script lists the counter fields (any integer type, any
+visibility), lists the counters the function reads outside comments, and prints every field the
+function does not read.
 
 Usage: python -I tools/check_failure_counters.py [repo folder]
 The repo folder defaults to the folder above this script. Exits 0 when every counter is read, 1
@@ -17,9 +18,21 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATUS_STRUCT = re.compile(r"pub struct DriverStatus\s*\{(.*?)\n\}", re.DOTALL)
-COUNTER_FIELD = re.compile(r"^\s*pub\s+(\w+_failed)\s*:\s*u64\s*,", re.MULTILINE)
+COUNTER_FIELD = re.compile(
+    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(\w+_failed)\s*:\s*(?:u|i)(?:8|16|32|64|128|size)\s*,",
+    re.MULTILINE,
+)
 EXIT_FUNCTION = re.compile(r"pub fn exit_for_failures\([^)]*\)[^{]*\{(.*?)\n\}", re.DOTALL)
 COUNTER_READ = re.compile(r"\bstatus\.(\w+_failed)\b")
+# String literals are matched first so a `//` inside one is not taken for a comment.
+COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+
+
+def strip_comments(source: str) -> str:
+    """Returns Rust source with its // and /* */ comments replaced by a space."""
+    return COMMENT_OR_STRING.sub(
+        lambda found: found.group(0) if found.group(0).startswith('"') else " ", source
+    )
 
 
 def main() -> int:
@@ -36,8 +49,8 @@ def main() -> int:
         print("cannot find `pub struct DriverStatus` in src/status.rs "
               "or `pub fn exit_for_failures` in src/checks.rs")
         return 2
-    counters = COUNTER_FIELD.findall(status_struct.group(1))
-    read = set(COUNTER_READ.findall(exit_function.group(1)))
+    counters = COUNTER_FIELD.findall(strip_comments(status_struct.group(1)))
+    read = set(COUNTER_READ.findall(strip_comments(exit_function.group(1))))
     missing = [counter for counter in counters if counter not in read]
     unknown = sorted(read - set(counters))
     print(f"{len(counters)} failure counters in DriverStatus, "

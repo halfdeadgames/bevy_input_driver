@@ -133,12 +133,15 @@ def exit_for_reply_error(error, origin=None):
 
 DURATION_PATTERN = re.compile(r"\s*(\d+(?:\.\d*)?|\.\d+)\s*(ms|s|m)?\s*")
 DURATION_UNIT_SECONDS = {None: 1.0, "s": 1.0, "ms": 0.001, "m": 60.0}
+# One day: longer waits are almost surely typos, and Windows waits take at most 0xFFFFFFFE ms.
+MAXIMUM_DURATION_SECONDS = 86400.0
 
 
 def parse_duration(text):
     """Returns seconds for a plain number of seconds or a duration such as 500ms, 30s, 2m, 1.5s.
 
-    Raises argparse.ArgumentTypeError naming the text when it is neither.
+    Raises argparse.ArgumentTypeError naming the text when it is neither, or when it is longer
+    than one day (MAXIMUM_DURATION_SECONDS).
     """
     found = DURATION_PATTERN.fullmatch(str(text))
     if found is None:
@@ -146,7 +149,12 @@ def parse_duration(text):
             f"invalid duration {text!r}: write a number of seconds or a number with ms, s, or m, "
             "such as 500ms, 30s, 2m, or 1.5s"
         )
-    return float(found.group(1)) * DURATION_UNIT_SECONDS[found.group(2)]
+    seconds = float(found.group(1)) * DURATION_UNIT_SECONDS[found.group(2)]
+    if seconds > MAXIMUM_DURATION_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"duration {text!r} is too long: the most is one day (86400 seconds or 1440m)"
+        )
+    return seconds
 
 
 def split_script_error(message, source_lines):
@@ -204,6 +212,13 @@ def call_raw(port, method, parameters=None, timeout=10):
             reply = json.load(response)
     except (TimeoutError, socket.timeout) as problem:
         raise DriverTimeout(timeout) from problem
+    # HTTPError is a URLError, but the game did answer, so it must not read as a lost connection.
+    except urllib.error.HTTPError as problem:
+        problem.close()
+        raise DriverBadReply(
+            f"the game on 127.0.0.1:{port} answered {method} with HTTP error {problem.code} "
+            f"({problem.reason}) instead of a JSON-RPC reply; is another program using this port?"
+        ) from problem
     # A connection closed or reset before a full response is a lost connection, not a bad reply:
     # it is what a game that exits during a wait looks like.
     except (
@@ -633,7 +648,8 @@ def build_parser():
             "a timeout, or a game that exited with another code or an unreadable one while "
             "waiting); 2 nothing could run (bad usage, the game "
             "unreachable, an error reply from the game, or a launch failure). Durations "
-            "(--timeout) are seconds or a number with ms, s, or m, such as 500ms, 30s, 2m."
+            "(--timeout) are seconds or a number with ms, s, or m, such as 500ms, 30s, 2m, "
+            "and at most one day (1440m)."
         ),
     )
     parser.add_argument(
@@ -976,16 +992,40 @@ def show_status(arguments) -> None:
 class LaunchError(Exception):
     """Raised when the game cannot be started or never became ready.
 
-    `code` is one of "already_running", "build_failed", "port_in_use", or "not_ready".
+    `code` is one of "already_running", "build_failed", "port_in_use", "not_ready", or
+    "stale_session".
     """
 
     def __init__(self, message, code="not_ready"):
         super().__init__(message)
         self.code = code
 
+    def details(self):
+        """Returns the extra keys of the --json error object (none by default)."""
+        return {}
+
 
 class PortNeverOpened(LaunchError):
     """Raised when the game is alive but its port accepts no connection in time."""
+
+
+class NotTheGame(LaunchError):
+    """Raised instead of killing a process that may not be the session's game.
+
+    The session file is already removed when it is raised. `program` is the path the pid runs
+    (None when it could not be read) and `game` is the game path the session records (None when
+    it records none).
+    """
+
+    def __init__(self, message, pid, program, game):
+        super().__init__(message, "stale_session")
+        self.pid = pid
+        self.program = program
+        self.game = game
+
+    def details(self):
+        """Returns {"pid", "program", "game"} for the --json error object."""
+        return {"pid": self.pid, "program": self.program, "game": self.game}
 
 
 def add_launcher_parsers(commands):
@@ -1070,7 +1110,9 @@ def _windows_exit_code(kernel, handle):
 
 
 def is_process_alive(pid):
-    """True when a process with this id is running."""
+    """True when a process with this id is running. Always False for a pid of 1 or less."""
+    if not is_game_pid(pid):
+        return False
     if WINDOWS:
         kernel = _kernel32()
         handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -1089,8 +1131,27 @@ def is_process_alive(pid):
     return True
 
 
+def is_game_pid(pid):
+    """True for an int pid above 1 (not a bool).
+
+    On POSIX, os.kill(-1) signals every process the user owns, 0 signals the process group, and 1
+    is init, so no game can have those ids.
+    """
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 1
+
+
+def is_port_number(port):
+    """True for an int port from 1 to 65535 (not a bool)."""
+    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+
+
 def kill_process(pid):
-    """Ends a process at once (TerminateProcess on Windows, SIGKILL elsewhere)."""
+    """Ends a process at once (TerminateProcess on Windows, SIGKILL elsewhere).
+
+    Does nothing for a pid of 1 or less.
+    """
+    if not is_game_pid(pid):
+        return
     if WINDOWS:
         kernel = _kernel32()
         handle = kernel.OpenProcess(PROCESS_TERMINATE, False, pid)
@@ -1106,6 +1167,100 @@ def kill_process(pid):
         pass
 
 
+def program_of_process(pid):
+    """Returns the full path of the program a process runs, or None when it cannot be read."""
+    if not is_game_pid(pid):
+        return None
+    if WINDOWS:
+        return _windows_program_path(pid)
+    if sys.platform.startswith("linux"):
+        return _linux_program_path(pid)
+    if sys.platform == "darwin":
+        return _macos_program_path(pid)
+    return None
+
+
+def _windows_program_path(pid):
+    """Reads a process's program path with QueryFullProcessImageNameW."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = _kernel32()
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return None
+        return buffer.value
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _linux_program_path(pid):
+    """Reads a process's program path from /proc."""
+    try:
+        path = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+    # A program file replaced while it runs, as cargo build does, reads as "<path> (deleted)".
+    return path.removesuffix(" (deleted)")
+
+
+def _macos_program_path(pid):
+    """Reads a process's program path with ps."""
+    try:
+        finished = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    path = finished.stdout.strip()
+    return path if finished.returncode == 0 and path else None
+
+
+def session_program(session):
+    """Returns the absolute game path the session records, or None when it records none.
+
+    A relative `exe` is taken relative to the session's `cwd`.
+    """
+    exe = session.get("exe")
+    if not isinstance(exe, str) or not exe:
+        return None
+    cwd = session.get("cwd")
+    if not os.path.isabs(exe) and isinstance(cwd, str) and cwd:
+        exe = os.path.join(cwd, exe)
+    return os.path.normpath(os.path.abspath(exe))
+
+
+def program_matches(program, expected, windows=WINDOWS):
+    """True when a process's program path is the game path a session records.
+
+    Both are absolute paths; they are compared after folding `.` and `..`, and without regard to
+    case on Windows. A missing path on either side never matches.
+    """
+    if not program or not expected:
+        return False
+
+    def normalized(path):
+        folded = os.path.normpath(path)
+        return folded.casefold() if windows else folded
+
+    return normalized(program) == normalized(expected)
+
+
 def open_exit_handle(pid):
     """On Windows, opens a handle that can wait for the process and read its exit code, else None.
 
@@ -1116,10 +1271,20 @@ def open_exit_handle(pid):
     return _kernel32().OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid) or None
 
 
+# WaitForSingleObject reads 0xFFFFFFFF as "wait forever" and wraps larger values.
+LONGEST_WINDOWS_WAIT_MILLISECONDS = 0xFFFFFFFE
+
+
+def windows_wait_milliseconds(seconds):
+    """Returns `seconds` as whole milliseconds clamped to what WaitForSingleObject accepts."""
+    milliseconds = int(min(max(seconds, 0.0), LONGEST_WINDOWS_WAIT_MILLISECONDS / 1000) * 1000)
+    return min(milliseconds, LONGEST_WINDOWS_WAIT_MILLISECONDS)
+
+
 def wait_for_exit_code(handle, seconds):
     """Waits for the process behind the handle. Returns its exit code, or None on a timeout."""
     kernel = _kernel32()
-    if kernel.WaitForSingleObject(handle, int(seconds * 1000)) != 0:
+    if kernel.WaitForSingleObject(handle, windows_wait_milliseconds(seconds)) != 0:
         return None
     return _windows_exit_code(kernel, handle)
 
@@ -1237,12 +1402,19 @@ def read_session(path=SESSION_PATH):
         return None
     except (OSError, ValueError):
         record = None
-    if not isinstance(record, dict) or not isinstance(record.get("pid"), int) or not isinstance(
-        record.get("port"), int
-    ):
+    if not is_valid_session(record):
         print(f"ignoring {path}: it is not a valid session file", file=sys.stderr)
         return None
     return record
+
+
+def is_valid_session(record):
+    """True for a dict whose `pid` is above 1 and whose `port` is from 1 to 65535."""
+    return (
+        isinstance(record, dict)
+        and is_game_pid(record.get("pid"))
+        and is_port_number(record.get("port"))
+    )
 
 
 def remove_session(path=SESSION_PATH):
@@ -1450,21 +1622,69 @@ def stop_process(process):
 
 
 def send_quit(port):
-    """Sends the quit command. A game that exits before replying is fine."""
+    """Sends the quit command. A game that exits before replying is fine.
+
+    A reply that is not JSON-RPC is ignored too: the caller still waits for the process to end.
+    """
     try:
         call(port, "drive/send", ["quit"], timeout=5)
-    except (DriverUnreachable, DriverTimeout):
+    except (DriverUnreachable, DriverTimeout, DriverBadReply):
         pass
 
 
-def stop_game(session, timeout, path=SESSION_PATH):
+def runs_session_game(program, game):
+    """True when `program` is the session's game path `game`, also through a symbolic link."""
+    if game is None:
+        return False
+    return program_matches(program, game) or program_matches(program, os.path.realpath(game))
+
+
+def not_the_game_message(pid, program, game, path):
+    """Returns why a session's pid was not stopped."""
+    session_name = Path(path).as_posix()
+    game_text = Path(game).as_posix() if game else "it records no game path"
+    if program is None:
+        return (
+            f"not stopped: the program that pid {pid} runs could not be read, so it was not "
+            f"stopped (the game from {session_name} is {game_text}); the session file was "
+            "removed, so end the game yourself if it still runs"
+        )
+    return (
+        f"not stopped: pid {pid} is running {Path(program).as_posix()}, not the game from "
+        f"{session_name} ({game_text}); the session is stale and was removed"
+    )
+
+
+def refuse_unless_game(session, path, program_of=None):
+    """Returns when the session's pid runs the game the session records.
+
+    Otherwise, also when the program cannot be read, removes the session file and raises
+    NotTheGame, so a pid that the OS reused for another program is never killed.
+    """
+    pid = session["pid"]
+    program = (program_of or program_of_process)(pid)
+    game = session_program(session)
+    if runs_session_game(program, game):
+        return
+    remove_session(path)
+    raise NotTheGame(not_the_game_message(pid, program, game, path), pid, program, game)
+
+
+def stop_game(session, timeout, path=SESSION_PATH, program_of=None):
     """Quits the session's game and returns {"pid", "exit_code", "verdict", "killed"}.
 
     The exit code is read on Windows only. Elsewhere it is None and `verdict` (0 or 1, from the
     last status) stands in for it. The session file at `path` is removed at the end.
+
+    When drive/status does not confirm the session's pid, the pid is checked with
+    refuse_unless_game (using `program_of`, default program_of_process) before anything is sent
+    and again before a kill; it raises NotTheGame when the pid runs another program.
     """
     pid, port = session["pid"], session["port"]
     status = try_status(port)
+    confirmed = status is not None and status.get("pid") == pid
+    if not confirmed:
+        refuse_unless_game(session, path, program_of)
     verdict = verdict_from_status(status) if status else None
     handle = open_exit_handle(pid)
     exit_code = None
@@ -1476,6 +1696,8 @@ def stop_game(session, timeout, path=SESSION_PATH):
         else:
             exited = wait_until_gone(pid, timeout)
         if not exited:
+            if not confirmed:
+                refuse_unless_game(session, path, program_of)
             kill_process(pid)
     finally:
         close_exit_handle(handle)
@@ -1507,12 +1729,16 @@ def no_game_message(session, path, exit_code, last_log_line):
     return text
 
 
-def quit_without_game(arguments, message, started):
-    """Prints why there is no game to quit and exits with EXIT_NOT_RUN."""
+def quit_without_game(arguments, message, started, code="no_game", **extra):
+    """Prints why there is no game to quit and exits with EXIT_NOT_RUN.
+
+    Under --json the object is {"ok": false, "error": <code>, "message", "elapsed_ms"} plus any
+    `extra` keys.
+    """
     if arguments.json:
         elapsed = elapsed_milliseconds(started)
-        reply = {"ok": False, "error": "no_game", "message": message, "elapsed_ms": elapsed}
-        print(json.dumps(reply))
+        reply = {"ok": False, "error": code, "message": message, "elapsed_ms": elapsed}
+        print(json.dumps(dict(reply, **extra)))
     print(message, file=sys.stderr)
     sys.exit(EXIT_NOT_RUN)
 
@@ -1552,7 +1778,10 @@ def quit_game(arguments):
         else:
             print(f"ok quit sent to port {port} (no session, so the exit was not tracked)")
         return
-    result = stop_game(session, arguments.timeout, path)
+    try:
+        result = stop_game(session, arguments.timeout, path)
+    except NotTheGame as problem:
+        quit_without_game(arguments, str(problem), started, problem.code, **problem.details())
     code = quit_exit_status(result)
     if arguments.json:
         print(json.dumps(dict(result, ok=code == 0, elapsed_ms=elapsed_milliseconds(started))))
@@ -1731,10 +1960,11 @@ def launch_game(arguments):
 def fail_launch(arguments, problem):
     """With --json prints {"ok": false, "error": <code>, "message": ...}, then exits.
 
-    The exit code is EXIT_NOT_RUN.
+    The object also has the problem's details() keys. The exit code is EXIT_NOT_RUN.
     """
     if arguments.json:
-        print(json.dumps({"ok": False, "error": problem.code, "message": str(problem)}))
+        reply = {"ok": False, "error": problem.code, "message": str(problem)}
+        print(json.dumps(dict(reply, **problem.details())))
     sys.exit(EXIT_NOT_RUN)
 
 

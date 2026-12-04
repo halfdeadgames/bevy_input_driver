@@ -12,6 +12,7 @@ error when one fails. It uses only the standard library and needs `drive.py` nex
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import shutil
@@ -191,8 +192,8 @@ class Game:
     def rpc(self, method: str, params: Any = None, timeout: float = 10.0) -> Any:
         """Sends one JSON-RPC 2.0 request and returns its result.
 
-        Raises DriveError on an error reply (with the game's message) or when the game cannot
-        be reached within `timeout` seconds.
+        Raises DriveError on an error reply (with the game's message), when the game cannot
+        be reached within `timeout` seconds, or when the reply is not a JSON-RPC object.
         """
         body: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
         if params is not None:
@@ -210,11 +211,30 @@ class Game:
             raise DriveError(
                 f"{method}: no reply from the game within {timeout:g} seconds"
             ) from problem
-        except (urllib.error.URLError, ConnectionError, ValueError) as problem:
+        # HTTPError is a URLError, but the game did answer, so it must not read as unreachable.
+        except urllib.error.HTTPError as problem:
+            problem.close()
+            raise DriveError(
+                f"{method}: the game on 127.0.0.1:{self.port} answered with HTTP error "
+                f"{problem.code} ({problem.reason}) instead of a JSON-RPC reply; is another "
+                "program using this port?"
+            ) from problem
+        # A connection cut before a full reply is what a game that exits mid-call looks like.
+        except (urllib.error.URLError, OSError, http.client.IncompleteRead) as problem:
             raise DriveError(
                 f"{method}: cannot reach the game on 127.0.0.1:{self.port} ({problem}). "
                 "Is it running with the input driver active?"
             ) from problem
+        except (ValueError, http.client.HTTPException) as problem:
+            raise DriveError(
+                f"{method}: the game on 127.0.0.1:{self.port} did not answer with JSON "
+                f"({problem}); is another program using this port?"
+            ) from problem
+        if not isinstance(reply, dict):
+            raise DriveError(
+                f"{method}: the game on 127.0.0.1:{self.port} answered with something that is "
+                "not a JSON-RPC object"
+            )
         if "error" in reply:
             error = reply["error"]
             message = error.get("message") if isinstance(error, dict) else None

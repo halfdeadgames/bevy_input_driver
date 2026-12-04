@@ -752,14 +752,14 @@ class GameExitDuringWaitTests(JsonOutputTestCase):
 class GameVerdictFallbackTests(JsonOutputTestCase):
     """When the exit code is unreadable, the game's own verdict line in game.log decides."""
 
-    def finish(self, log_text, as_json, session_port=5000, status_pid=1, custom_log=False):
+    def finish(self, log_text, as_json, session_port=5000, status_pid=4120, custom_log=False):
         with tempfile.TemporaryDirectory() as folder:
             session_path = Path(folder) / "session.json"
             log_name = "custom.txt" if custom_log else "game.log"
             if session_port is not None:
                 drive.write_session(
                     drive.session_record(
-                        1, session_port, None, "g", [], str(Path(folder) / log_name), "c"
+                        4120, session_port, None, "g", [], str(Path(folder) / log_name), "c"
                     ),
                     session_path,
                 )
@@ -904,6 +904,285 @@ class QuitWithoutSessionTests(JsonOutputTestCase):
         self.assertEqual(code, drive.EXIT_NOT_RUN)
         reply = only_object(self, output)
         self.assertEqual((reply["ok"], reply["error"]), (False, "no_game"))
+
+
+class ProgramMatchTests(unittest.TestCase):
+    game = os.path.abspath(os.path.join("target", "debug", "my_game.exe"))
+
+    def test_same_path_matches(self):
+        self.assertTrue(drive.program_matches(self.game, self.game))
+
+    def test_dots_are_folded(self):
+        folded = os.path.join(os.path.dirname(self.game), ".", "..", "debug", "my_game.exe")
+        self.assertTrue(drive.program_matches(folded, self.game))
+
+    def test_case_is_ignored_on_windows_only(self):
+        upper = self.game.upper()
+        self.assertTrue(drive.program_matches(upper, self.game, windows=True))
+        self.assertFalse(drive.program_matches(upper, self.game, windows=False))
+
+    def test_another_program_does_not_match(self):
+        other = os.path.abspath(os.path.join("Editor", "editor.exe"))
+        self.assertFalse(drive.program_matches(other, self.game))
+
+    def test_a_missing_path_never_matches(self):
+        self.assertFalse(drive.program_matches(None, self.game))
+        self.assertFalse(drive.program_matches(self.game, None))
+        self.assertFalse(drive.program_matches("", ""))
+
+    def test_relative_exe_is_taken_from_the_session_cwd(self):
+        cwd = os.path.abspath("project")
+        session = {"exe": os.path.join("target", "game.exe"), "cwd": cwd}
+        self.assertEqual(
+            drive.session_program(session), os.path.join(cwd, "target", "game.exe")
+        )
+
+    def test_session_without_exe_has_no_program(self):
+        self.assertIsNone(drive.session_program({"pid": 4120}))
+
+
+class UnconfirmedKillTests(JsonOutputTestCase):
+    """A session pid whose port is silent is killed only when it runs the recorded game."""
+
+    game = os.path.abspath(os.path.join("target", "debug", "my_game.exe"))
+    editor = os.path.abspath(os.path.join("Program Files", "Editor", "editor.exe"))
+
+    def session_file(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "session.json"
+        record = drive.session_record(4120, 5000, None, self.game, [], "game.log", folder.name)
+        drive.write_session(record, path)
+        return path
+
+    def quit_arguments(self, path, as_json=False):
+        return argparse.Namespace(port=None, session_path=path, json=as_json, timeout=0.1)
+
+    def run_quit(self, program, as_json=False):
+        """Runs quit with every process call mocked; returns (code, output, errors, kills, path)."""
+        path = self.session_file()
+        kills = []
+        with mock.patch.object(drive, "is_process_alive", return_value=True), mock.patch.object(
+            drive, "try_status", return_value=None
+        ), mock.patch.object(drive, "program_of_process", return_value=program), mock.patch.object(
+            drive, "open_exit_handle", return_value=None
+        ), mock.patch.object(drive, "wait_until_gone", return_value=False), mock.patch.object(
+            drive, "send_quit"
+        ), mock.patch.object(drive, "kill_process", side_effect=kills.append):
+            code, output, errors = invoke(
+                drive.quit_game, self.quit_arguments(path, as_json)
+            )
+        return code, output, errors, kills, path
+
+    def test_another_program_is_not_killed(self):
+        code, _, errors, kills, path = self.run_quit(self.editor)
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        self.assertEqual(kills, [])
+        self.assertFalse(path.exists())
+        self.assertIn(f"not stopped: pid 4120 is running {Path(self.editor).as_posix()}", errors)
+        self.assertIn("the session is stale and was removed", errors)
+
+    def test_an_unreadable_program_is_not_killed(self):
+        code, _, errors, kills, path = self.run_quit(None)
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        self.assertEqual(kills, [])
+        self.assertFalse(path.exists())
+        self.assertIn("could not be read, so it was not stopped", errors)
+
+    def test_json_object_names_the_pid_and_both_programs(self):
+        code, output, _, _, _ = self.run_quit(self.editor, as_json=True)
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        reply = only_object(self, output)
+        self.assertEqual((reply["ok"], reply["error"], reply["pid"]), (False, "stale_session", 4120))
+        self.assertEqual((reply["program"], reply["game"]), (self.editor, self.game))
+        self.assertIn("elapsed_ms", reply)
+
+    def test_the_recorded_game_is_still_killed_when_it_hangs(self):
+        code, _, _, kills, _ = self.run_quit(self.game)
+        self.assertEqual(code, drive.EXIT_FAILED)
+        self.assertEqual(kills, [4120])
+
+    def test_launch_replace_does_not_kill_another_program(self):
+        path = self.session_file()
+        arguments = argparse.Namespace(session_path=path, replace=True, json=True)
+        kills = []
+        with mock.patch.object(drive, "is_process_alive", return_value=True), mock.patch.object(
+            drive, "try_status", return_value=None
+        ), mock.patch.object(
+            drive, "program_of_process", return_value=self.editor
+        ), mock.patch.object(drive, "kill_process", side_effect=kills.append):
+            with self.assertRaises(drive.NotTheGame) as caught:
+                drive.clear_old_session(arguments)
+        self.assertEqual(kills, [])
+        self.assertEqual(caught.exception.code, "stale_session")
+        self.assertFalse(path.exists())
+        code, output, _ = invoke(drive.fail_launch, arguments, caught.exception)
+        self.assertEqual(code, drive.EXIT_NOT_RUN)
+        self.assertEqual(only_object(self, output)["program"], self.editor)
+
+    def test_a_confirmed_game_is_not_checked(self):
+        session = {"pid": 4120, "port": 5000}
+        reader = mock.Mock(return_value=None)
+        kills = []
+        with mock.patch.object(drive, "try_status", return_value={"pid": 4120}), mock.patch.object(
+            drive, "open_exit_handle", return_value=None
+        ), mock.patch.object(drive, "wait_until_gone", return_value=False), mock.patch.object(
+            drive, "send_quit"
+        ), mock.patch.object(drive, "kill_process", side_effect=kills.append):
+            result = drive.stop_game(session, 0.1, Path("/nonexistent/s.json"), reader)
+        reader.assert_not_called()
+        self.assertEqual((result["killed"], kills), (True, [4120]))
+
+
+class BadSessionRecordTests(unittest.TestCase):
+    def read(self, pid, port):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "session.json"
+            path.write_text(json.dumps({"version": 1, "pid": pid, "port": port}))
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                record = drive.read_session(path)
+        return record, errors.getvalue()
+
+    def test_pids_of_one_or_less_and_bools_are_refused(self):
+        for pid in (-1, 0, 1, True, False, 4.5, "4120"):
+            record, errors = self.read(pid, 5000)
+            self.assertIsNone(record, repr(pid))
+            self.assertIn("not a valid session file", errors)
+
+    def test_ports_outside_1_to_65535_and_bools_are_refused(self):
+        for port in (0, -5, 65536, True, None):
+            record, _ = self.read(4120, port)
+            self.assertIsNone(record, repr(port))
+
+    def test_a_good_record_is_read(self):
+        record, errors = self.read(4120, 65535)
+        self.assertEqual((record["pid"], record["port"], errors), (4120, 65535, ""))
+
+    def test_process_helpers_never_signal_pid_one_or_less(self):
+        with mock.patch.object(drive.os, "kill") as kill, mock.patch.object(
+            drive, "_kernel32"
+        ) as kernel:
+            for pid in (-1, 0, 1, True):
+                drive.kill_process(pid)
+                self.assertFalse(drive.is_process_alive(pid))
+                self.assertIsNone(drive.program_of_process(pid))
+        kill.assert_not_called()
+        kernel.assert_not_called()
+
+
+class HttpErrorTests(JsonOutputTestCase):
+    send_reply = b'{"jsonrpc":"2.0","id":1,"result":{"queued":1,"ids":[1]}}'
+
+    def http_error(self, code=500, reason="Internal Server Error"):
+        return drive.urllib.error.HTTPError(
+            "http://127.0.0.1:5000/", code, reason, {}, io.BytesIO(b"internal error")
+        )
+
+    def test_an_http_error_is_a_bad_reply_naming_the_status(self):
+        for code, reason in ((500, "Internal Server Error"), (404, "Not Found")):
+            with mock.patch.object(
+                drive.urllib.request, "urlopen", side_effect=self.http_error(code, reason)
+            ):
+                with self.assertRaises(drive.DriverBadReply) as caught:
+                    drive.call_raw(5000, "drive/wait")
+            self.assertIn(f"HTTP error {code} ({reason})", str(caught.exception))
+
+    def test_run_exits_2_and_never_says_the_game_exited(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "a.drive"
+            script.write_text("wait_seconds 1\n", encoding="utf-8")
+            log = Path(folder) / "game.log"
+            log.write_text("[drive] PASS old.drive\n", encoding="utf-8")
+            argv = [
+                "drive.py", "--port", "5000", "--session", str(Path(folder) / "session.json"),
+                "run", str(script),
+            ]
+            replies = [io.BytesIO(self.send_reply), self.http_error()]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                drive.urllib.request, "urlopen", side_effect=replies
+            ):
+                code, output, errors = invoke(drive.main)
+        self.assertEqual(code, drive.EXIT_BRP_ERROR)
+        self.assertNotIn("PASS", output)
+        self.assertNotIn("the game exited", output + errors)
+        self.assertIn("HTTP error 500", errors)
+
+
+class CounterCheckerTests(unittest.TestCase):
+    def check(self, status_body, exit_body):
+        import check_failure_counters
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "src"
+            source.mkdir()
+            (source / "status.rs").write_text(
+                f"pub struct DriverStatus {{\n{status_body}\n}}\n", encoding="utf-8"
+            )
+            (source / "checks.rs").write_text(
+                "pub fn exit_for_failures(status: &DriverStatus) -> AppExit {\n"
+                f"{exit_body}\n}}\n",
+                encoding="utf-8",
+            )
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", ["check", folder]):
+                with contextlib.redirect_stdout(output):
+                    code = check_failure_counters.main()
+        return code, output.getvalue()
+
+    def test_a_counter_named_only_in_a_comment_is_missing(self):
+        code, output = self.check(
+            "    pub new_failed: u64,",
+            "    // status.new_failed\n    /* status.new_failed */\n    AppExit::Success",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("MISSING\tnew_failed", output)
+
+    def test_any_integer_type_and_visibility_counts(self):
+        fields = "\n".join(
+            [
+                "    pub a_failed: u32,",
+                "    pub(crate) b_failed: usize,",
+                "    c_failed: i64,",
+                "    pub d_failed: u64,",
+                "    // pub old_failed: u64,",
+            ]
+        )
+        code, output = self.check(fields, "    if status.d_failed > 0 { return; }")
+        self.assertEqual(code, 1)
+        self.assertTrue(output.startswith("4 failure counters in DriverStatus, 1 read"), output)
+        for name in ("a_failed", "b_failed", "c_failed"):
+            self.assertIn(f"MISSING\t{name}", output)
+
+    def test_a_slash_pair_inside_a_string_is_not_a_comment(self):
+        code, output = self.check(
+            "    pub a_failed: u64,",
+            '    let url = "http://x"; if status.a_failed > 0 { return; }',
+        )
+        self.assertEqual(code, 0, output)
+
+
+class WindowsWaitTests(unittest.TestCase):
+    def test_milliseconds_are_clamped_below_infinite(self):
+        self.assertEqual(drive.windows_wait_milliseconds(1.5), 1500)
+        self.assertEqual(drive.windows_wait_milliseconds(0), 0)
+        self.assertEqual(drive.windows_wait_milliseconds(-3), 0)
+        for seconds in (4294967.295, 10.0**9, float("inf")):
+            self.assertEqual(drive.windows_wait_milliseconds(seconds), 0xFFFFFFFE)
+
+    def test_durations_longer_than_a_day_are_usage_errors(self):
+        self.assertEqual(drive.parse_duration("1440m"), 86400.0)
+        for text in ("86401", "1441m", "9" * 400):
+            with self.assertRaises(argparse.ArgumentTypeError) as caught:
+                drive.parse_duration(text)
+            self.assertIn("the most is one day", str(caught.exception))
+
+    def test_quit_with_a_huge_timeout_exits_2(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
+            drive.build_parser().parse_args(["quit", "--timeout", "100000"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("too long", errors.getvalue())
 
 
 if __name__ == "__main__":

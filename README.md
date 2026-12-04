@@ -172,9 +172,9 @@ With `--json`, every exit path prints exactly one JSON object on standard output
 
 - `unreachable`: the game does not answer on the port (exit 2).
 - `error_reply`: the game answered with an error (exit 2; `details` holds the error object).
-- `bad_reply`: the answer was not JSON or not a JSON-RPC object (exit 2).
+- `bad_reply`: the answer was not JSON, was not a JSON-RPC object, or was an HTTP error status such as 500 (exit 2).
 - `timeout`: the game accepted the connection but did not reply in time (exit 1).
-- `stale_session`: the session file names a game that is gone (exit 2).
+- `stale_session`: the session file names a game that is gone, or a pid that now runs another program (exit 2). When the error comes from `quit` or `launch --replace`, the object also has `pid`, `program` (null when it could not be read), and `game`.
 - `bad_input`: a JSON argument could not be read (exit 2).
 - `bad_file`: a script file is missing, is a folder, is not valid UTF-8, or has a bad `.jsonl` line under `send-file` (exit 2).
 - `no_commands`: `run` was given a file with no commands (exit 2).
@@ -184,7 +184,7 @@ With `--json`, every exit path prints exactly one JSON object on standard output
 - `interrupted`: Ctrl-C (exit 130).
 - `already_running`, `build_failed`, `port_in_use`, `not_ready`, and `session_failed`: launch failures (exit 2).
 
-Every `--timeout` takes a plain number of seconds or a duration: `500ms`, `30s`, `2m`, or `1.5s`. Text that is neither is a usage error that names the value (exit 2).
+Every `--timeout` takes a plain number of seconds or a duration: `500ms`, `30s`, `2m`, or `1.5s`, and at most one day (`1440m`). A value that is neither, or a duration longer than one day, is a usage error that names the value (exit 2).
 
 #### Output of send and send-file
 
@@ -323,6 +323,7 @@ When `--port` is not given, every `drive.py` action reads the file. It checks th
 - Elsewhere it cannot read the exit code. It reports the verdict from the last status instead (1 when any `*_failed` counter is above 0, else 0): `ok quit verdict=0 (exit code not readable on this OS)`, or `quit verdict=1 (exit code not readable on this OS; the driver's verdict)`.
 - With `--json`, the object has `pid`, `exit_code`, `verdict`, `killed`, `ok` (true when the result is 0), and `elapsed_ms`.
 - If it had to kill the game, it prints `killed pid=N after 10s` and exits 1.
+- When `drive/status` does not confirm the session's pid, `quit` (and `launch --replace`) first checks that the pid still runs the game path in the session file, because the OS may have given the pid to another program. If the pid runs another program, or its program cannot be read, nothing is stopped. The command removes the session file and exits 2 with `not stopped: pid 4120 is running C:/Program Files/Editor/editor.exe, not the game from .drive/session.json (C:/game/target/debug/my_game.exe); the session is stale and was removed`.
 - Its exit code is 0 when the game exited with code 0. It is 1 when the game exited with any other code, was killed, or (when the code cannot be read) the driver's verdict was 1. The real code is in the message and in `--json` as `exit_code`. A test runner can use `drive.py quit` as the pass or fail result.
 - When there is no game to quit, it exits 2. If the session file names a pid that has already exited, it says so, with the exit code when it can be read and the last line of the game log: `no game is running: pid 18244 (from .drive/session.json) has exited with code 101. Last log line: thread 'main' panicked at src/shop.rs:57 ...`. It removes the stale session file.
 - With `--port` and no session, it sends `quit` and reports only that it was sent. If nothing answers on that port, it exits 2. With `--json` it prints `{"ok": true, "sent": true, "port": N, "tracked": false, "elapsed_ms": M}`.
