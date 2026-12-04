@@ -1241,6 +1241,142 @@ mod tests {
         );
     }
 
+    fn clear_like_drive_clear(app: &mut App) {
+        let world = app.world_mut();
+        let mut status = world.remove_resource::<DriverStatus>().expect("status");
+        crate::remote::clear_queue(&mut status, &mut world.resource_mut::<DriverQueue>());
+        world.insert_resource(status);
+    }
+
+    #[test]
+    fn clearing_script_commands_still_quits_with_an_error_naming_the_clear() {
+        let mut app = wait_until_app();
+        app.add_message::<AppExit>();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &["key_down KeyA", "key_up KeyA", "key_down KeyB", "quit"],
+        );
+        clear_like_drive_clear(&mut app);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.script_clears_failed, 1);
+        assert_eq!(
+            status.errors,
+            vec!["drive/clear dropped 4 commands of scripts/test.drive".to_owned()]
+        );
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::error()]);
+    }
+
+    #[test]
+    fn clearing_only_the_added_end_of_script_quit_still_quits_with_success() {
+        let mut app = wait_until_app();
+        app.add_message::<AppExit>();
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .enqueue_sourced_commands([SourcedCommand {
+                source: "scripts/test.drive".to_owned(),
+                line: None,
+                text: "quit".to_owned(),
+                always: true,
+                command: crate::commands::DriverCommand::Quit {},
+            }]);
+        clear_like_drive_clear(&mut app);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.script_clears_failed, 0);
+        assert!(status.errors.is_empty(), "{:?}", status.errors);
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+    }
+
+    // Puts the app in the state after the executor popped a `quit` and began waiting for
+    // screenshots: the quit command is running and the queue holds the quit wait.
+    fn app_with_a_waiting_quit(source: &str, line: Option<usize>) -> App {
+        let mut app = wait_until_app();
+        app.add_message::<AppExit>();
+        let origin = std::sync::Arc::new(crate::steps::CommandOrigin {
+            id: 1,
+            source: source.to_owned(),
+            line,
+            text: "quit".to_owned(),
+            always: true,
+            is_wait: false,
+        });
+        app.world_mut()
+            .resource_mut::<DriverStatus>()
+            .begin_command(origin);
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .begin_quit_wait(std::time::Instant::now());
+        app
+    }
+
+    #[test]
+    fn clearing_during_the_added_end_of_script_quit_still_quits_with_success() {
+        let mut app = app_with_a_waiting_quit("scripts/test.drive", None);
+        clear_like_drive_clear(&mut app);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.script_clears_failed, 0);
+        assert!(status.errors.is_empty(), "{:?}", status.errors);
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn clearing_during_an_explicit_script_quit_line_still_quits_with_success() {
+        let mut app = app_with_a_waiting_quit("scripts/test.drive", Some(3));
+        clear_like_drive_clear(&mut app);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.script_clears_failed, 0);
+        assert!(status.errors.is_empty(), "{:?}", status.errors);
+        assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
+    }
+
+    #[test]
+    fn clearing_during_a_quit_sent_over_drive_send_cancels_it() {
+        let mut app = app_with_a_waiting_quit(crate::remote::SEND_SOURCE, None);
+        clear_like_drive_clear(&mut app);
+        update_until_idle(&mut app);
+
+        assert_eq!(
+            app.world().resource::<DriverStatus>().script_clears_failed,
+            0
+        );
+        assert!(written::<AppExit>(&app).is_empty());
+    }
+
+    #[test]
+    fn clearing_a_quit_sent_over_drive_send_cancels_it() {
+        let mut app = wait_until_app();
+        app.add_message::<AppExit>();
+        enqueue_lines(&mut app, "drive/send", &["quit"]);
+        clear_like_drive_clear(&mut app);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.script_clears_failed, 0);
+        assert!(written::<AppExit>(&app).is_empty());
+    }
+
+    #[test]
+    fn clearing_a_live_queue_without_a_script_does_not_quit() {
+        let mut app = wait_until_app();
+        app.add_message::<AppExit>();
+        enqueue_lines(&mut app, "drive/send", &["key_down KeyA", "key_up KeyA"]);
+        clear_like_drive_clear(&mut app);
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.script_clears_failed, 0);
+        assert!(status.errors.is_empty(), "{:?}", status.errors);
+        assert!(written::<AppExit>(&app).is_empty());
+    }
+
     #[test]
     fn quit_waits_for_pending_screenshots() {
         let mut app = wait_until_app();

@@ -1068,6 +1068,52 @@ impl DriverQueue {
         self.steps.push_back(DriverStep::EndFrame);
     }
 
+    /// Clears like `clear_and_release_all`, but a run that belongs to a launch script still ends:
+    /// when the queue held a script line command, a `quit` from a script source, or a pending
+    /// `quit`, or when the `running` command came from a script line, or is a script `quit` that
+    /// already waits for screenshots, a `quit` is queued after the release.
+    pub(crate) fn clear_keeping_script_quit(&mut self, running: Option<&CommandOrigin>) {
+        // A `quit` that came from `drive/send` is cancelled by the clear, as in a live run.
+        let running_from_script_source =
+            running.is_some_and(|origin| origin.source != crate::remote::SEND_SOURCE);
+        let running_from_script = running.is_some_and(|origin| origin.line.is_some())
+            || (running_from_script_source && self.wait.quit_deadline.is_some());
+        let mut from_script_source = running_from_script_source;
+        let mut queued_script_part = false;
+        for step in &self.steps {
+            match step {
+                DriverStep::BeginCommand(origin) => {
+                    from_script_source = origin.source != crate::remote::SEND_SOURCE;
+                    queued_script_part |= origin.line.is_some();
+                }
+                DriverStep::Quit => queued_script_part |= from_script_source,
+                _ => {}
+            }
+        }
+        // `quit_pending` is only set by a stop that involved a launch script.
+        let ends_the_run = running_from_script || self.quit_pending || queued_script_part;
+        self.clear_and_release_all();
+        if ends_the_run {
+            self.quit_pending = true;
+            self.steps.extend(then_end_frame(DriverStep::Quit));
+        }
+    }
+
+    /// True when the running command has nothing left but its `quit`: the `quit` already waits for
+    /// screenshots, or only the `quit` step (and frame ends) remain before the next command.
+    pub(crate) fn running_command_only_quits(&self) -> bool {
+        if self.wait.quit_deadline.is_some() {
+            return true;
+        }
+        let mut remaining = self
+            .steps
+            .iter()
+            .take_while(|step| !matches!(step, DriverStep::BeginCommand(_)))
+            .filter(|step| **step != DriverStep::EndFrame)
+            .peekable();
+        remaining.peek().is_some() && remaining.all(|step| *step == DriverStep::Quit)
+    }
+
     /// Records whether a `step_frames` command has unpaused time and not yet paused it again.
     pub fn set_stepping_frames(&mut self, stepping_frames: bool) {
         self.stepping_frames = stepping_frames;

@@ -367,7 +367,8 @@ pub fn queue_check_wait_evaluation(commands: &mut Commands, evaluation: CheckEva
 
 /// The exit a `quit` produces: an error exit when any check, target, remote call,
 /// `wait_until_drawn`, `log`, `read`, `save_state`, `load_state`, screenshot, input, clipboard,
-/// window, or time command has failed, else success.
+/// window, or time command has failed, or a `drive/clear` dropped launch script commands, else
+/// success.
 #[must_use]
 pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
     if status.checks_failed > 0
@@ -382,6 +383,7 @@ pub fn exit_for_failures(status: &DriverStatus) -> AppExit {
         || status.clipboard_operations_failed > 0
         || status.window_operations_failed > 0
         || status.time_operations_failed > 0
+        || status.script_clears_failed > 0
     {
         AppExit::error()
     } else {

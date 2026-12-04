@@ -237,6 +237,11 @@ pub struct DriverStatus {
     /// capped, and `drive/clear` does not reset it, because a `quit` turns any failure into exit
     /// code 1.
     pub time_operations_failed: u64,
+    /// `drive/clear` calls that dropped commands from a launch script. Each call counts once, so
+    /// the run ends with exit code 1 instead of hanging or passing with lines never run. Never
+    /// capped, and `drive/clear` does not reset it, because a `quit` turns any failure into exit
+    /// code 1.
+    pub script_clears_failed: u64,
     /// The latest 200 command results, oldest first. A `screenshot` result carries a `value` of
     /// `{"path", "region", "clipped"}`; see [`crate::screenshot::screenshot_result_value`]. `drive/clear` adds a `skipped` result, with
     /// the message `dropped by drive/clear`, for each command it drops and for the one that was
@@ -574,6 +579,24 @@ impl DriverStatus {
         self.drawn_waits_failed += 1;
         let error = self.note_command_failure(message.clone(), reason_after_name(&message));
         self.record_error(error);
+    }
+}
+
+impl DriverStatus {
+    /// Counts a `drive/clear` that dropped `dropped` commands of the launch script `source` in
+    /// [`DriverStatus::script_clears_failed`] and adds
+    /// `drive/clear dropped <dropped> commands of <source>` to [`DriverStatus::errors`].
+    pub(crate) fn note_script_clear_failure(&mut self, dropped: usize, source: &str) {
+        self.script_clears_failed += 1;
+        let noun = if dropped == 1 { "command" } else { "commands" };
+        self.record_error(format!("drive/clear dropped {dropped} {noun} of {source}"));
+    }
+
+    /// True when the command that is running now has already reported a failure.
+    pub(crate) fn active_command_failed(&self) -> bool {
+        self.active_command
+            .as_ref()
+            .is_some_and(|active| active.failed)
     }
 }
 
@@ -1051,7 +1074,9 @@ mod tests {
         status.note_operation_failure(FailedOperation::Clipboard, "clipboard_set", "no plugin");
         status.note_operation_failure(FailedOperation::Window, "resize", "too big");
         status.note_operation_failure(FailedOperation::Time, "time", "bad speed");
+        status.note_script_clear_failure(2, "scripts/menu.drive");
         let json = serde_json::to_value(&status).expect("status should serialize");
+        assert_eq!(json["script_clears_failed"], 1);
         assert_eq!(json["inputs_failed"], 1);
         assert_eq!(json["clipboard_operations_failed"], 1);
         assert_eq!(json["window_operations_failed"], 1);

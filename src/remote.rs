@@ -22,7 +22,7 @@ use crate::{
     plugin::{DriverIdle, DriverWithoutRemote},
     real_input::RealInputBlocking,
     status::DriverStatus,
-    steps::{DriverQueue, SourcedCommand},
+    steps::{CommandOrigin, DriverQueue, SourcedCommand},
     text_script::{closest, did_you_mean, parse_marked_text_line, strip_text_comment},
 };
 
@@ -442,12 +442,39 @@ fn clear_method(
     blocking: Res<RealInputBlocking>,
 ) -> BrpResult {
     require_no_parameters(CLEAR_METHOD, parameters.as_ref())?;
-    let dropped = queue.queued_command_origins();
-    queue.clear_and_release_all();
-    status.note_cleared_commands(&dropped);
+    clear_queue(&mut status, &mut queue);
     status.synchronize_with_queue(&queue);
     status.real_input_blocked = blocking.is_blocked();
     status_json(&status)
+}
+
+// Drops everything queued and records the dropped commands as skipped. A launch script's run must
+// still end, so the queue keeps a `quit`, and dropping a command that came from a script line is
+// a failure. The running command counts as dropped when it came from a script line and has not
+// failed already, because the clear cuts off the rest of it.
+pub(crate) fn clear_queue(status: &mut DriverStatus, queue: &mut DriverQueue) {
+    let running = status.active_origin().cloned();
+    // A running `quit` is never a dropped command: the clear keeps it, so a passing run passes.
+    let running_failed = status.active_command_failed() || queue.running_command_only_quits();
+    let dropped = queue.queued_command_origins();
+    queue.clear_keeping_script_quit(running.as_ref());
+    let dropped_script_commands: Vec<&CommandOrigin> = running
+        .iter()
+        .filter(|origin| origin.line.is_some() && !running_failed)
+        .chain(
+            dropped
+                .iter()
+                .map(|origin| &**origin)
+                .filter(|origin| origin.line.is_some()),
+        )
+        .collect();
+    let failure = dropped_script_commands
+        .first()
+        .map(|first| (dropped_script_commands.len(), first.source.clone()));
+    status.note_cleared_commands(&dropped);
+    if let Some((count, source)) = failure {
+        status.note_script_clear_failure(count, &source);
+    }
 }
 
 const DEFAULT_WAIT_TIMEOUT_SECONDS: f64 = 30.0;
