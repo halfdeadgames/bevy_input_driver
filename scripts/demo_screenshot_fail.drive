@@ -4,6 +4,8 @@
 # Run from the crate folder:
 #   cargo run --example driver_demo -- --drive-script scripts/demo_screenshot_fail.drive --seed 42
 # expected exit code: 1
+# expected output: [drive] FAIL demo_screenshot_fail.drive
+# expected output: screenshot Cargo.toml/shot.png: cannot create folder
 # Expected: an error naming the path, no file is written, and exit code 1. `quit` waits for the
 # pending capture, so the failure is counted before the exit.
 wait_until_drawn

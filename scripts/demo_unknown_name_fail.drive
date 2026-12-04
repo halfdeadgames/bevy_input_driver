@@ -2,7 +2,8 @@
 # the crate folder:
 #   cargo run --example driver_demo -- --drive-script scripts/demo_unknown_name_fail.drive --seed 42
 # expected exit code: 2
-# Expected: one error for line 8 (with a did-you-mean hint for button_is_green) and one for line 9,
+# expected output: [drive] FAIL demo_unknown_name_fail.drive: script not run
+# Expected: one error for line 9 (with a did-you-mean hint for button_is_green) and one for line 10,
 # nothing runs, and the process exits with code 2.
 wait_until_drawn
 expect button_is_gren == false

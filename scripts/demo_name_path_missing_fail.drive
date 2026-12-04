@@ -2,6 +2,7 @@
 # real path. Run from the crate folder:
 #   cargo run --example driver_demo -- --drive-script scripts/demo_name_path_missing_fail.drive --seed 42
 # expected exit code: 1
+# expected output: [drive] FAIL demo_name_path_missing_fail.drive (line 10)
 # Expected: the click reports `no entity named "Slot 9" inside "Inventory"; did you mean
 # "Inventory/Slot 0"?` (the suggestion appears because "Slot 9" is one character from "Slot 0"),
 # no input is sent, and the process exits with code 1.

@@ -4,6 +4,7 @@
 // Expected: the misspelled method name fails with an error listing the registered methods, the
 // score stays 0 so the last check fails too, and the process exits with code 1.
 // Continue mode, so the check after the failed remote call still runs and reports too.
+// expected output: [drive] FAIL demo_remote_fail.jsonl (line 11)
 {"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 {"command":"expect","check":"demo_score","equals":0}

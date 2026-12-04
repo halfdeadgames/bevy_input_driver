@@ -5,6 +5,7 @@
 // target each report `no entity named "missing"`, and the expect reports
 // `entity_named must be a string, got 5`.
 // Continue mode, so one run reports all three errors instead of stopping at the first.
+// expected output: [drive] FAIL demo_entity_named_fail.jsonl (line 11)
 {"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 {"command":"remote","method":"world.mutate_components","params":{"entity":{"entity_named":"missing"},"component":"driver_demo::ToggleButton","path":".is_green","value":true}}

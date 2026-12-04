@@ -356,7 +356,7 @@ A game repo should add `.drive/` to its `.gitignore`.
 The tools in `tools/`:
 
 - `drive.py`: drives a running game from a shell (send, run, wait, launch, quit, list).
-- `run_demo_scripts.py`: runs every script in `scripts/` through the demo and checks each exit code.
+- `run_demo_scripts.py`: runs every script in `scripts/` through the demo and checks its exit code. A script that should exit 1 must also print a `[drive] FAIL` verdict line other than "script not run". Any text on the `# expected output:` lines near the top of a script (`// expected output:` in a .jsonl) must appear in the game's output.
 - `check_format_examples.py`: checks that the examples in `docs/script-format.md` match `tests/data/script_format_examples.tsv`.
 - `check_failure_counters.py`: checks that every kind of failure has its own `*_failed` counter.
 - `command_table.py`: prints a markdown outline of every script command from `src/commands.rs`.

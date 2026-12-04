@@ -3,6 +3,7 @@
 //   cargo run --example driver_demo -- --drive-script scripts/demo_state_fail.jsonl --seed 42
 // Expected: four errors appear and the process exits with code 1.
 // Continue mode, so one run reports all four errors instead of stopping at the first.
+// expected output: [drive] FAIL demo_state_fail.jsonl (line 10)
 {"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 // Wrong state value: the demo starts Idle, so this reports `expected "Paused", got "Idle"`.

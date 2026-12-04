@@ -2,6 +2,7 @@
 # crate folder:
 #   cargo run --example driver_demo -- --drive-script scripts/demo_contains_fail.drive --seed 42
 # Expected: one check fails and the process exits with code 1.
+# expected output: [drive] FAIL demo_contains_fail.drive (line 7)
 wait_until_drawn
 expect entity_name(entity={"entity_named": "square"}) contains "Square"   # fails: matching is case-sensitive
 quit

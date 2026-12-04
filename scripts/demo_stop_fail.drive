@@ -5,6 +5,7 @@
 # (see `results` and `commands_skipped` in drive/status), the always screenshot still runs, and the
 # process exits with code 1 by itself because the quit line was skipped. The quit waits for the
 # screenshot, so target/demo_stop_fail/after.png is written before the process exits.
+# expected output: [drive] FAIL demo_stop_fail.drive (line 11)
 wait_until_drawn
 expect button_is_green == false
 expect button_is_green == true      # fails: the button is not green, so the run stops here

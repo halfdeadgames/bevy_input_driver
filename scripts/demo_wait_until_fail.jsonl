@@ -4,6 +4,7 @@
 // An unknown check name would stop the run before it starts with code 2 (see
 // demo_unknown_name_fail.drive).
 // Continue mode, so the quit still runs after the wait times out.
+// expected output: [drive] FAIL demo_wait_until_fail.jsonl (line 12)
 {"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 // Proves a timeout fails: the score stays 0, so the wait gives up after 0.5 seconds with

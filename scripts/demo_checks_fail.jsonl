@@ -3,6 +3,7 @@
 // Expected: one check fails (a wrong equals) and the process exits with code 1. An unknown check
 // name would stop the run before it starts with code 2 (see demo_unknown_name_fail.drive).
 // Continue mode, so the checks after the failure still run.
+// expected output: [drive] FAIL demo_checks_fail.jsonl (line 10)
 {"command":"on_failure","action":"continue"}
 {"command":"wait_until_drawn"}
 {"command":"expect","check":"button_is_green","equals":false}
