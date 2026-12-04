@@ -371,7 +371,7 @@ The tools in `tools/`:
 ```python
 from drive_client import Game, DriveError
 
-with Game.launch(example="s1_menu_flow", seed=42) as game:
+with Game.launch(example="menu_flow", seed=42) as game:
     game.send('click "New Game"', 'type_text "Ayla"', "key_tap Enter")
     assert game.read("GameState") == "Playing"
 ```
@@ -388,7 +388,7 @@ with Game.launch(example="s1_menu_flow", seed=42) as game:
 
 `drive_client.py` needs `drive.py` in the same folder. Copy both files, or add `tools/` to `sys.path`. It uses only the standard library. See "Python tools: requirements" for the Python version.
 
-The sample tests in `tools/pytest_example/` show a `game` fixture and three tests for `examples/s1_menu_flow.rs`. They need `pip install pytest` (pytest 8 or newer). Run them from the crate folder with `python -m pytest tools/pytest_example`. The first run builds the example with cargo.
+The sample tests in `tools/pytest_example/` show a `game` fixture and three tests for `examples/menu_flow.rs`. They need `pip install pytest` (pytest 8 or newer). Run them from the crate folder with `python -m pytest tools/pytest_example`. The first run builds the example with cargo.
 
 ## Rust client
 

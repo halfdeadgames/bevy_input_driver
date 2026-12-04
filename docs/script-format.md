@@ -28,10 +28,10 @@ A string holds one line (a line break is an error, and a blank or comment-only s
 
 ## 2. Design decisions this spec follows
 
-- D1. Command words are exactly the JSON command names (`key_tap`, `click`, `wait_frames`, `expect`, and so on). One command per line.
-- E1. Main values are positional, in a fixed order per command. Optional fields are `name=value`, using the exact JSON field names.
-- F1. One value grammar everywhere: `[x, y]` is a pixel position, `"Quoted text"` is an entity by `Name`, and `word(key=value, ...)` is a game-registered target or check.
-- G1. `expect` takes at most one comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`, `contains VALUE`, or `within N of VALUE`.
+- Command words are exactly the JSON command names (`key_tap`, `click`, `wait_frames`, `expect`, and so on). One command per line.
+- Main values are positional, in a fixed order per command. Optional fields are `name=value`, using the exact JSON field names.
+- One value grammar everywhere: `[x, y]` is a pixel position, `"Quoted text"` is an entity by `Name`, and `word(key=value, ...)` is a game-registered target or check.
+- `expect` takes at most one comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`, `contains VALUE`, or `within N of VALUE`.
 
 ## 3. Lexical rules
 
@@ -89,7 +89,7 @@ A duration token (`5s`, `250ms`) is accepted only where the field is a time in s
 
 A plain number in these fields is allowed and means the field's own unit, exactly as in JSON: `wait_seconds 5` equals `wait_seconds 5s`. Frame counts are never durations. Conversion is plain division or multiplication by 1000 in `f64`, then narrowed to the field type; a result that falls outside the field's rules (for example `timeout_seconds` of `0s`) is rejected by the same check JSON uses.
 
-## 4. Value grammar (F1)
+## 4. Value grammar
 
 ### Positions
 
@@ -162,7 +162,7 @@ A shorter sugar for this is possible; see Settled question 3. It is not part of 
 
 Optional fields use the same values: `frames=30`, `button=Right`, `hold_frames=3`, `text="a"`, `cursor=[0, 2]`, `params={"resource": "game::Score"}`.
 
-## 5. The 55 commands (E1)
+## 5. The 55 commands
 
 Rules for every table:
 
@@ -358,7 +358,7 @@ A name in braces is replaced by the value of the check with that name, read when
 
 The method's reply becomes the `value` of the command's result and is printed after `=`. The printed line cuts it at 100 characters, but the result keeps the whole reply. A `null` reply leaves the result without a `value`. The reply is not compared.
 
-## 6. `expect` and comparisons (G1)
+## 6. `expect` and comparisons
 
 Grammar:
 
@@ -538,12 +538,12 @@ script a.drive line 9: unknown target "no_such_target"; registered targets: enti
 
 ## 8. Worked example
 
-Caller task S1, menu flow regression test, with `Name`-based targets (G2) and a state check. The `state` check and `Playing` value are game-registered.
+A menu flow regression test, with `Name`-based targets and a state check. The `state` check and `Playing` value are game-registered.
 
 `tests/drive/menu.drive`:
 
 ```
-# Menu flow regression test (caller task S1).
+# Menu flow regression test.
 set_seed 42
 wait_until_drawn timeout_seconds=30s
 

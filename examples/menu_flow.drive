@@ -1,6 +1,6 @@
-# Menu flow regression for examples/s1_menu_flow.rs: New Game -> hero name -> Playing. Run from
+# Menu flow regression for examples/menu_flow.rs: New Game -> hero name -> Playing. Run from
 # the crate folder:
-#   cargo run --example s1_menu_flow -- --drive-script examples/s1_menu_flow.drive
+#   cargo run --example menu_flow -- --drive-script examples/menu_flow.drive
 # Expected: every line passes and the process exits with code 0.
 
 wait_until_drawn timeout_seconds=30s    # window is up and a real frame was drawn

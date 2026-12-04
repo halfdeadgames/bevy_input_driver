@@ -1,4 +1,4 @@
-# Sample pytest tests for examples/s1_menu_flow.rs, written with tools/drive_client.py.
+# Sample pytest tests for examples/menu_flow.rs, written with tools/drive_client.py.
 #
 # Run from the crate folder:
 #   pip install pytest        (pytest 8 or newer)

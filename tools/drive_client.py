@@ -5,7 +5,7 @@ error when one fails. It uses only the standard library and needs `drive.py` nex
 
     from drive_client import Game, DriveError
 
-    with Game.launch(example="s1_menu_flow", seed=42) as game:
+    with Game.launch(example="menu_flow", seed=42) as game:
         game.send('click "New Game"', 'type_text "Ayla"', "key_tap Enter")
         assert game.read("GameState") == "Playing"
 """

@@ -23,7 +23,7 @@ def game(tmp_path):
     if exe:
         running = Game.launch(exe=exe, seed=42, log_path=log_path)
     else:
-        running = Game.launch(example="s1_menu_flow", seed=42, log_path=log_path)
+        running = Game.launch(example="menu_flow", seed=42, log_path=log_path)
     try:
         yield running
     finally:
