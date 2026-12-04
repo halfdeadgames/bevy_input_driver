@@ -195,12 +195,11 @@ fn straight_line_distance(expected: &Value, actual: &Value) -> Result<f64, Strin
                     actual_items.len()
                 ));
             }
-            let mut sum_of_squares = 0.0;
+            let mut differences = Vec::with_capacity(expected_items.len());
             for (expected_item, actual_item) in expected_items.iter().zip(actual_items) {
-                let difference = as_number(expected_item)? - as_number(actual_item)?;
-                sum_of_squares += difference * difference;
+                differences.push(as_number(expected_item)? - as_number(actual_item)?);
             }
-            Ok(sum_of_squares.sqrt())
+            Ok(euclidean_length(&differences))
         }
         (Value::Array(expected_items), _) => Err(format!(
             "within needs a list of {} numbers, got {actual}",
@@ -209,6 +208,30 @@ fn straight_line_distance(expected: &Value, actual: &Value) -> Result<f64, Strin
         (_, Value::Array(_)) => Err(format!("within needs a number, got {actual}")),
         _ => Ok((as_number(expected)? - as_number(actual)?).abs()),
     }
+}
+
+// Squaring overflows to infinity (or underflows to zero) for very large (or small) differences, so
+// those are measured relative to the largest one.
+fn euclidean_length(differences: &[f64]) -> f64 {
+    let sum_of_squares: f64 = differences
+        .iter()
+        .map(|difference| difference * difference)
+        .sum();
+    let all_zero = differences.iter().all(|difference| *difference == 0.0);
+    if sum_of_squares.is_finite() && (sum_of_squares > 0.0 || all_zero) {
+        return sum_of_squares.sqrt();
+    }
+    let largest = differences
+        .iter()
+        .fold(0.0_f64, |largest, difference| largest.max(difference.abs()));
+    if !largest.is_finite() {
+        return f64::INFINITY;
+    }
+    let scaled_sum: f64 = differences
+        .iter()
+        .map(|difference| (difference / largest).powi(2))
+        .sum();
+    largest * scaled_sum.sqrt()
 }
 
 /// The comparison keys of one `expect` command as written, before they are checked and combined
@@ -434,6 +457,16 @@ mod tests {
         assert_eq!(comparison.judge(&json!(10.5)), Ok(()));
         assert_eq!(comparison.judge(&json!(9.6)), Ok(()));
         assert!(failure(&comparison, &json!(11)).starts_with("expected within 0.5 of 10, got 11"));
+    }
+
+    #[test]
+    fn within_on_huge_lists_does_not_overflow_the_distance() {
+        let comparison = Comparison::Within {
+            expected: json!([0.0, 0.0]),
+            tolerance: 3e200,
+        };
+        assert_eq!(comparison.judge(&json!([1e200, 1e200])), Ok(()));
+        assert!(comparison.judge(&json!([3e200, 3e200])).is_err());
     }
 
     #[test]

@@ -260,7 +260,9 @@ pub trait DriverAppExt {
     /// `E: Display`, or a one-shot system that receives the file path as `In<PathBuf>`, may take
     /// any ordinary system parameters after it, and returns `Result<(), String>` (see
     /// [`IntoDriverSaveHook`]). Save and load may use different shapes. A returned error is
-    /// recorded as its `Display` text.
+    /// recorded as its `Display` text. A hook should return an `Err` rather than panic (for
+    /// example, do not `unwrap` a missing file): a panic crashes the game with a non-zero exit code
+    /// and is not recorded as a failed command.
     ///
     /// Functions and closures must be `Send + Sync + 'static`; a closure needs typed parameters:
     ///

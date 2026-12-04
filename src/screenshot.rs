@@ -65,7 +65,7 @@ impl WindowSnapshot {
         let window = world
             .query_filtered::<&Window, With<PrimaryWindow>>()
             .single(world)
-            .map_err(|_| "there is no single primary window to crop".to_owned())?;
+            .map_err(|_| "there is no single primary window".to_owned())?;
         Ok(Self {
             logical_size: [window.width(), window.height()],
             scale_factor: window.scale_factor(),
@@ -74,12 +74,8 @@ impl WindowSnapshot {
 
     /// Why a capture of `image_size` pixels cannot be the window this snapshot was taken of.
     fn mismatch(&self, image_size: [u32; 2]) -> Option<String> {
-        if image_size[0] <= 1 && image_size[1] <= 1 {
-            return Some(format!(
-                "the capture is {} by {} pixels; the window was probably minimized after the \
-                 screenshot was requested",
-                image_size[0], image_size[1]
-            ));
+        if let Some(problem) = minimized_capture_problem(image_size) {
+            return Some(problem);
         }
         let [width, height] = self.logical_size;
         let differs =
@@ -88,6 +84,17 @@ impl WindowSnapshot {
             "the window changed size between the screenshot request and the capture".to_owned()
         })
     }
+}
+
+// A window minimized after the request is captured as 1 by 1 (or 0 by 0) pixels.
+fn minimized_capture_problem(image_size: [u32; 2]) -> Option<String> {
+    (image_size[0] <= 1 && image_size[1] <= 1).then(|| {
+        format!(
+            "the capture is {} by {} pixels; the window was probably minimized after the \
+             screenshot was requested",
+            image_size[0], image_size[1]
+        )
+    })
 }
 
 /// What [`plan_crop`] decided to cut out.
@@ -101,6 +108,19 @@ pub struct CropPlan {
     pub clipped: bool,
 }
 
+fn non_finite_problem(crop: &ScreenshotCrop) -> Option<String> {
+    let [x, y, width, height] = crop.rectangle;
+    (!crop.rectangle.iter().all(|value| value.is_finite()) || !crop.padding.is_finite()).then(
+        || {
+            format!(
+                "the region [{x}, {y}, {width}, {height}] (padding {}) holds a value that is not a \
+             finite number",
+                crop.padding
+            )
+        },
+    )
+}
+
 /// Pads `crop` on every side, clips it to the window, and converts it to whole pixels of the
 /// captured image, rounding outward.
 ///
@@ -109,13 +129,17 @@ pub struct CropPlan {
 ///
 /// # Errors
 ///
-/// Returns a plain message when nothing of the padded region is inside the window.
+/// Returns a plain message when the rectangle or padding holds a value that is not a finite
+/// number, or when nothing of the padded region is inside the window.
 pub fn plan_crop(
     crop: &ScreenshotCrop,
     window_size: [f32; 2],
     scale_factor: f32,
     image_size: [u32; 2],
 ) -> Result<CropPlan, String> {
+    if let Some(problem) = non_finite_problem(crop) {
+        return Err(problem);
+    }
     let [x, y, width, height] = crop.rectangle;
     let left = x - crop.padding;
     let top = y - crop.padding;
@@ -228,8 +252,16 @@ pub fn screenshot_result_value(
 /// started with `--drive-screenshot-dir <dir>`, a relative `path` is saved under `<dir>`; the
 /// status still names the path as given. With a `crop`, only
 /// that part of the window is saved, and [`DriverStatus::screenshot_regions`] records what was
-/// kept; a region with nothing inside the window, or a capture whose size no longer matches the
-/// window as it was when this was called, records an error and writes no file.
+/// kept; a region with nothing inside the window or with a value that is not a finite number, or a
+/// capture whose size no longer matches the window as it was when this was called, records an
+/// error and writes no file. A full-window capture is saved at whatever size arrives, unless the
+/// window was minimized in the meantime (a 1 by 1 capture), which records an error and writes no
+/// file.
+///
+/// With `--drive-screenshot-dir`, a relative `path` that holds a `..` part is refused (an error is
+/// recorded and nothing is written), so a screenshot cannot leave the folder; an absolute `path`
+/// is still allowed. A `path` that ends up with no file on disk (such as a device name like `NUL`
+/// on older Windows versions) records an error.
 ///
 /// While [`DriverStatus::window_minimized`] is true, nothing is captured and an error is
 /// recorded instead.
@@ -249,24 +281,28 @@ pub fn request_screenshot(
     // A world command, so the window's size is read at the moment the capture is queued.
     commands.queue(move |world: &mut World| {
         world.init_resource::<RunReport>();
-        let file = world.resource::<RunReport>().screenshot_file(&path);
-        let crop_in_window = match crop {
-            None => None,
-            Some(crop) => match WindowSnapshot::of_primary_window(world) {
-                Ok(snapshot) => Some((crop, snapshot)),
-                Err(problem) => {
-                    world
-                        .resource_mut::<DriverStatus>()
-                        .note_screenshot_failed(&path, &problem);
-                    return;
-                }
-            },
+        let report = world.resource::<RunReport>();
+        let file = report.screenshot_file(&path);
+        if let Some(problem) = report.screenshot_path_problem(&path) {
+            world
+                .resource_mut::<DriverStatus>()
+                .note_screenshot_failed(&path, problem);
+            return;
+        }
+        let window = match WindowSnapshot::of_primary_window(world) {
+            Ok(snapshot) => snapshot,
+            Err(problem) => {
+                world
+                    .resource_mut::<DriverStatus>()
+                    .note_screenshot_failed(&path, &problem);
+                return;
+            }
         };
         world.spawn(Screenshot::primary_window()).observe(
             move |captured: On<ScreenshotCaptured>,
                   mut status: ResMut<DriverStatus>,
                   mut report: ResMut<RunReport>| {
-                match save_captured(&captured.image, &file, crop_in_window.as_ref()) {
+                match save_captured(&captured.image, &file, crop.as_ref(), &window) {
                     Ok(None) => {
                         status.note_screenshot_saved(&path);
                         report.note_screenshot_written(&path, &file, line);
@@ -288,15 +324,22 @@ pub fn request_screenshot(
 fn save_captured(
     image: &Image,
     path: &Path,
-    crop: Option<&(ScreenshotCrop, WindowSnapshot)>,
+    crop: Option<&ScreenshotCrop>,
+    window: &WindowSnapshot,
 ) -> Result<Option<ScreenshotRegion>, ScreenshotSaveError> {
+    let image_size = [image.width(), image.height()];
+    // A full capture has no coordinates to keep right, so only a crop is refused after a resize,
+    // which the GPU surface can lag by a frame or two.
+    let problem = match crop {
+        Some(_) => window.mismatch(image_size).map(ScreenshotSaveError::Crop),
+        None => minimized_capture_problem(image_size).map(ScreenshotSaveError::WriteFile),
+    };
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
     // Planned before anything is written, so a region outside the window leaves no file.
     let plan = crop
-        .map(|(crop, window)| {
-            let image_size = [image.width(), image.height()];
-            if let Some(problem) = window.mismatch(image_size) {
-                return Err(ScreenshotSaveError::Crop(problem));
-            }
+        .map(|crop| {
             plan_crop(crop, window.logical_size, window.scale_factor, image_size)
                 .map_err(ScreenshotSaveError::Crop)
         })
@@ -333,6 +376,12 @@ fn save_image(
         .to_rgb8()
         .save(path)
         .map_err(|source| ScreenshotSaveError::WriteFile(source.to_string()))?;
+    if !path.is_file() {
+        return Err(ScreenshotSaveError::WriteFile(
+            "no file was written; Windows reserves names such as CON, NUL, and AUX for devices"
+                .to_owned(),
+        ));
+    }
     Ok(saved_size)
 }
 
@@ -342,6 +391,7 @@ mod tests {
 
     fn screenshots_requested_with(mut status: DriverStatus) -> (DriverStatus, usize) {
         let mut world = World::new();
+        world.spawn((Window::default(), PrimaryWindow));
         request_screenshot(
             &mut world.commands(),
             &mut status,
@@ -503,6 +553,71 @@ mod tests {
             serde_json::json!({"x": 180.0, "y": 10.0, "width": 20.0, "height": 20.0})
         );
         assert_eq!(clipped["clipped"], true);
+    }
+
+    #[test]
+    fn a_region_with_a_value_that_is_not_finite_is_an_error() {
+        for rectangle in [
+            [f32::NAN, 0.0, 10.0, 10.0],
+            [0.0, 0.0, f32::INFINITY, 10.0],
+            [0.0, f32::NEG_INFINITY, 10.0, 10.0],
+        ] {
+            let problem = plan(rectangle, 0.0, 1.0).expect_err("not a finite region");
+            assert!(problem.contains("not a finite number"), "{problem}");
+        }
+        let problem = plan([0.0, 0.0, 10.0, 10.0], f32::NAN, 1.0).expect_err("padding is NaN");
+        assert!(problem.contains("not a finite number"), "{problem}");
+    }
+
+    #[test]
+    fn a_full_capture_of_a_minimized_window_is_refused_and_writes_no_file() {
+        let snapshot = WindowSnapshot {
+            logical_size: [200.0, 100.0],
+            scale_factor: 1.0,
+        };
+        let path = std::env::temp_dir().join("bevy_input_driver_minimized_full_capture.png");
+        let problem = save_captured(&Image::default(), &path, None, &snapshot)
+            .expect_err("a 1 by 1 capture of a 200 by 100 window");
+        assert!(problem.to_string().contains("minimized"), "{problem}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_full_capture_after_a_resize_is_still_saved() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+        let snapshot = WindowSnapshot {
+            logical_size: [1.0, 1.0],
+            scale_factor: 1.0,
+        };
+        let image = Image::new_fill(
+            Extent3d {
+                width: 4,
+                height: 3,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        let path = std::env::temp_dir().join("bevy_input_driver_resized_full_capture.png");
+        let saved = save_captured(&image, &path, None, &snapshot);
+        let written = path.is_file();
+        let _ = fs::remove_file(&path);
+        assert!(matches!(saved, Ok(None)), "{saved:?}");
+        assert!(written);
+    }
+
+    #[test]
+    fn a_save_into_a_missing_folder_writes_the_file() {
+        let path = std::env::temp_dir().join("bevy_input_driver_no_such_folder/shot.png");
+        let saved = save_image(Image::default(), &path, None);
+        if let Some(folder) = path.parent() {
+            let _ = fs::remove_dir_all(folder);
+        }
+        assert!(saved.is_ok());
     }
 
     #[test]

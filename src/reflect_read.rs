@@ -27,7 +27,7 @@ const RESOURCE_CHECK: &str = "resource";
 const COMPONENT_CHECK: &str = "component";
 /// The most serialized bytes one `resource` or `component` read returns; a larger value needs a
 /// `path` to one field.
-const MAXIMUM_READ_VALUE_BYTES: usize = 64 * 1024;
+pub(crate) const MAXIMUM_READ_VALUE_BYTES: usize = 64 * 1024;
 
 /// The last segment of the type's path with its generic arguments cut off: `my_game::Phase` and
 /// `my_game::Wrapper<other::Thing>` become `Phase` and `Wrapper`.

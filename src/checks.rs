@@ -27,7 +27,7 @@ use crate::{
     console,
     discovery::{Described, DescribedMarker, EntryDetails, ListedName, listed_names},
     entity_names::{EntityNameError, resolve_entity_names},
-    reflect_read::{register_reflect_checks, short_type_name},
+    reflect_read::{MAXIMUM_READ_VALUE_BYTES, register_reflect_checks, short_type_name},
     report::{RunEnd, write_run_report},
     status::DriverStatus,
     steps::{CheckEvaluation, DriverQueue},
@@ -111,7 +111,9 @@ pub struct CheckResult {
     pub check: String,
     /// True when the check ran, returned a value, and satisfied the comparison if one was given.
     pub passed: bool,
-    /// The value the check returned, when it returned one.
+    /// The value the check returned, when it returned one. A value whose serialized JSON is over
+    /// 65536 bytes is replaced by a JSON string holding the start of that JSON and how many bytes
+    /// were cut; the comparison still judged the whole value.
     pub value: Option<Value>,
     /// Why it failed; none when it passed.
     pub message: Option<String>,
@@ -122,7 +124,7 @@ impl CheckResult {
         Self {
             check: check.to_owned(),
             passed: true,
-            value: Some(value),
+            value: Some(capped_value(value)),
             message: None,
         }
     }
@@ -131,10 +133,27 @@ impl CheckResult {
         Self {
             check: check.to_owned(),
             passed: false,
-            value,
+            value: value.map(capped_value),
             message: Some(truncate_message(message)),
         }
     }
+}
+
+fn capped_value(value: Value) -> Value {
+    let limit = MAXIMUM_READ_VALUE_BYTES;
+    let text = value.to_string();
+    if text.len() <= limit {
+        return value;
+    }
+    let mut cut = limit;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Value::String(format!(
+        "{}... (cut: the value is {} bytes serialized, over the {limit} byte limit)",
+        &text[..cut],
+        text.len()
+    ))
 }
 
 /// The most characters a failure message keeps.
@@ -1567,6 +1586,32 @@ mod tests {
             Some("expected null, got 5")
         );
         assert!(status.checks[1].passed);
+    }
+
+    #[test]
+    fn a_huge_value_is_stored_as_a_cut_preview() {
+        let small = Value::String("a".repeat(100));
+        assert_eq!(CheckResult::passed("big", small.clone()).value, Some(small));
+
+        let huge = Value::String("é".repeat(MAXIMUM_READ_VALUE_BYTES));
+        let size = huge.to_string().len();
+        for result in [
+            CheckResult::passed("big", huge.clone()),
+            CheckResult::failed("big", Some(huge.clone()), "nope"),
+        ] {
+            let Some(Value::String(preview)) = result.value else {
+                panic!("the value should be a preview string");
+            };
+            assert!(preview.len() < MAXIMUM_READ_VALUE_BYTES + 200);
+            assert!(
+                preview.ends_with(&format!(
+                    "... (cut: the value is {size} bytes serialized, over the \
+                     {MAXIMUM_READ_VALUE_BYTES} byte limit)"
+                )),
+                "{}",
+                &preview[preview.len() - 100..]
+            );
+        }
     }
 
     #[test]

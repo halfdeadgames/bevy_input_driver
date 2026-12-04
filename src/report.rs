@@ -131,6 +131,20 @@ fn screenshot_file(path: &str, directory: Option<&Path>) -> PathBuf {
     }
 }
 
+fn screenshot_path_problem(path: &str, directory: Option<&Path>) -> Option<&'static str> {
+    let given = Path::new(path);
+    let joined = screenshot_file(path, directory) != given;
+    (directory.is_some()
+        && joined
+        && given
+            .components()
+            .any(|component| component == std::path::Component::ParentDir))
+    .then_some(
+        "the path leaves the screenshot folder (--drive-screenshot-dir); remove the .. parts or \
+         use an absolute path",
+    )
+}
+
 /// How the run ended, with what only that path knows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RunEnd {
@@ -341,6 +355,12 @@ impl RunReport {
     /// The file a screenshot is written to, given the path as the command named it.
     pub(crate) fn screenshot_file(&self, path: &str) -> PathBuf {
         screenshot_file(path, self.screenshot_directory.as_deref())
+    }
+
+    /// Why a screenshot at `path` must not be written, when a screenshot folder is set and the
+    /// relative path climbs out of it with `..`.
+    pub(crate) fn screenshot_path_problem(&self, path: &str) -> Option<&'static str> {
+        screenshot_path_problem(path, self.screenshot_directory.as_deref())
     }
 
     /// Remembers a screenshot file that was written, when a report will be written.
@@ -706,6 +726,17 @@ mod tests {
             absolute
         );
         assert_eq!(screenshot_file("open.png", None), PathBuf::from("open.png"));
+    }
+
+    #[test]
+    fn a_relative_path_with_parent_parts_is_refused_only_with_a_folder() {
+        let directory = Some(Path::new("out"));
+        assert!(screenshot_path_problem("../x.png", directory).is_some());
+        assert!(screenshot_path_problem("a/../../x.png", directory).is_some());
+        assert!(screenshot_path_problem("a/x.png", directory).is_none());
+        assert!(screenshot_path_problem("../x.png", None).is_none());
+        let absolute = std::env::temp_dir().join("..").join("x.png");
+        assert!(screenshot_path_problem(&absolute.to_string_lossy(), directory).is_none());
     }
 
     #[cfg(windows)]
