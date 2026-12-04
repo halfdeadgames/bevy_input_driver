@@ -561,7 +561,9 @@ A real mouse resting over a newly shown window sends cursor positions that mix w
 
 - During the run, your own copy and paste see the test text.
 - Content that is not text, such as an image, can't be saved, so it is lost.
-- If the game crashes or is killed, the exit restore never runs and the test text stays on your clipboard.
+- If the game panics, the driver puts your text back as it crashes. The same rule applies: it does this only if your clipboard still holds the driver's text.
+- If the game sets its own panic hook after the first `clipboard_set`, that hook replaces the driver's, and the crash restore does not run.
+- If the game is killed (Task Manager, a test runner's timeout kill, or an abort), nothing can run. The test text stays on your clipboard.
 - Without `system_clipboard`, Bevy keeps a clipboard inside the game, and your real clipboard is not touched.
 
 ## Off-screen start

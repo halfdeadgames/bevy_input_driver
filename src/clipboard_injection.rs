@@ -5,7 +5,10 @@
 //! `clipboard_restore` and exiting the app put it back. Only text can be saved: an image or any
 //! other content on the clipboard is replaced for good.
 
-use std::fmt;
+use std::{
+    fmt,
+    sync::{Mutex, PoisonError},
+};
 
 use bevy::{
     app::AppExit,
@@ -248,6 +251,114 @@ impl ClipboardAccess for Clipboard {
     }
 }
 
+/// What a panic hook needs to put the user's text back without the world.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrashRestore {
+    saved: String,
+    last_written: String,
+}
+
+/// A process-wide copy of the saved text, because a panic hook cannot reach the world.
+static CRASH_RESTORE: Mutex<Option<CrashRestore>> = Mutex::new(None);
+
+/// What a restore after a panic did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CrashRestoreOutcome {
+    Restored,
+    ClipboardChanged,
+    CouldNotRead,
+    CouldNotWrite,
+}
+
+/// Makes the mirror follow the saved state: it holds a value only while a text snapshot and the
+/// driver's last written text are both saved.
+fn update_crash_mirror(mirror: &Mutex<Option<CrashRestore>>, saved: &SavedUserClipboard) {
+    let value = match saved.peek() {
+        (Some(ClipboardSnapshot::Text(text)), Some(last_written)) => Some(CrashRestore {
+            saved: text.clone(),
+            last_written: last_written.to_owned(),
+        }),
+        _ => None,
+    };
+    *mirror.lock().unwrap_or_else(PoisonError::into_inner) = value;
+}
+
+fn mirror_for_crash(saved: &SavedUserClipboard) {
+    update_crash_mirror(&CRASH_RESTORE, saved);
+    if matches!(saved.peek(), (Some(ClipboardSnapshot::Text(_)), Some(_))) {
+        install_crash_hook();
+    }
+}
+
+#[cfg(not(test))]
+fn install_crash_hook() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_after_crash();
+            previous(info);
+        }));
+    });
+}
+
+#[cfg(test)]
+fn install_crash_hook() {}
+
+// Runs inside a panic hook, so it must never block or panic. Taking the value makes a second panic
+// do nothing. The hook calls it before the previous hook, so the clipboard is put back even if the
+// previous hook aborts the process.
+#[cfg(not(test))]
+fn restore_after_crash() {
+    use std::{io::Write, sync::TryLockError};
+
+    let restore = match CRASH_RESTORE.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    let Some(restore) = restore else {
+        return;
+    };
+    let mut clipboard = Clipboard::default();
+    match restore_crash_text(&mut clipboard, &restore) {
+        CrashRestoreOutcome::Restored => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "input driver: put the user's clipboard text back after the panic"
+            );
+        }
+        CrashRestoreOutcome::ClipboardChanged => {}
+        CrashRestoreOutcome::CouldNotRead | CrashRestoreOutcome::CouldNotWrite => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "input driver: could not put the user's clipboard text back after the panic"
+            );
+        }
+    }
+}
+
+/// Writes the saved text back only while the clipboard still holds the driver's last text.
+fn restore_crash_text(
+    clipboard: &mut impl ClipboardAccess,
+    restore: &CrashRestore,
+) -> CrashRestoreOutcome {
+    match clipboard.read_text() {
+        ClipboardReadOutcome::Text(current) if current == restore.last_written => {
+            match clipboard.write_text(&restore.saved) {
+                Ok(()) => CrashRestoreOutcome::Restored,
+                Err(_) => CrashRestoreOutcome::CouldNotWrite,
+            }
+        }
+        ClipboardReadOutcome::Text(_) | ClipboardReadOutcome::NoText => {
+            CrashRestoreOutcome::ClipboardChanged
+        }
+        ClipboardReadOutcome::NotReady | ClipboardReadOutcome::Failed(_) => {
+            CrashRestoreOutcome::CouldNotRead
+        }
+    }
+}
+
 fn set_clipboard_text(world: &mut World, text: String) -> Result<(), ClipboardCommandError> {
     if !world.contains_resource::<Clipboard>() {
         return Err(ClipboardCommandError::NoClipboard { verb: "set" });
@@ -255,7 +366,9 @@ fn set_clipboard_text(world: &mut World, text: String) -> Result<(), ClipboardCo
     world.init_resource::<SavedUserClipboard>();
     world.resource_scope(|world, mut clipboard: Mut<Clipboard>| {
         let mut saved = world.resource_mut::<SavedUserClipboard>();
-        save_original_and_write(&mut *clipboard, &mut saved, text)
+        let result = save_original_and_write(&mut *clipboard, &mut saved, text);
+        mirror_for_crash(&saved);
+        result
     })
 }
 
@@ -284,7 +397,9 @@ fn restore_saved_clipboard(world: &mut World) -> Result<RestorePlan, ClipboardCo
     world.init_resource::<SavedUserClipboard>();
     world.resource_scope(|world, mut saved: Mut<SavedUserClipboard>| {
         let mut clipboard = world.get_resource_mut::<Clipboard>();
-        restore_saved_text(clipboard.as_deref_mut(), &mut saved)
+        let result = restore_saved_text(clipboard.as_deref_mut(), &mut saved);
+        mirror_for_crash(&saved);
+        result
     })
 }
 
@@ -804,6 +919,86 @@ mod tests {
             "could not read the clipboard to check it, so the saved text was kept for a later \
              clipboard_restore: the clipboard was not ready to be read"
         );
+    }
+
+    fn crash_restore() -> CrashRestore {
+        CrashRestore {
+            saved: "mine".to_owned(),
+            last_written: "driver".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_crash_restore_writes_the_saved_text_while_the_driver_text_is_there() {
+        let mut clipboard = FakeClipboard::holding("driver");
+        assert_eq!(
+            restore_crash_text(&mut clipboard, &crash_restore()),
+            CrashRestoreOutcome::Restored
+        );
+        assert_eq!(clipboard.current_text.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_crash_restore_leaves_a_newer_user_copy_alone() {
+        let mut clipboard = FakeClipboard::holding("newer copy");
+        assert_eq!(
+            restore_crash_text(&mut clipboard, &crash_restore()),
+            CrashRestoreOutcome::ClipboardChanged
+        );
+        assert!(clipboard.writes.is_empty());
+        assert_eq!(clipboard.current_text.as_deref(), Some("newer copy"));
+    }
+
+    #[test]
+    fn a_crash_restore_gives_up_when_the_read_or_write_fails() {
+        let mut clipboard = FakeClipboard::holding("driver");
+        clipboard.next_read = Some(ClipboardReadOutcome::Failed(
+            ClipboardError::ClipboardOccupied,
+        ));
+        assert_eq!(
+            restore_crash_text(&mut clipboard, &crash_restore()),
+            CrashRestoreOutcome::CouldNotRead
+        );
+        assert!(clipboard.writes.is_empty());
+
+        clipboard.next_write_failure = Some(ClipboardError::ClipboardOccupied);
+        assert_eq!(
+            restore_crash_text(&mut clipboard, &crash_restore()),
+            CrashRestoreOutcome::CouldNotWrite
+        );
+        assert_eq!(clipboard.current_text.as_deref(), Some("driver"));
+    }
+
+    #[test]
+    fn the_crash_mirror_follows_the_saved_state() {
+        let mirror = Mutex::new(None);
+        let mut clipboard = FakeClipboard::holding("mine");
+        let mut saved = SavedUserClipboard::default();
+        update_crash_mirror(&mirror, &saved);
+        assert_eq!(*mirror.lock().expect("the lock is free"), None);
+
+        save_original_and_write(&mut clipboard, &mut saved, "driver".to_owned())
+            .expect("the set should succeed");
+        update_crash_mirror(&mirror, &saved);
+        assert_eq!(
+            *mirror.lock().expect("the lock is free"),
+            Some(crash_restore())
+        );
+
+        restore_saved_text(Some(&mut clipboard), &mut saved).expect("the restore should succeed");
+        update_crash_mirror(&mirror, &saved);
+        assert_eq!(*mirror.lock().expect("the lock is free"), None);
+    }
+
+    #[test]
+    fn the_crash_mirror_stays_empty_when_no_text_was_saved() {
+        let mirror = Mutex::new(None);
+        let mut clipboard = FakeClipboard::default();
+        let mut saved = SavedUserClipboard::default();
+        save_original_and_write(&mut clipboard, &mut saved, "driver".to_owned())
+            .expect("the set should succeed");
+        update_crash_mirror(&mirror, &saved);
+        assert_eq!(*mirror.lock().expect("the lock is free"), None);
     }
 
     #[test]
