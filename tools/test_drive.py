@@ -1185,5 +1185,138 @@ class WindowsWaitTests(unittest.TestCase):
         self.assertIn("too long", errors.getvalue())
 
 
+class FakeClock:
+    """A clock whose sleep moves time forward, so waits never really sleep."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeProcess:
+    pid = 77
+
+    def poll(self):
+        return None
+
+
+class AnswerLimitTests(unittest.TestCase):
+    def wait(self, accepts, status, limit, check_port=True, timeout=60.0):
+        clock = FakeClock()
+        with (
+            mock.patch.object(drive.time, "monotonic", clock.monotonic),
+            mock.patch.object(drive.time, "sleep", clock.sleep),
+            mock.patch.object(drive, "port_accepts_connections", lambda port: accepts),
+            mock.patch.object(drive, "try_status", lambda port: status),
+            mock.patch.object(drive, "status_is_ready", lambda status: False),
+        ):
+            return drive.wait_until_ready(
+                FakeProcess(), 5000, timeout, Path("game.log"), check_port, limit
+            )
+
+    def test_silent_port_raises_the_retryable_error(self):
+        with self.assertRaises(drive.PortNotAnswering) as caught:
+            self.wait(True, None, drive.PORT_ANSWER_SECONDS)
+        self.assertIsInstance(caught.exception, drive.RetryablePortProblem)
+        self.assertIn("accepted a connection but did not answer drive/status in 15 seconds", str(caught.exception))
+        self.assertEqual(caught.exception.code, "not_ready")
+
+    def test_other_pid_raises_the_retryable_error(self):
+        with self.assertRaises(drive.PortNotAnswering) as caught:
+            self.wait(True, {"pid": 5}, drive.PORT_ANSWER_SECONDS)
+        self.assertEqual(str(caught.exception), "port 5000 answers with pid 5, not the game's pid 77")
+
+    def test_own_pid_not_ready_never_raises_it(self):
+        with self.assertRaises(drive.LaunchError) as caught:
+            self.wait(True, {"pid": 77}, drive.PORT_ANSWER_SECONDS, timeout=40.0)
+        self.assertNotIsInstance(caught.exception, drive.RetryablePortProblem)
+        self.assertIn("not ready after 40 seconds", str(caught.exception))
+
+    def test_check_port_false_never_raises_it(self):
+        with self.assertRaises(drive.LaunchError) as caught:
+            self.wait(True, None, drive.PORT_ANSWER_SECONDS, check_port=False, timeout=40.0)
+        self.assertNotIsInstance(caught.exception, drive.RetryablePortProblem)
+
+    def test_no_limit_means_no_retryable_error(self):
+        with self.assertRaises(drive.LaunchError) as caught:
+            self.wait(True, None, None, timeout=40.0)
+        self.assertNotIsInstance(caught.exception, drive.RetryablePortProblem)
+
+    def test_port_never_opened_is_still_retryable(self):
+        self.assertTrue(issubclass(drive.PortNeverOpened, drive.RetryablePortProblem))
+
+
+class SpawnAndWaitTests(unittest.TestCase):
+    def run_helper(self, outcomes, game_port=None):
+        """Runs spawn_and_wait with wait_until_ready replaced by the given outcomes."""
+        calls = []
+        ports = iter([6001, 6002, 6003])
+
+        def fake_wait(process, port, timeout, log, check_port, limit=None):
+            calls.append((port, check_port, limit))
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        stopped = []
+        with (
+            mock.patch.object(drive, "pick_free_port", lambda: next(ports)),
+            mock.patch.object(drive, "spawn_game", lambda exe, args, log: FakeProcess()),
+            mock.patch.object(drive, "stop_process", stopped.append),
+            mock.patch.object(drive, "wait_until_ready", fake_wait),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            try:
+                result = drive.spawn_and_wait(
+                    Path("g"),
+                    None,
+                    False,
+                    [],
+                    Path("game.log"),
+                    60.0,
+                    game_port,
+                    on_retry=lambda message: err.write(message + "\n"),
+                )
+            except drive.LaunchError as problem:
+                return problem, calls, stopped, err.getvalue()
+        return result, calls, stopped, err.getvalue()
+
+    def test_retries_once_on_a_new_port_and_uses_the_limit_only_first(self):
+        problem = drive.PortNotAnswering("port 6001 is taken")
+        result, calls, stopped, err = self.run_helper([problem, 2.5])
+        self.assertEqual(result[1:2], (6002,))
+        self.assertEqual(result[3], 2.5)
+        self.assertEqual(calls, [(6001, True, drive.PORT_ANSWER_SECONDS), (6002, True, None)])
+        self.assertEqual(len(stopped), 1)
+        self.assertIn("port 6001 is taken; trying once more with a new port", err)
+
+    def test_port_never_opened_retries_too(self):
+        result, calls, _stopped, _err = self.run_helper([drive.PortNeverOpened("x"), 1.0])
+        self.assertEqual(result[1], 6002)
+
+    def test_gives_up_on_the_second_failure(self):
+        outcomes = [drive.PortNotAnswering("one"), drive.PortNotAnswering("two")]
+        result, calls, stopped, _err = self.run_helper(outcomes)
+        self.assertIsInstance(result, drive.PortNotAnswering)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(stopped), 2)
+
+    def test_given_port_is_never_retried_or_limited(self):
+        result, calls, _stopped, _err = self.run_helper([drive.PortNotAnswering("x")], 7000)
+        self.assertIsInstance(result, drive.PortNotAnswering)
+        self.assertEqual(calls, [(7000, False, None)])
+
+    def test_other_errors_are_not_retried(self):
+        result, calls, stopped, _err = self.run_helper([drive.LaunchError("boom")])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(stopped), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

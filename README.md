@@ -270,7 +270,7 @@ ok quit exit_code=0
 - With `--bin`, `--example`, or neither (the package's default binary), it runs `cargo build` and takes the executable from cargo's report. With `--game`, it starts that file and does not build.
 - It starts the executable itself, not `cargo run`, so the process id is the game's. The game runs in the current folder, detached, with its output in `.drive/game.log`.
 - The game gets `--drive-port`, `--seed` when you give one, `--drive-off-screen` unless you pass `--on-screen`, and then your extra arguments.
-- Without `--port`, it asks the OS for a free port. If the game runs but its port stays closed for 15 seconds, it kills the game and tries once more with a new port.
+- Without `--port`, it asks the OS for a free port. If the game runs but its port stays closed for 15 seconds, or the port opens but does not answer `drive/status` with the game's pid within 15 seconds, it kills the game and tries once more with a new port.
 - Ready means `drive/status` answers with the game's own `pid`, `render_ready` is true, and `render_frame_count` is at least 1. `--timeout` (default 60 seconds) limits the wait.
 - If the build fails, the game exits early, or the wait times out, it kills the game, removes the session file, and exits 2 with a plain message. An early exit shows the exit code and the last 20 lines of the log. Every launch failure exits 2.
 - If a session file exists and its game is still alive, `launch` refuses and names the pid and port. `--replace` quits that game first. A stale session file is removed with a one-line note.

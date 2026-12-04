@@ -32,6 +32,8 @@ LOG_PATH = Path(".drive") / "game.log"
 SESSION_ENVIRONMENT_VARIABLE = "DRIVE_SESSION"
 # Seconds a freshly started game gets to open its port before launch kills it and tries once more.
 PORT_OPEN_SECONDS = 15.0
+# How long a picked port may accept connections without a drive/status reply from the game's pid.
+PORT_ANSWER_SECONDS = 15.0
 WINDOWS = sys.platform == "win32"
 # The game's final verdict line in game.log; group 1 is the text after `[drive] `.
 VERDICT_LINE = re.compile(r"^\[drive\] ((?:PASS|FAIL)(?:[ :].*)?)$")
@@ -1005,8 +1007,19 @@ class LaunchError(Exception):
         return {}
 
 
-class PortNeverOpened(LaunchError):
+class RetryablePortProblem(LaunchError):
+    """Base of the launch errors that a new port may fix (the launcher retries once)."""
+
+
+class PortNeverOpened(RetryablePortProblem):
     """Raised when the game is alive but its port accepts no connection in time."""
+
+
+class PortNotAnswering(RetryablePortProblem):
+    """Raised when the picked port accepts connections but the game's driver does not answer.
+
+    Another program probably took the port between the probe and the game's bind.
+    """
 
 
 class NotTheGame(LaunchError):
@@ -1572,10 +1585,18 @@ def spawn_game(exe, args, log_path):
         )
 
 
-def wait_until_ready(process, port, timeout, log_path, check_port):
-    """Polls until the spawned game reports itself ready. Returns the seconds it took."""
+def wait_until_ready(process, port, timeout, log_path, check_port, answer_limit=None):
+    """Polls until the spawned game reports itself ready. Returns the seconds it took.
+
+    With `check_port` true, a port that never opens raises PortNeverOpened. With `answer_limit`
+    (seconds) too, a port that accepts connections but gives no drive/status reply with the
+    game's own pid within that time raises PortNotAnswering. A reply with the game's pid that
+    is not ready yet ends that limit for good.
+    """
     start = time.monotonic()
     connected = False
+    connected_at = 0.0
+    own_seen = False
     other_pid = None
     while True:
         code = process.poll()
@@ -1587,7 +1608,9 @@ def wait_until_ready(process, port, timeout, log_path, check_port):
         elapsed = time.monotonic() - start
         if not connected:
             connected = port_accepts_connections(port)
-            if not connected and check_port and elapsed >= PORT_OPEN_SECONDS:
+            if connected:
+                connected_at = elapsed
+            elif check_port and elapsed >= PORT_OPEN_SECONDS:
                 raise PortNeverOpened(
                     f"the game is running but port {port} accepted no connection in "
                     f"{PORT_OPEN_SECONDS:g} seconds"
@@ -1596,10 +1619,26 @@ def wait_until_ready(process, port, timeout, log_path, check_port):
             status = try_status(port)
             if status is not None:
                 if status.get("pid") == process.pid:
+                    own_seen = True
                     if status_is_ready(status):
                         return elapsed
                 else:
                     other_pid = status.get("pid")
+            if (
+                check_port
+                and answer_limit is not None
+                and not own_seen
+                and elapsed - connected_at >= answer_limit
+            ):
+                if other_pid is not None:
+                    raise PortNotAnswering(
+                        f"port {port} answers with pid {other_pid}, not the game's pid "
+                        f"{process.pid}"
+                    )
+                raise PortNotAnswering(
+                    f"port {port} accepted a connection but did not answer drive/status in "
+                    f"{answer_limit:g} seconds; another program may be using it"
+                )
         if elapsed >= timeout:
             if other_pid is not None:
                 raise LaunchError(
@@ -1875,33 +1914,60 @@ def check_port_free(port, accepts=port_accepts_connections, status_of=try_status
         raise LaunchError(port_in_use_message(port, status_of(port)), "port_in_use")
 
 
-def start_game(arguments, exe):
-    """Spawns the game (one retry on a new port when a picked port never opens).
+def spawn_and_wait(
+    exe, seed, on_screen, extra, log_path, timeout, game_port=None, on_retry=None
+):
+    """Spawns the game and waits until it is ready, retrying once on a new port.
 
-    Returns (record, ready_after_seconds). Kills the game when it does not become ready.
+    With `game_port` None the port is picked here. Then a port that never opens, or that
+    accepts connections without the game's driver answering (PORT_ANSWER_SECONDS), is retried
+    once with a new port; only the first attempt uses the answer limit. A given `game_port` is
+    never retried or checked. `on_retry`, when given, receives a one-line message before the
+    retry (the CLI prints it; the library stays quiet). Returns (process, port, args,
+    ready_after_seconds). Kills the game and raises when it does not become ready.
     """
-    picked = arguments.game_port is None
-    log_path = arguments.log_path
+    picked = game_port is None
     for attempt in (1, 2):
-        port = pick_free_port() if picked else arguments.game_port
-        args = build_game_args(port, arguments.seed, arguments.on_screen, arguments.extra)
+        port = pick_free_port() if picked else game_port
+        args = build_game_args(port, seed, on_screen, extra)
         process = spawn_game(exe, args, log_path)
+        limit = PORT_ANSWER_SECONDS if picked and attempt == 1 else None
         try:
-            ready_after = wait_until_ready(process, port, arguments.timeout, log_path, picked)
-        except PortNeverOpened as problem:
+            ready_after = wait_until_ready(process, port, timeout, log_path, picked, limit)
+        except RetryablePortProblem as problem:
             stop_process(process)
             if picked and attempt == 1:
-                print(f"{problem}; trying once more with a new port", file=sys.stderr)
+                if on_retry is not None:
+                    on_retry(f"{problem}; trying once more with a new port")
                 continue
             raise
         except BaseException:
             stop_process(process)
             raise
-        record = session_record(
-            process.pid, port, arguments.seed, exe, args, log_path.resolve(), Path.cwd()
-        )
-        return record, ready_after
+        return process, port, args, ready_after
     raise LaunchError("the game never opened its port")  # not reached
+
+
+def start_game(arguments, exe):
+    """Spawns the game (one retry on a new port when a picked port is unusable).
+
+    Returns (record, ready_after_seconds). Kills the game when it does not become ready.
+    """
+    log_path = arguments.log_path
+    process, port, args, ready_after = spawn_and_wait(
+        exe,
+        arguments.seed,
+        arguments.on_screen,
+        arguments.extra,
+        log_path,
+        arguments.timeout,
+        arguments.game_port,
+        on_retry=lambda message: print(message, file=sys.stderr),
+    )
+    record = session_record(
+        process.pid, port, arguments.seed, exe, args, log_path.resolve(), Path.cwd()
+    )
+    return record, ready_after
 
 
 def launch_game(arguments):

@@ -277,3 +277,47 @@ class BrokenReplyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaunchRetryTests(unittest.TestCase):
+    def launch(self, outcomes):
+        calls = []
+        ports = iter([6001, 6002])
+
+        def fake_wait(process, port, timeout, log, check_port, limit=None):
+            calls.append(port)
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return 1.0
+
+        process = mock.Mock(pid=9)
+        process.poll.return_value = None
+        stopped = []
+        with (
+            mock.patch.object(drive, "pick_free_port", lambda: next(ports)),
+            mock.patch.object(drive, "spawn_game", lambda exe, args, log: process),
+            mock.patch.object(drive, "stop_process", stopped.append),
+            mock.patch.object(drive, "wait_until_ready", fake_wait),
+            mock.patch.object(sys, "stderr", mock.Mock()),
+            tempfile.TemporaryDirectory() as folder,
+        ):
+            try:
+                game = Game.launch(exe="g", log_path=Path(folder) / "game.log")
+            except DriveError as problem:
+                return problem, calls, stopped
+        return game, calls, stopped
+
+    def test_retries_once_on_a_new_port(self):
+        game, calls, stopped = self.launch([drive.PortNotAnswering("taken"), None])
+        self.assertEqual(game.port, 6002)
+        self.assertEqual(calls, [6001, 6002])
+        self.assertEqual(len(stopped), 1)
+
+    def test_second_failure_raises_drive_error_and_stops_the_game(self):
+        problem, calls, stopped = self.launch(
+            [drive.PortNotAnswering("one"), drive.PortNotAnswering("two")]
+        )
+        self.assertIsInstance(problem, DriveError)
+        self.assertIn("two", str(problem))
+        self.assertEqual(len(stopped), 2)

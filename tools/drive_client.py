@@ -164,24 +164,15 @@ class Game:
                 raise DriveError(f"cannot launch the game: {problem}") from problem
         own_dir = None if log_path else Path(tempfile.mkdtemp(prefix="drive_"))
         log = Path(log_path) if log_path else own_dir / "game.log"
-        port = drive.pick_free_port()
-        process = None
         try:
-            process = drive.spawn_game(
-                Path(exe), drive.build_game_args(port, seed, on_screen, list(extra)), log
+            process, port, _args, _ready = drive.spawn_and_wait(
+                Path(exe), seed, on_screen, list(extra), log, timeout
             )
-            drive.wait_until_ready(process, port, timeout, log, True)
         except (drive.LaunchError, OSError) as problem:
-            if process is not None:
-                drive.stop_process(process)
             message = f"cannot launch the game: {problem}"
             if "Last lines of" not in message:
                 message += f"\nLast lines of {log.as_posix()}:\n{drive.log_tail(log)}"
             raise DriveError(message) from problem
-        except BaseException:
-            if process is not None:
-                drive.stop_process(process)
-            raise
         return cls(port, process, log, own_dir)
 
     @classmethod
