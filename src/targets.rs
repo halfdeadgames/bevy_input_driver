@@ -15,7 +15,8 @@ use bevy::{
     picking::hover::Hovered,
     text::TextSpan,
     ui::{
-        ComputedNode, Display, IsDefaultUiCamera, UiGlobalTransform, UiTargetCamera, widget::Text,
+        ComputedNode, ComputedUiTargetCamera, Display, IsDefaultUiCamera, UiGlobalTransform,
+        UiTargetCamera, widget::Text,
     },
 };
 use bevy::{
@@ -731,9 +732,35 @@ fn point_in_node(
 }
 
 #[cfg(feature = "ui")]
-type UiPart = Option<(&'static UiGlobalTransform, &'static ComputedNode)>;
+type UiPart = UiItem<'static>;
 #[cfg(not(feature = "ui"))]
 type UiPart = ();
+
+/// What a UI node's position needs: its transform and size, and the camera it is drawn by.
+#[cfg(feature = "ui")]
+type UiItem<'a> = (
+    Option<(&'a UiGlobalTransform, &'a ComputedNode)>,
+    Option<&'a ComputedUiTargetCamera>,
+);
+
+/// Where the camera's viewport starts in the window, in logical pixels. Zero without a camera,
+/// without a viewport, or before the camera knows its render target.
+#[cfg(feature = "ui")]
+fn viewport_origin(camera: Option<&Camera>) -> Vec2 {
+    camera
+        .and_then(Camera::logical_viewport_rect)
+        .map_or(Vec2::ZERO, |rectangle| rectangle.min)
+}
+
+/// `UiGlobalTransform` is relative to the viewport of the node's camera, so a window position
+/// adds that viewport's origin.
+#[cfg(feature = "ui")]
+fn ui_viewport_origin(target: Option<&ComputedUiTargetCamera>, cameras: &Query<&Camera>) -> Vec2 {
+    let camera = target
+        .and_then(ComputedUiTargetCamera::get)
+        .and_then(|entity| cameras.get(entity).ok());
+    viewport_origin(camera)
+}
 
 // `ComputedNode::inverse_scale_factor` is 1 / (window scale factor * `UiScale`), so physical
 // pixels times it are UI units. Multiplying by `UiScale` again gives logical window pixels.
@@ -756,12 +783,14 @@ fn ui_scale_value(_ui_scale: &UiScaleParam) -> f32 {
 /// None when the entity is not a UI node.
 #[cfg(feature = "ui")]
 fn ui_position(
-    ui: Option<(&UiGlobalTransform, &ComputedNode)>,
+    ui: UiItem,
+    cameras: &Query<&Camera>,
     ui_scale: f32,
     fraction: Vec2,
     name: &str,
 ) -> Option<Result<Vec2, String>> {
-    let (transform, computed) = ui?;
+    let (node, target) = ui;
+    let (transform, computed) = node?;
     if computed.size.x <= 0.0 || computed.size.y <= 0.0 {
         return Some(Err(format!(
             "{name:?} is not laid out yet or has display none"
@@ -772,12 +801,13 @@ fn ui_position(
         computed.size,
         computed.inverse_scale_factor * ui_scale,
         fraction,
-    )))
+    ) + ui_viewport_origin(target, cameras)))
 }
 
 #[cfg(not(feature = "ui"))]
 fn ui_position(
     _ui: (),
+    _cameras: &Query<&Camera>,
     _ui_scale: f32,
     _fraction: Vec2,
     _name: &str,
@@ -1290,25 +1320,34 @@ fn node_rectangle(
 /// None when the entity is not a UI node.
 #[cfg(feature = "ui")]
 fn ui_rectangle(
-    ui: Option<(&UiGlobalTransform, &ComputedNode)>,
+    ui: UiItem,
+    cameras: &Query<&Camera>,
     ui_scale: f32,
     name: &str,
 ) -> Option<Result<[f32; 4], String>> {
-    let (transform, computed) = ui?;
+    let (node, target) = ui;
+    let (transform, computed) = node?;
     if computed.size.x <= 0.0 || computed.size.y <= 0.0 {
         return Some(Err(format!(
             "{name:?} is not laid out yet or has display none"
         )));
     }
-    Some(Ok(node_rectangle(
+    let [x, y, width, height] = node_rectangle(
         transform.affine(),
         computed.size,
         computed.inverse_scale_factor * ui_scale,
-    )))
+    );
+    let origin = ui_viewport_origin(target, cameras);
+    Some(Ok([x + origin.x, y + origin.y, width, height]))
 }
 
 #[cfg(not(feature = "ui"))]
-fn ui_rectangle(_ui: (), _ui_scale: f32, _name: &str) -> Option<Result<[f32; 4], String>> {
+fn ui_rectangle(
+    _ui: (),
+    _cameras: &Query<&Camera>,
+    _ui_scale: f32,
+    _name: &str,
+) -> Option<Result<[f32; 4], String>> {
     None
 }
 
@@ -1330,6 +1369,7 @@ fn region_rectangle(
     targets: Option<Res<DriverTargets>>,
     texts: UiTexts,
     ui_scale: UiScaleParam,
+    cameras: Query<&Camera>,
 ) -> Result<[f32; 4], String> {
     let (entity, name, subject) = match &selector {
         NodeSelector::Name(name) => {
@@ -1357,7 +1397,7 @@ fn region_rectangle(
     if visibility.is_some_and(|visibility| !visibility.get()) {
         return Err(format!("{subject} ({entity}) is hidden"));
     }
-    ui_rectangle(ui, ui_scale_value(&ui_scale), name).unwrap_or_else(|| {
+    ui_rectangle(ui, &cameras, ui_scale_value(&ui_scale), name).unwrap_or_else(|| {
         Err(format!(
             "{REGION_NEEDS_RECTANGLE}; {name:?} ({entity}) is not a UI node{UI_FEATURE_NOTE}"
         ))
@@ -1712,6 +1752,7 @@ struct ScreenLookup<'w, 's> {
     entity_layers: Query<'w, 's, Option<&'static RenderLayers>>,
     primary_window: Query<'w, 's, Entity, With<PrimaryWindow>>,
     ui_scale: UiScaleParam<'w>,
+    viewport_cameras: Query<'w, 's, &'static Camera>,
 }
 
 impl ScreenLookup<'_, '_> {
@@ -1739,9 +1780,13 @@ impl ScreenLookup<'_, '_> {
             return Err(format!("{subject} ({entity}) is hidden").into());
         }
         let fraction_or_center = fraction.unwrap_or(Vec2::splat(0.5));
-        if let Some(position) =
-            ui_position(ui, ui_scale_value(&self.ui_scale), fraction_or_center, name)
-        {
+        if let Some(position) = ui_position(
+            ui,
+            &self.viewport_cameras,
+            ui_scale_value(&self.ui_scale),
+            fraction_or_center,
+            name,
+        ) {
             if let Some(camera) = camera {
                 return Err(format!(
                     "camera only applies to entities without a UI node: {name:?} ({entity}) is a \
@@ -2782,6 +2827,88 @@ mod tests {
             resolve_region_target(app.world_mut(), &point_target("Panel")),
             Ok([100.0, 100.0, 200.0, 100.0])
         );
+    }
+
+    /// A camera at window scale factor 2 whose viewport is the right half of an 800 by 600 logical
+    /// window, and a UI node targeting it. The camera's viewport starts at logical (200, 0) in
+    /// the window's 400 by 300 logical space.
+    #[cfg(feature = "ui")]
+    fn spawn_viewport_panel(app: &mut App, viewport: Option<bevy::camera::Viewport>) {
+        use bevy::reflect::structs::Struct;
+        let camera = app
+            .world_mut()
+            .spawn(Camera {
+                viewport,
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::new(800, 600),
+                        scale_factor: 2.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            })
+            .id();
+        // The camera field is private to bevy_ui; reflection is the only way to set it here.
+        let mut target = ComputedUiTargetCamera::default();
+        target
+            .field_mut("camera")
+            .expect("bevy_ui renamed ComputedUiTargetCamera's camera field")
+            .apply(&Some(camera));
+        app.world_mut().spawn((
+            Name::new("Panel"),
+            UiGlobalTransform::from_translation(Vec2::new(100.0, 50.0)),
+            ComputedNode {
+                size: Vec2::new(100.0, 40.0),
+                inverse_scale_factor: 0.5,
+                ..default()
+            },
+            target,
+        ));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_ui_node_under_a_viewport_camera_moves_by_the_viewport_origin() {
+        let mut app = name_app();
+        spawn_viewport_panel(
+            &mut app,
+            Some(bevy::camera::Viewport {
+                physical_position: UVec2::new(400, 0),
+                physical_size: UVec2::new(400, 600),
+                ..default()
+            }),
+        );
+        // Without the origin the center is (50, 25) and the rectangle starts at (25, 15).
+        assert_eq!(
+            resolve_target(app.world_mut(), &point_target("Panel")),
+            Ok(Vec2::new(250.0, 25.0))
+        );
+        assert_eq!(
+            resolve_region_target(app.world_mut(), &point_target("Panel")),
+            Ok([225.0, 15.0, 50.0, 20.0])
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_ui_node_under_a_camera_without_a_viewport_is_not_moved() {
+        let mut app = name_app();
+        spawn_viewport_panel(&mut app, None);
+        assert_eq!(
+            resolve_target(app.world_mut(), &point_target("Panel")),
+            Ok(Vec2::new(50.0, 25.0))
+        );
+        assert_eq!(
+            resolve_region_target(app.world_mut(), &point_target("Panel")),
+            Ok([25.0, 15.0, 50.0, 20.0])
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn the_viewport_origin_is_zero_without_a_camera() {
+        assert_eq!(viewport_origin(None), Vec2::ZERO);
     }
 
     #[cfg(feature = "ui")]
