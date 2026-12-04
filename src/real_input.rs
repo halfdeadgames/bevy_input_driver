@@ -87,10 +87,10 @@ struct StashInjectedMessages;
 struct RestoreStashedMessagesSchedule;
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-struct RestoreStashedMessages;
+struct RestoreStashedMessagesSystems;
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-struct RecordFocusDecision;
+struct RecordFocusDecisionSystems;
 
 // The store of one message type, set aside by `stash_messages` until `restore_messages`.
 #[derive(Resource)]
@@ -213,8 +213,8 @@ fn stash_focus_dependent<T: Message>(app: &mut App) {
     app.add_systems(
         RestoreStashedMessagesSchedule,
         restore_focus_dependent_messages::<T>
-            .in_set(RestoreStashedMessages)
-            .after(RecordFocusDecision),
+            .in_set(RestoreStashedMessagesSystems)
+            .after(RecordFocusDecisionSystems),
     );
 }
 
@@ -222,7 +222,7 @@ fn stash_focus_independent<T: Message>(app: &mut App) {
     stash_while_blocked::<T>(app);
     app.add_systems(
         RestoreStashedMessagesSchedule,
-        restore_focus_independent_messages::<T>.in_set(RestoreStashedMessages),
+        restore_focus_independent_messages::<T>.in_set(RestoreStashedMessagesSystems),
     );
 }
 
@@ -478,7 +478,7 @@ impl Plugin for DriverRealInputPlugin {
                 RestoreStashedMessagesSchedule,
                 primary_window_has_operating_system_focus
                     .pipe(record_focus_decision)
-                    .in_set(RecordFocusDecision),
+                    .in_set(RecordFocusDecisionSystems),
             )
             .add_systems(
                 PreUpdate,
