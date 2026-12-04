@@ -19,7 +19,7 @@ use crate::{
     commands::{LogPiece, parse_log_template},
     console,
     gamepad_injection::GamepadInjector,
-    injection::{InjectionError, InputInjector},
+    injection::{FileDragAction, ImeAction, InjectionError, InputInjector},
     plugin::DriverSettings,
     real_input::RealInputBlocking,
     remote_call::queue_remote_call,
@@ -535,9 +535,28 @@ fn apply_step(
         DriverStep::Pan { delta } => injector.pan(*delta),
         DriverStep::DoubleTap => injector.double_tap(),
         DriverStep::Window(action) => queue_window_action(commands, *action),
-        DriverStep::Focus { focused } => injector.focus(*focused)?,
-        DriverStep::FileDrag(action) => injector.file_drag_and_drop(action.clone())?,
-        DriverStep::Ime(action) => injector.ime(action.clone())?,
+        DriverStep::Focus { focused } => {
+            injector.focus(*focused)?;
+            status.note_injected_focus(*focused);
+        }
+        DriverStep::FileDrag(action) => {
+            injector.file_drag_and_drop(action.clone())?;
+            match action {
+                FileDragAction::Hover(path) => status.note_file_hover(&path.to_string_lossy()),
+                FileDragAction::Drop(_) | FileDragAction::HoverCancel => {
+                    status.note_file_hover_ended();
+                }
+            }
+        }
+        DriverStep::Ime(action) => {
+            injector.ime(action.clone())?;
+            match action {
+                ImeAction::Enable => status.note_ime_enabled(),
+                ImeAction::Disable => status.note_ime_disabled(),
+                ImeAction::Preedit { value, .. } => status.note_ime_preedit(value),
+                ImeAction::Commit(_) => status.note_ime_commit(),
+            }
+        }
         DriverStep::Clipboard(action) => queue_clipboard_action(commands, action.clone()),
         DriverStep::RealInput { blocked } => blocking.set_blocked(*blocked),
         DriverStep::OnFailure(mode) => status.failure_mode = *mode,
@@ -583,6 +602,10 @@ fn release_everything_held(
         status.held_keys.clear();
         status.held_buttons.clear();
         status.held_touches.clear();
+        status.hovered_file = None;
+        status.ime_enabled = false;
+        status.ime_preedit_open = false;
+        status.injected_focus = None;
     }
     result
 }
@@ -604,6 +627,37 @@ fn release_held_input(
         let position = Vec2::from(touch.position);
         injector.touch(TouchPhase::Canceled, position, touch.id)?;
         status.note_touch(TouchPhase::Canceled, touch.id, position);
+    }
+    release_window_state(injector, status)
+}
+
+// Undoes an injected file hover, IME state, and focus. Like the held lists, each tracker is
+// cleared only after its release was written.
+fn release_window_state(
+    injector: &mut InputInjector,
+    status: &mut DriverStatus,
+) -> Result<(), InjectionError> {
+    if status.hovered_file.is_some() {
+        injector.file_drag_and_drop(FileDragAction::HoverCancel)?;
+        status.note_file_hover_ended();
+    }
+    if status.ime_preedit_open {
+        injector.ime(ImeAction::Preedit {
+            value: String::new(),
+            cursor: None,
+        })?;
+        status.note_ime_preedit("");
+    }
+    if status.ime_enabled {
+        injector.ime(ImeAction::Disable)?;
+        status.note_ime_disabled();
+    }
+    if let Some(injected) = status.injected_focus {
+        let real = injector.real_window_focused()?;
+        if real != injected {
+            injector.focus(real)?;
+        }
+        status.injected_focus = None;
     }
     Ok(())
 }
@@ -1024,6 +1078,177 @@ mod tests {
         run_command(&mut app, r#"{"command":"release_all"}"#);
         let status = app.world().resource::<DriverStatus>();
         assert_eq!(status.errors.len(), 1, "{:?}", status.errors);
+    }
+
+    #[test]
+    fn release_all_without_a_window_clears_the_window_state_trackers() {
+        let (mut app, window) = window_app(Window::default());
+        run_command(&mut app, r#"{"command":"file_hover","path":"a.txt"}"#);
+        run_command(&mut app, r#"{"command":"ime_enable"}"#);
+        run_command(&mut app, r#"{"command":"ime_preedit","text":"ab"}"#);
+        run_command(&mut app, r#"{"command":"focus","focused":false}"#);
+        app.world_mut().despawn(window);
+
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.errors.len(), 1, "{:?}", status.errors);
+        assert_eq!(status.hovered_file, None);
+        assert!(!status.ime_enabled);
+        assert!(!status.ime_preedit_open);
+        assert_eq!(status.injected_focus, None);
+
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.errors.len(), 1, "{:?}", status.errors);
+    }
+
+    fn focused_window() -> Window {
+        Window {
+            focused: true,
+            ..default()
+        }
+    }
+
+    #[test]
+    fn release_all_cancels_a_file_hover_but_not_a_dropped_file() {
+        let (mut app, _window) = window_app(focused_window());
+        run_command(&mut app, r#"{"command":"file_hover","path":"a.txt"}"#);
+        assert_eq!(
+            app.world().resource::<DriverStatus>().hovered_file.as_deref(),
+            Some("a.txt")
+        );
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        let messages = written::<FileDragAndDrop>(&app);
+        assert!(
+            matches!(
+                messages.last(),
+                Some(FileDragAndDrop::HoveredFileCanceled { .. })
+            ),
+            "{messages:?}"
+        );
+        assert_eq!(app.world().resource::<DriverStatus>().hovered_file, None);
+
+        let (mut app, _window) = window_app(focused_window());
+        run_command(&mut app, r#"{"command":"file_hover","path":"a.txt"}"#);
+        run_command(&mut app, r#"{"command":"file_drop","path":"a.txt"}"#);
+        assert_eq!(app.world().resource::<DriverStatus>().hovered_file, None);
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        let canceled = written::<FileDragAndDrop>(&app)
+            .into_iter()
+            .filter(|message| matches!(message, FileDragAndDrop::HoveredFileCanceled { .. }))
+            .count();
+        assert_eq!(canceled, 0);
+    }
+
+    #[test]
+    fn release_all_ends_an_open_preedit_then_disables_the_editor() {
+        let (mut app, _window) = window_app(focused_window());
+        run_command(&mut app, r#"{"command":"ime_enable"}"#);
+        run_command(&mut app, r#"{"command":"ime_preedit","text":"ab"}"#);
+        app.world_mut().resource_mut::<Messages<Ime>>().clear();
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+
+        let messages = written::<Ime>(&app);
+        match messages.as_slice() {
+            [
+                Ime::Preedit { value, cursor, .. },
+                Ime::Disabled { .. },
+            ] => {
+                assert!(value.is_empty());
+                assert_eq!(*cursor, None);
+            }
+            other => panic!("unexpected messages: {other:?}"),
+        }
+        let status = app.world().resource::<DriverStatus>();
+        assert!(!status.ime_enabled);
+        assert!(!status.ime_preedit_open);
+    }
+
+    #[test]
+    fn release_all_restores_the_real_focus_only_when_it_differs() {
+        let (mut app, _window) = window_app(focused_window());
+        run_command(&mut app, r#"{"command":"focus","focused":false}"#);
+        assert_eq!(
+            app.world().resource::<DriverStatus>().injected_focus,
+            Some(false)
+        );
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        let messages = written::<WindowFocused>(&app);
+        assert!(
+            matches!(messages.last(), Some(WindowFocused { focused: true, .. })),
+            "{messages:?}"
+        );
+        assert_eq!(app.world().resource::<DriverStatus>().injected_focus, None);
+
+        let (mut app, _window) = window_app(focused_window());
+        run_command(&mut app, r#"{"command":"focus","focused":true}"#);
+        app.world_mut()
+            .resource_mut::<Messages<WindowFocused>>()
+            .clear();
+        run_command(&mut app, r#"{"command":"release_all"}"#);
+        assert!(written::<WindowFocused>(&app).is_empty());
+        assert_eq!(app.world().resource::<DriverStatus>().injected_focus, None);
+    }
+
+    fn hold_window_state(app: &mut App) {
+        run_command(app, r#"{"command":"file_hover","path":"a.txt"}"#);
+        run_command(app, r#"{"command":"ime_enable"}"#);
+        run_command(app, r#"{"command":"focus","focused":false}"#);
+    }
+
+    fn assert_window_state_released(app: &App) {
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.hovered_file, None);
+        assert!(!status.ime_enabled);
+        assert_eq!(status.injected_focus, None);
+        let canceled = written::<FileDragAndDrop>(app)
+            .into_iter()
+            .any(|message| matches!(message, FileDragAndDrop::HoveredFileCanceled { .. }));
+        assert!(canceled);
+        let disabled = written::<Ime>(app)
+            .into_iter()
+            .any(|message| matches!(message, Ime::Disabled { .. }));
+        assert!(disabled);
+        let refocused = written::<WindowFocused>(app)
+            .into_iter()
+            .any(|message| message.focused);
+        assert!(refocused);
+    }
+
+    #[test]
+    fn clearing_the_queue_releases_the_window_state() {
+        let (mut app, _window) = window_app(focused_window());
+        hold_window_state(&mut app);
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .clear_and_release_all();
+        update_until_idle(&mut app);
+        assert_window_state_released(&app);
+    }
+
+    #[test]
+    fn stopping_after_a_failure_releases_the_window_state() {
+        let (mut app, _window) = window_app(focused_window());
+        hold_window_state(&mut app);
+        let _skipped = app
+            .world_mut()
+            .resource_mut::<DriverQueue>()
+            .stop_after_failure(false);
+        update_until_idle(&mut app);
+        assert_window_state_released(&app);
+    }
+
+    #[test]
+    fn the_status_serializes_the_window_state_fields() {
+        let mut status = DriverStatus::default();
+        status.note_file_hover("a.txt");
+        status.note_ime_enabled();
+        status.note_injected_focus(false);
+        let value = serde_json::to_value(&status).expect("status should serialize");
+        assert_eq!(value["hovered_file"], "a.txt");
+        assert_eq!(value["ime_enabled"], true);
+        assert_eq!(value["injected_focus"], false);
+        assert!(value.get("ime_preedit_open").is_none());
     }
 
     fn pause_state_after_step_frames(paused_before: bool) -> bool {

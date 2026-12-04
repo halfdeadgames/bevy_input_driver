@@ -289,7 +289,7 @@ When a `screenshot` command finishes, its result in `drive/status` and `drive/wa
 A failure is a failed `expect`, a `wait_until` that timed out, a target that could not be resolved, a `remote` call that failed, a `wait_until_drawn` that timed out, a `log` or `read` that names an unknown check, or a `save_state` or `load_state` that failed. By default the first failure stops the run:
 
 - Every queued command that is not marked `always` is dropped. Each one gets a result with the outcome `skipped` and the message `skipped after the failure at <path>:<line>` (`command <id>` over `drive/send`), and adds 1 to `commands_skipped` in `drive/status`.
-- Everything the driver holds (keys, buttons, touches, gamepad inputs) is released, as `drive/clear` does.
+- Everything the driver holds (keys, buttons, touches, gamepad inputs, a file hover, IME state, and injected focus) is released, as `drive/clear` does.
 - The commands marked `always` then run in order, for cleanup such as a final screenshot.
 - A launch script then exits with code 1 once those commands are done, even though its `quit` line (or the one added at the end of the script) was skipped. Over BRP a stop drops the queued rest the same way and does not quit, unless a launch script is still queued: a stop that drops or keeps any command from a launch script quits by itself, whoever sent the failing command.
 - Every `quit` first waits until no screenshot is pending, for at most 5 seconds. On the cap it records an error naming the pending paths and exits anyway. A `quit` right after a `screenshot` therefore needs no `wait_frames` before it; existing `wait_frames` lines stay harmless.

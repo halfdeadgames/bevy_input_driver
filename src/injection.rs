@@ -207,6 +207,15 @@ impl InputInjector<'_, '_> {
             .map_err(|_| InjectionError::NoPrimaryWindow)
     }
 
+    /// Reads the real `Window::focused` of the primary window, which only the windowing backend
+    /// changes.
+    pub(crate) fn real_window_focused(&self) -> Result<bool, InjectionError> {
+        self.primary_window
+            .single()
+            .map(|(_, window)| window.focused)
+            .map_err(|_| InjectionError::NoPrimaryWindow)
+    }
+
     /// Moves the cursor from `previous` to `position`.
     ///
     /// The window's `cursor_position` is written only when `update_window_cursor_position` is

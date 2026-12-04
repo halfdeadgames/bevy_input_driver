@@ -124,6 +124,18 @@ pub struct DriverStatus {
     pub held_buttons: Vec<MouseButton>,
     /// Fingers the driver started and has not ended or canceled.
     pub held_touches: Vec<HeldTouch>,
+    /// The path of a file the driver hovered over the window, with no drop or cancel since, or
+    /// null.
+    pub hovered_file: Option<String>,
+    /// True after an injected `ime_enable`, until `ime_disable` or a release.
+    pub ime_enabled: bool,
+    /// The focus value the driver last injected with `focus` and has not released yet, or null.
+    /// A release writes a focus message only when the window's real focus differs from this
+    /// value. `Window::focused` itself is never changed.
+    pub injected_focus: Option<bool>,
+    /// True after a non-empty preedit, until a commit, a disable, an empty preedit, or a release.
+    #[serde(skip)]
+    pub(crate) ime_preedit_open: bool,
     /// Screenshot paths requested but not yet written.
     pub pending_screenshots: Vec<String>,
     /// Screenshot paths written successfully.
@@ -967,6 +979,42 @@ impl DriverStatus {
             }
             (TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Canceled, None) => {}
         }
+    }
+
+    /// Records that the driver hovered a file over the window.
+    pub(crate) fn note_file_hover(&mut self, path: &str) {
+        self.hovered_file = Some(path.to_owned());
+    }
+
+    /// Records that the hovering file was dropped or left the window.
+    pub(crate) fn note_file_hover_ended(&mut self) {
+        self.hovered_file = None;
+    }
+
+    /// Records that the driver enabled the input method editor.
+    pub(crate) fn note_ime_enabled(&mut self) {
+        self.ime_enabled = true;
+    }
+
+    /// Records that the driver disabled the input method editor, which ends any preedit.
+    pub(crate) fn note_ime_disabled(&mut self) {
+        self.ime_enabled = false;
+        self.ime_preedit_open = false;
+    }
+
+    /// Records composing text: open when `text` is not empty, closed when it is.
+    pub(crate) fn note_ime_preedit(&mut self, text: &str) {
+        self.ime_preedit_open = !text.is_empty();
+    }
+
+    /// Records that composing text was committed.
+    pub(crate) fn note_ime_commit(&mut self) {
+        self.ime_preedit_open = false;
+    }
+
+    /// Records the focus value the driver injected.
+    pub(crate) fn note_injected_focus(&mut self, focused: bool) {
+        self.injected_focus = Some(focused);
     }
 
     /// Records a finished screenshot and removes one matching pending entry.
