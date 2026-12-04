@@ -36,6 +36,7 @@ mod driver;
 mod error;
 mod exit;
 mod key;
+mod non_finite;
 mod process;
 mod reply;
 mod rpc;
@@ -66,8 +67,17 @@ pub mod __private {
         command.to_json()
     }
 
-    /// Turns the expected value of an `assert_check!` into JSON.
-    pub fn to_json(value: impl Into<Value>) -> Value {
-        value.into()
+    /// Turns the expected value of an `assert_check!` into JSON. A NaN, an infinity, or a value
+    /// that cannot be serialized gives the problem as text, which the macro reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns the problem as a sentence when the value holds a non-finite number or cannot be
+    /// turned into JSON.
+    pub fn to_json(value: impl serde::Serialize) -> Result<Value, String> {
+        match crate::non_finite::checked_value("the expected value", &value) {
+            (json, None) => Ok(json),
+            (_, Some(problem)) => Err(format!("{} {}", problem.field, problem.detail)),
+        }
     }
 }

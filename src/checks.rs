@@ -504,6 +504,7 @@ fn serialize_check_value<T: Serialize>(value: &T, name: &str) -> Result<Value, S
     serde_json::from_str(&text).map_err(cannot_serialize)
 }
 
+// Keep in step with client/src/non_finite.rs: a fix in one belongs in both.
 // A serializer that writes nothing and only notes the first NaN or infinity it is given, at any
 // depth, because `serde_json` turns each of them into `null`.
 mod non_finite {

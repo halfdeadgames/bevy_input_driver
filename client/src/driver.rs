@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{Number, Value, json};
 
 use crate::command::{Check, Command};
+use crate::non_finite::checked_value;
 use crate::error::DriverError;
 use crate::exit::GameExit;
 use crate::process::{GameProcess, Launch, TempFolder, deadline_after, pick_free_port};
@@ -432,16 +434,24 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// Returns [`DriverError::CommandFailed`] when no check has this name or the check returned
-    /// an error, and the other errors of [`Driver::send`].
+    /// Returns [`DriverError::InvalidCommand`], before anything is sent, when the arguments hold
+    /// a NaN or infinity or cannot be turned into JSON. Returns [`DriverError::CommandFailed`]
+    /// when no check has this name or the check returned an error, and the other errors of
+    /// [`Driver::send`].
     pub fn check_with(
         &mut self,
         name: &str,
-        arguments: impl Into<Value>,
+        arguments: impl Serialize,
     ) -> Result<CheckValue, DriverError> {
+        let (arguments, problem) = checked_value("arguments", &arguments);
+        if let Some(problem) = problem {
+            return Err(DriverError::InvalidCommand {
+                reason: problem.message("check_with"),
+            });
+        }
         let command = Command::ReadWith {
             check: name.to_owned(),
-            arguments: arguments.into(),
+            arguments,
         };
         self.read_check(name, command)
     }
@@ -663,7 +673,23 @@ fn whole_number(number: &Number) -> Option<i128> {
 /// Panics when the check cannot be read or does not read as expected.
 #[doc(hidden)]
 #[track_caller]
-pub fn assert_check_matches(driver: &mut Driver, name: &str, expected: Value, must_equal: bool) {
+pub fn assert_check_matches(
+    driver: &mut Driver,
+    name: &str,
+    expected: Result<Value, String>,
+    must_equal: bool,
+) {
+    let expected = match expected {
+        Ok(expected) => expected,
+        Err(problem) => {
+            let hint = if problem.ends_with("numbers must be finite") {
+                "; give a finite expected value"
+            } else {
+                ""
+            };
+            panic!("assert_check failed for check \"{name}\": {problem}{hint}")
+        }
+    };
     let screenshot = match driver.last_screenshot() {
         Some(path) => path.display().to_string(),
         None => "none taken yet".to_owned(),
@@ -688,6 +714,9 @@ pub fn assert_check_matches(driver: &mut Driver, name: &str, expected: Value, mu
 ///
 /// The message names the check, the expected and actual values, and the path of the last
 /// screenshot taken with `Driver::screenshot`.
+///
+/// A NaN expected value can never compare equal, so the macro refuses it with a panic instead
+/// of sending it.
 ///
 /// ```no_run
 /// # use bevy_input_driver_client::{assert_check, Driver, DriverError};
@@ -771,6 +800,47 @@ mod tests {
             "{error}"
         );
         assert_eq!(driver.next_index, 0);
+    }
+
+    fn offline_driver() -> Driver {
+        let port = pick_free_port().expect("a free port");
+        Driver {
+            rpc: Rpc::new(port, DEFAULT_CALL_TIMEOUT),
+            process: None,
+            own_folder: None,
+            next_index: 0,
+            screenshot_count: 0,
+            last_screenshot: None,
+            quit_sent: false,
+        }
+    }
+
+    #[test]
+    fn send_and_check_with_refuse_a_nan_inside_a_value() {
+        let mut driver = offline_driver();
+        let check = Check::new("speed").equals(vec![f64::NAN]);
+        let error = driver
+            .wait_for(check, Duration::from_secs(1))
+            .expect_err("NaN is refused");
+        assert_eq!(
+            error.to_string(),
+            "invalid command: wait_until equals is NaN at [0]; numbers must be finite"
+        );
+        let error = driver
+            .check_with("hp_of", vec![f64::INFINITY])
+            .expect_err("infinity is refused");
+        assert_eq!(
+            error.to_string(),
+            "invalid command: check_with arguments is inf at [0]; numbers must be finite"
+        );
+        assert_eq!(driver.next_index, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "the expected value is NaN")]
+    fn assert_check_fails_for_a_nan_expected_value() {
+        let mut driver = offline_driver();
+        crate::assert_check!(driver, "speed" == f64::NAN);
     }
 
     fn failed_result(message: &str) -> FinishedCommand {

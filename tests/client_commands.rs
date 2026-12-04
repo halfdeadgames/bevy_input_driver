@@ -117,6 +117,46 @@ fn the_key_list_is_every_unit_variant_of_key_code() {
     );
 }
 
+#[derive(serde::Serialize)]
+enum GameState {
+    Playing,
+}
+
+#[test]
+fn value_builders_keep_their_json_and_take_any_serialize_value() {
+    let json = |command: &Command| bevy_input_driver::client::__private::command_json(command);
+    let wait = |check: Check| Command::WaitUntil {
+        check,
+        timeout: Duration::from_secs(5),
+    };
+    let expected = |check: serde_json::Value| {
+        let mut object = serde_json::json!({"command": "wait_until", "timeout_seconds": 5.0});
+        object
+            .as_object_mut()
+            .expect("an object")
+            .extend(check.as_object().expect("an object").clone());
+        object
+    };
+    assert_eq!(
+        json(&wait(Check::new("state").equals("Playing"))),
+        expected(serde_json::json!({"check": "state", "equals": "Playing"}))
+    );
+    assert_eq!(
+        json(&wait(Check::new("hp").equals(20))),
+        expected(serde_json::json!({"check": "hp", "equals": 20}))
+    );
+    assert_eq!(
+        json(&wait(
+            Check::new("hp").with_arguments(serde_json::json!({"row": 3}))
+        )),
+        expected(serde_json::json!({"check": "hp", "arguments": {"row": 3}}))
+    );
+    assert_eq!(
+        json(&wait(Check::new("state").equals(GameState::Playing))),
+        expected(serde_json::json!({"check": "state", "equals": "Playing"}))
+    );
+}
+
 #[test]
 fn every_key_parses() {
     for key in Key::ALL {

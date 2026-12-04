@@ -1,11 +1,14 @@
 //! Typed commands, targets, and checks, and their JSON form for the game.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::key::Key;
+use crate::non_finite::{ValueProblem, checked_value};
 
 // Whole nanoseconds keep 16 ms exactly 16.0, which dividing seconds would not.
 fn milliseconds(duration: Duration) -> f64 {
@@ -60,6 +63,9 @@ pub struct Target {
     kind: TargetKind,
     fraction: Option<[f32; 2]>,
     camera: Option<String>,
+    // Per argument name, so a later good `with` of the same name clears it. Holds any argument from
+    // `with` that holds a NaN, an infinity, or something JSON cannot take.
+    argument_problems: BTreeMap<String, ValueProblem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +85,7 @@ impl Target {
             kind,
             fraction: None,
             camera: None,
+            argument_problems: BTreeMap::new(),
         }
     }
 
@@ -117,10 +124,20 @@ impl Target {
     ///
     /// The argument names `target` and `fraction` are reserved: the target's own name and
     /// [`Target::at_fraction`] always win over them.
+    ///
+    /// The value can be anything that implements `Serialize`: numbers, text, a `Vec`, a struct,
+    /// or a `serde_json::Value`. A NaN or infinity inside it, or a value JSON cannot hold, makes
+    /// `Driver::send` return `InvalidCommand` before anything is sent.
     #[must_use]
-    pub fn with(mut self, argument: impl Into<String>, value: impl Into<Value>) -> Self {
+    pub fn with(mut self, argument: impl Into<String>, value: impl Serialize) -> Self {
         if let TargetKind::Custom { arguments, .. } = &mut self.kind {
-            arguments.insert(argument.into(), value.into());
+            let argument = argument.into();
+            let (json, problem) = checked_value(format!("with({argument:?})"), &value);
+            match problem {
+                Some(problem) => self.argument_problems.insert(argument.clone(), problem),
+                None => self.argument_problems.remove(&argument),
+            };
+            arguments.insert(argument, json);
         }
         self
     }
@@ -159,6 +176,9 @@ impl Target {
                     "{command} {prefix}camera name is empty; give the camera's Name"
                 ));
             }
+        }
+        if let Some(problem) = self.argument_problems.values().next() {
+            return Some(problem.message(&format!("{command} {prefix}target")));
         }
         let mut numbers = Vec::new();
         if let TargetKind::Pixel([x, y]) = self.kind {
@@ -269,6 +289,10 @@ pub struct Check {
     name: String,
     arguments: Option<Value>,
     comparison: Option<Comparison>,
+    // Set when the value given to `with_arguments` or to the last `equals` or `not_equals` holds
+    // a NaN, an infinity, or something JSON cannot take. `send` reports it.
+    arguments_problem: Option<ValueProblem>,
+    comparison_problem: Option<ValueProblem>,
 }
 
 impl Check {
@@ -280,27 +304,45 @@ impl Check {
             name: name.into(),
             arguments: None,
             comparison: None,
+            arguments_problem: None,
+            comparison_problem: None,
         }
     }
 
     /// The input the check receives, for a check that takes arguments.
+    ///
+    /// Takes anything that implements `Serialize`. A NaN or infinity inside it, or a value JSON
+    /// cannot hold, makes `Driver::send` return `InvalidCommand` before anything is sent.
     #[must_use]
-    pub fn with_arguments(mut self, arguments: impl Into<Value>) -> Self {
-        self.arguments = Some(arguments.into());
+    pub fn with_arguments(mut self, arguments: impl Serialize) -> Self {
+        let (json, problem) = checked_value("with_arguments", &arguments);
+        self.arguments = Some(json);
+        self.arguments_problem = problem;
         self
     }
 
     /// The check must return this value. Numbers compare by numeric value.
+    ///
+    /// Takes anything that implements `Serialize`, such as text, numbers, an enum, or a struct.
+    /// A NaN or infinity inside it, or a value JSON cannot hold, makes `Driver::send` return
+    /// `InvalidCommand` before anything is sent.
     #[must_use]
-    pub fn equals(mut self, value: impl Into<Value>) -> Self {
-        self.comparison = Some(Comparison::Equals(value.into()));
+    pub fn equals(mut self, value: impl Serialize) -> Self {
+        let (json, problem) = checked_value("equals", &value);
+        self.comparison = Some(Comparison::Equals(json));
+        self.comparison_problem = problem;
         self
     }
 
     /// The check must return something other than this value.
+    ///
+    /// Takes anything that implements `Serialize`, and refuses a NaN or infinity inside it, like
+    /// [`Check::equals`].
     #[must_use]
-    pub fn not_equals(mut self, value: impl Into<Value>) -> Self {
-        self.comparison = Some(Comparison::NotEquals(value.into()));
+    pub fn not_equals(mut self, value: impl Serialize) -> Self {
+        let (json, problem) = checked_value("not_equals", &value);
+        self.comparison = Some(Comparison::NotEquals(json));
+        self.comparison_problem = problem;
         self
     }
 
@@ -308,6 +350,7 @@ impl Check {
     #[must_use]
     pub fn less_than(mut self, limit: impl Into<f64>) -> Self {
         self.comparison = Some(Comparison::LessThan(limit.into()));
+        self.comparison_problem = None;
         self
     }
 
@@ -315,6 +358,7 @@ impl Check {
     #[must_use]
     pub fn greater_than(mut self, limit: impl Into<f64>) -> Self {
         self.comparison = Some(Comparison::GreaterThan(limit.into()));
+        self.comparison_problem = None;
         self
     }
 
@@ -325,6 +369,13 @@ impl Check {
     }
 
     fn problem(&self) -> Option<String> {
+        if let Some(problem) = self
+            .arguments_problem
+            .as_ref()
+            .or(self.comparison_problem.as_ref())
+        {
+            return Some(problem.message("wait_until"));
+        }
         match self.comparison {
             Some(Comparison::LessThan(limit)) => {
                 non_finite_problem("wait_until", "less_than", limit)
@@ -909,6 +960,124 @@ mod tests {
             Some("wait_until less_than is NaN; numbers must be finite")
         );
         assert_eq!(Command::Click(Target::pixel(1.0, 2.0)).problem(), None);
+    }
+
+    #[derive(serde::Serialize)]
+    struct Unit {
+        speed: f64,
+    }
+
+    fn wait(check: Check) -> Command {
+        Command::WaitUntil {
+            check,
+            timeout: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn a_non_finite_number_inside_a_check_value_is_refused_by_name() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            let units = vec![Unit { speed: 1.0 }, Unit { speed: bad }];
+            let problem = wait(Check::new("a").equals(&units)).problem().expect("refused");
+            assert_eq!(
+                problem,
+                format!("wait_until equals is {bad} at [1].speed; numbers must be finite")
+            );
+            let problem = wait(Check::new("a").not_equals(vec![bad]))
+                .problem()
+                .expect("refused");
+            assert_eq!(
+                problem,
+                format!("wait_until not_equals is {bad} at [0]; numbers must be finite")
+            );
+            let problem = wait(Check::new("a").with_arguments(vec![vec![bad]]))
+                .problem()
+                .expect("refused");
+            assert_eq!(
+                problem,
+                format!("wait_until with_arguments is {bad} at [0][0]; numbers must be finite")
+            );
+            let target = Target::kind("cell").with("row", units);
+            let problem = Command::Click(target).problem().expect("refused");
+            assert_eq!(
+                problem,
+                format!(
+                    "click target with(\"row\") is {bad} at [1].speed; numbers must be finite"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_good_argument_of_the_same_name_clears_the_problem() {
+        let target = Target::kind("cell").with("row", f64::NAN).with("row", 1.0);
+        assert_eq!(Command::Click(target).problem(), None);
+        let target = Target::kind("cell")
+            .with("row", f64::NAN)
+            .with("column", 1.0);
+        assert!(Command::Click(target).problem().is_some());
+    }
+
+    #[test]
+    fn nan_is_found_in_newtypes_variants_and_options() {
+        #[derive(serde::Serialize)]
+        struct Wrapper(f64);
+        #[derive(serde::Serialize)]
+        enum Shape {
+            Pair(f64, f64),
+            Named { size: f64 },
+        }
+        #[derive(serde::Serialize)]
+        struct Optional {
+            speed: Option<f64>,
+        }
+        let problem = |check: Check| wait(check).problem().expect("refused");
+        assert_eq!(
+            problem(Check::new("a").equals(Wrapper(f64::NAN))),
+            "wait_until equals is NaN; numbers must be finite"
+        );
+        assert_eq!(
+            problem(Check::new("a").equals(Shape::Pair(1.0, f64::NAN))),
+            "wait_until equals is NaN at [1]; numbers must be finite"
+        );
+        assert_eq!(
+            problem(Check::new("a").equals(Shape::Named { size: f64::INFINITY })),
+            "wait_until equals is inf at size; numbers must be finite"
+        );
+        assert_eq!(
+            problem(Check::new("a").equals(Optional { speed: Some(f64::NAN) })),
+            "wait_until equals is NaN at speed; numbers must be finite"
+        );
+    }
+
+    #[test]
+    fn a_later_comparison_replaces_an_earlier_problem() {
+        let check = Check::new("a").equals(f64::NAN).greater_than(1);
+        assert_eq!(wait(check).problem(), None);
+        let check = Check::new("a").equals(f64::NAN).equals(1);
+        assert_eq!(wait(check).problem(), None);
+    }
+
+    #[test]
+    fn finite_values_keep_their_json() {
+        let mut object = Map::new();
+        Check::new("state").equals("Playing").add_to(&mut object);
+        assert_eq!(
+            Value::Object(object),
+            json!({"check":"state","equals":"Playing"})
+        );
+        let mut object = Map::new();
+        Check::new("hp")
+            .equals(20)
+            .with_arguments(json!({"row": 3}))
+            .add_to(&mut object);
+        assert_eq!(
+            Value::Object(object),
+            json!({"check":"hp","arguments":{"row":3},"equals":20})
+        );
+        let check = Check::new("a").equals(Unit { speed: 2.5 });
+        assert_eq!(check.to_string(), "a == {\"speed\":2.5}");
+        assert_eq!(wait(check).problem(), None);
     }
 
     #[test]
