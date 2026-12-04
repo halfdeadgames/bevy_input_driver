@@ -63,7 +63,7 @@ fn fail(column: usize, message: impl Into<String>) -> TextParseError {
     }
 }
 
-fn is_invisible_character(character: char) -> bool {
+pub(crate) fn is_invisible_character(character: char) -> bool {
     character.is_control()
         || matches!(
             character,
@@ -79,7 +79,7 @@ fn is_invisible_character(character: char) -> bool {
 }
 
 // Messages echo script text, where a zero-width character would look like it is not there.
-fn make_invisible_characters_visible(message: &str) -> String {
+pub(crate) fn make_invisible_characters_visible(message: &str) -> String {
     if !message.chars().any(is_invisible_character) {
         return message.to_owned();
     }

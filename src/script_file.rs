@@ -19,7 +19,8 @@ use crate::{
     steps::{DriverQueue, SourcedCommand},
     targets::DriverTargets,
     text_script::{
-        TextParseError, closest, did_you_mean, parse_marked_text_line, strip_text_comment,
+        TextParseError, closest, did_you_mean, is_invisible_character,
+        make_invisible_characters_visible, parse_marked_text_line, strip_text_comment,
     },
 };
 
@@ -251,7 +252,7 @@ fn parse_json_lines_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>
         let parsed = parse_marked_command_text(line).map_err(|source| ScriptFileError::Line {
             path: path.to_path_buf(),
             line: index + 1,
-            source,
+            source: explain_json_line_problem(line, source),
         })?;
         commands.push(ScriptCommand {
             line: index + 1,
@@ -261,6 +262,42 @@ fn parse_json_lines_script(path: &Path, text: &str) -> Result<Vec<ScriptCommand>
         });
     }
     Ok(commands)
+}
+
+/// Replaces serde's bare JSON errors with plainer ones for two mistakes: a comment after the JSON
+/// on the same line, and invisible characters that serde does not show.
+fn explain_json_line_problem(line: &str, source: CommandParseError) -> CommandParseError {
+    let CommandParseError::Json(json_error) = &source else {
+        return source;
+    };
+    let mut values = serde_json::Deserializer::from_str(line).into_iter::<serde_json::Value>();
+    if let Some(Ok(_)) = values.next() {
+        let end = values.byte_offset();
+        let rest = line[end..].trim_start();
+        if rest.starts_with("//") || rest.starts_with('#') {
+            let hint = format!(
+                "a comment must be on its own line in a JSON Lines file; move \"{rest}\" to the \
+                 line above"
+            );
+            // The JSON before the comment can have its own mistake; name that one first, so
+            // moving the comment is not the only fix the writer hears about.
+            return match parse_marked_command_text(&line[..end]) {
+                Ok(_) => CommandParseError::Invalid(hint),
+                Err(error) => CommandParseError::Invalid(format!("{error}; also, {hint}")),
+            };
+        }
+    }
+    // A tab is ordinary JSON whitespace, so it alone must not turn a plain error into this one.
+    if line
+        .chars()
+        .any(|character| character != '\t' && is_invisible_character(character))
+    {
+        return CommandParseError::Invalid(format!(
+            "{json_error}; the line reads {}",
+            make_invisible_characters_visible(line)
+        ));
+    }
+    source
 }
 
 fn load_script_commands(path: &Path) -> Result<Vec<ScriptCommand>, ScriptFileError> {
@@ -775,6 +812,79 @@ mod tests {
         let json = parse_script_text(Path::new("t.jsonl"), "\u{feff}{\"command\":\"quit\"}\n")
             .expect("jsonl");
         assert_eq!(json[0].command, DriverCommand::Quit {});
+    }
+
+    #[test]
+    fn jsonl_comment_lines_are_skipped_and_line_numbers_stay_right() {
+        let text = "# first\n  // second\n{\"command\":\"quit\"}\n";
+        let commands = parse_script_text(Path::new("t.jsonl"), text).expect("comments skip");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].line, 3);
+    }
+
+    #[test]
+    fn a_trailing_comment_in_jsonl_gets_a_plain_message() {
+        let message = parse_script_text(
+            Path::new("t.jsonl"),
+            "# note\n{\"command\":\"quit\"}  # done\n",
+        )
+        .expect_err("trailing comment should fail")
+        .to_string();
+        assert_eq!(
+            message,
+            "script t.jsonl line 2: a comment must be on its own line in a JSON Lines file; \
+             move \"# done\" to the line above"
+        );
+        let message = parse_script_text(Path::new("t.jsonl"), "{\"command\":\"quit\"} // done\n")
+            .expect_err("trailing comment should fail")
+            .to_string();
+        assert_eq!(
+            message,
+            "script t.jsonl line 1: a comment must be on its own line in a JSON Lines file; \
+             move \"// done\" to the line above"
+        );
+        let message = parse_script_text(
+            Path::new("t.jsonl"),
+            "{\"command\":\"no_such_command\"} // done\n",
+        )
+        .expect_err("unknown command should fail")
+        .to_string();
+        assert!(message.contains("no_such_command"), "{message}");
+        assert!(
+            message.ends_with(
+                "; also, a comment must be on its own line in a JSON Lines file; \
+                 move \"// done\" to the line above"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn jsonl_errors_show_invisible_characters() {
+        let text = "\u{feff}\u{feff}{\"command\":\"quit\"}\n";
+        let message = parse_script_text(Path::new("t.jsonl"), text)
+            .expect_err("second byte order mark should fail")
+            .to_string();
+        assert!(message.contains("\\u{feff}"), "{message}");
+        assert!(message.contains("invisible character"), "{message}");
+        let message = parse_script_text(Path::new("t.jsonl"), "{\"command\":\u{feff}\"quit\"}\n")
+            .expect_err("mid-line byte order mark should fail")
+            .to_string();
+        assert!(message.contains("\\u{feff}"), "{message}");
+    }
+
+    #[test]
+    fn a_plain_invalid_jsonl_line_keeps_serdes_message() {
+        let message = parse_script_text(Path::new("t.jsonl"), "{\"command\":\n")
+            .expect_err("bad json should fail")
+            .to_string();
+        assert!(message.starts_with("script t.jsonl line 1: "), "{message}");
+        assert!(message.contains("EOF while parsing"), "{message}");
+        assert!(!message.contains("comment"), "{message}");
+        let message = parse_script_text(Path::new("t.jsonl"), "{\"command\":\t\n")
+            .expect_err("bad json with a tab should fail")
+            .to_string();
+        assert!(!message.contains("invisible"), "{message}");
     }
 
     #[test]

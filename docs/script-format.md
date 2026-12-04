@@ -40,7 +40,7 @@ A string holds one line (a line break is an error, and a blank or comment-only s
 - A script is UTF-8 text. Lines end with a line feed or a carriage return plus line feed.
 - A blank line is ignored. A line with only spaces and tabs is blank.
 - `#` starts a comment, either as the first non-blank character of a line or after a command. A `#` inside a quoted string does not start a comment.
-- The JSON Lines loader also skips `//` comment lines. The text format does not: only `#` starts a comment, so there is one way to do it.
+- The JSON Lines loader skips whole-line comments that start with `//` or `#`, even with spaces before them. A comment after the JSON on the same line is an error, so put it on its own line above. The text format has one comment style: only `#` starts a comment, and `//` does not.
 - A command never spans lines. A long line stays long. Continuation lines are not supported (see Settled question 4).
 
 ### Whitespace
@@ -591,7 +591,7 @@ The same script as JSON Lines, `tests/drive/menu.jsonl`:
 {"command":"quit"}
 ```
 
-The JSON version loses the comments and the blank-line grouping, and needs about a third more characters.
+The JSON version above leaves out the comments and the blank-line grouping, and needs about a third more characters.
 
 ## 9. Out of scope
 
