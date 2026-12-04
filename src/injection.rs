@@ -153,14 +153,26 @@ impl ImeAction {
     }
 }
 
-/// Registers the window messages the injector writes, for apps without `WindowPlugin`.
+/// Registers the window and input messages the injector writes, for apps without `WindowPlugin`
+/// or `InputPlugin`. Registering a message that already exists changes nothing.
 pub struct DriverWindowEventPlugin;
 
 impl Plugin for DriverWindowEventPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<WindowFocused>()
             .add_message::<FileDragAndDrop>()
-            .add_message::<Ime>();
+            .add_message::<Ime>()
+            .add_message::<WindowEvent>()
+            .add_message::<CursorMoved>()
+            .add_message::<MouseMotion>()
+            .add_message::<KeyboardInput>()
+            .add_message::<MouseButtonInput>()
+            .add_message::<MouseWheel>()
+            .add_message::<TouchInput>()
+            .add_message::<PinchGesture>()
+            .add_message::<RotationGesture>()
+            .add_message::<PanGesture>()
+            .add_message::<DoubleTapGesture>();
     }
 }
 

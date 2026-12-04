@@ -595,6 +595,19 @@ mod tests {
         assert_eq!(app.world().resource::<DriverSettings>().port, Some(9000));
     }
 
+    #[test]
+    fn an_active_driver_runs_in_an_app_without_window_or_input_plugins() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        InputDriverPlugin::default().build_with_arguments(
+            &mut app,
+            &arguments(&["--drive-port=off", "--drive-script", "a.drive"]),
+        );
+        for _ in 0..5 {
+            app.update();
+        }
+    }
+
     fn idle_app() -> App {
         let mut app = App::new();
         app.add_plugins(InputDriverPlugin::default());

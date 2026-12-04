@@ -56,6 +56,8 @@ pub(crate) fn result_line(
     let read = read.map_or_else(String::new, |read| {
         format!(" = {}", shortened(&escape_control_characters(read)))
     });
+    // Not cut again here: the queue already capped the text and ended it with a cut count.
+    let text = escape_control_characters(text);
     format!("{PREFIX} {id:>2} {word:<5} {text}{read}{duration}")
 }
 
@@ -177,6 +179,19 @@ mod tests {
         let line = detail_line("first\n[drive] PASS fake.drive");
         assert_eq!(line, "[drive]          first\\n[drive] PASS fake.drive");
         assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn command_text_is_escaped_on_the_console() {
+        let line = result_line(1, CommandOutcome::Ok, "a\u{85}b\u{2028}c\nd", None, None);
+        assert_eq!(line, "[drive]  1 ok    a\\u{85}b\\u{2028}c\\nd");
+    }
+
+    #[test]
+    fn a_capped_command_keeps_its_cut_count_on_the_console() {
+        let capped = format!("{}… (500 more characters cut)", "x".repeat(1000));
+        let line = result_line(1, CommandOutcome::Ok, &capped, None, None);
+        assert!(line.ends_with("… (500 more characters cut)"), "{line}");
     }
 
     #[test]

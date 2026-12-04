@@ -347,6 +347,22 @@ pub(crate) struct SourcedCommand {
     pub command: DriverCommand,
 }
 
+/// The most characters of a command's text that are kept for results, errors, and console lines.
+const MAXIMUM_COMMAND_TEXT_CHARACTERS: usize = 1000;
+
+// Counts characters, so the cut never lands inside a multi-byte character. The text is echoed in
+// every result and failure message, so a huge `drive/send` item must not be kept whole.
+fn capped_command_text(text: String) -> String {
+    let Some((cut, _)) = text.char_indices().nth(MAXIMUM_COMMAND_TEXT_CHARACTERS) else {
+        return text;
+    };
+    let cut_characters = text[cut..].chars().count();
+    format!(
+        "{}\u{2026} ({cut_characters} more characters cut)",
+        &text[..cut]
+    )
+}
+
 fn then_end_frame(step: DriverStep) -> Vec<DriverStep> {
     vec![step, DriverStep::EndFrame]
 }
@@ -921,7 +937,7 @@ impl DriverQueue {
                 id: self.last_command_id,
                 source: sourced.source,
                 line: sourced.line,
-                text: sourced.text,
+                text: capped_command_text(sourced.text),
                 always: sourced.always,
             });
             self.steps.push_back(DriverStep::BeginCommand(origin));
@@ -1316,6 +1332,32 @@ impl DriverQueue {
 mod tests {
     use super::*;
     use crate::{commands::parse_command_text, render_readiness::SETTLED_RENDER_FRAMES};
+
+    #[test]
+    fn long_command_text_is_cut_on_a_character_boundary_with_a_marker() {
+        let short = "x".repeat(MAXIMUM_COMMAND_TEXT_CHARACTERS);
+        assert_eq!(capped_command_text(short.clone()), short);
+        let kept = "\u{e9}".repeat(MAXIMUM_COMMAND_TEXT_CHARACTERS);
+        let long = format!("{kept}{}", "y".repeat(25));
+        assert_eq!(
+            capped_command_text(long),
+            format!("{kept}\u{2026} (25 more characters cut)")
+        );
+    }
+
+    #[test]
+    fn queued_commands_keep_only_the_capped_text() {
+        let mut queue = DriverQueue::default();
+        queue.enqueue_sourced_commands([SourcedCommand {
+            source: "drive/send".to_owned(),
+            line: None,
+            text: "z".repeat(5000),
+            always: false,
+            command: DriverCommand::Quit {},
+        }]);
+        let origins = queue.queued_command_origins();
+        assert!(origins[0].text.ends_with("(4000 more characters cut)"));
+    }
 
     fn expand(text: &str) -> Vec<DriverStep> {
         expand_command(&parse_command_text(text).expect("command should parse"))

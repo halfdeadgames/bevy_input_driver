@@ -28,9 +28,11 @@ use crate::{
 
 /// BRP method that queues one command or an array of commands.
 pub const SEND_METHOD: &str = "drive/send";
-/// BRP method that returns the driver status.
+/// BRP method that returns the driver status. It takes no params: leave them out, or send `null`
+/// or `{}`; anything else is an invalid-params error.
 pub const STATUS_METHOD: &str = "drive/status";
-/// BRP method that empties the queue and releases everything held.
+/// BRP method that empties the queue and releases everything held. Like [`STATUS_METHOD`], it
+/// takes no params.
 pub const CLEAR_METHOD: &str = "drive/clear";
 /// BRP method that replies once the commands with the given ids have finished, or once the driver
 /// is idle when no ids are given. It sends one reply, unless the method name is called with
@@ -253,17 +255,21 @@ pub(crate) fn add_driver_methods_to_game_remote(app: &mut App) {
     let wait = app.register_system(wait_method);
     let list = app.register_system(list_method);
     let mut methods = app.world_mut().resource_mut::<RemoteMethods>();
-    methods.insert(SEND_METHOD.to_owned(), RemoteMethodSystemId::Instant(send));
-    methods.insert(
-        STATUS_METHOD.to_owned(),
-        RemoteMethodSystemId::Instant(status),
-    );
-    methods.insert(
-        CLEAR_METHOD.to_owned(),
-        RemoteMethodSystemId::Instant(clear),
-    );
-    methods.insert(WAIT_METHOD.to_owned(), RemoteMethodSystemId::Watching(wait));
-    methods.insert(LIST_METHOD.to_owned(), RemoteMethodSystemId::Instant(list));
+    for (name, system) in [
+        (SEND_METHOD, RemoteMethodSystemId::Instant(send)),
+        (STATUS_METHOD, RemoteMethodSystemId::Instant(status)),
+        (CLEAR_METHOD, RemoteMethodSystemId::Instant(clear)),
+        (WAIT_METHOD, RemoteMethodSystemId::Watching(wait)),
+        (LIST_METHOD, RemoteMethodSystemId::Instant(list)),
+    ] {
+        if methods.insert(name.to_owned(), system).is_some() {
+            warn!(
+                "input driver: the game's remote method \"{name}\" was replaced by the driver's \
+                 method of the same name; names starting with \"{RESERVED_PREFIX}\" are reserved \
+                 for the driver"
+            );
+        }
+    }
     drain_pending_remote_methods(app.world_mut());
 }
 
@@ -406,23 +412,36 @@ fn send_commands_method(
     Ok(json!({ "queued": ids.len(), "queue_length": queue.step_count(), "ids": ids }))
 }
 
+/// Accepts no params, `null`, or an empty object, for methods that take none.
+fn require_no_parameters(method: &str, parameters: Option<&Value>) -> Result<(), BrpError> {
+    match parameters {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(object)) if object.is_empty() => Ok(()),
+        Some(other) => Err(invalid_parameters_error(format!(
+            "{method} takes no params (leave them out, or send null or {{}}), got {other}"
+        ))),
+    }
+}
+
 fn status_method(
-    In(_parameters): In<Option<Value>>,
+    In(parameters): In<Option<Value>>,
     mut status: ResMut<DriverStatus>,
     queue: Res<DriverQueue>,
     blocking: Res<RealInputBlocking>,
 ) -> BrpResult {
+    require_no_parameters(STATUS_METHOD, parameters.as_ref())?;
     status.synchronize_with_queue(&queue);
     status.real_input_blocked = blocking.is_blocked();
     status_json(&status)
 }
 
 fn clear_method(
-    In(_parameters): In<Option<Value>>,
+    In(parameters): In<Option<Value>>,
     mut status: ResMut<DriverStatus>,
     mut queue: ResMut<DriverQueue>,
     blocking: Res<RealInputBlocking>,
 ) -> BrpResult {
+    require_no_parameters(CLEAR_METHOD, parameters.as_ref())?;
     let dropped = queue.queued_command_origins();
     queue.clear_and_release_all();
     status.note_cleared_commands(&dropped);
@@ -770,6 +789,55 @@ mod tests {
         let methods = app.world().resource::<RemoteMethods>();
         assert_eq!(instant_id(methods, SEND_METHOD), driver_id);
         assert!(methods.get("drive/other").is_none());
+    }
+
+    #[test]
+    fn status_and_clear_accept_no_params_null_or_an_empty_object() {
+        for parameters in [None, Some(Value::Null), Some(json!({}))] {
+            assert!(require_no_parameters(STATUS_METHOD, parameters.as_ref()).is_ok());
+            assert!(require_no_parameters(CLEAR_METHOD, parameters.as_ref()).is_ok());
+        }
+    }
+
+    #[test]
+    fn status_and_clear_reject_any_other_params() {
+        for parameters in [json!({"typo": 1}), json!(5), json!("x"), json!([])] {
+            let error = require_no_parameters(STATUS_METHOD, Some(&parameters))
+                .expect_err("params should be refused");
+            assert_eq!(error.code, error_codes::INVALID_PARAMS);
+            assert!(
+                error.message.contains("takes no params"),
+                "{}",
+                error.message
+            );
+            assert!(require_no_parameters(CLEAR_METHOD, Some(&parameters)).is_err());
+        }
+    }
+
+    #[test]
+    fn the_status_method_rejects_params_it_does_not_take() {
+        let mut world = World::new();
+        world.init_resource::<DriverQueue>();
+        world.init_resource::<DriverStatus>();
+        world.init_resource::<RealInputBlocking>();
+        let result = world
+            .run_system_cached_with::<In<Option<Value>>, BrpResult, _, _>(
+                status_method,
+                Some(json!({"typo": 1})),
+            )
+            .expect("the status method should run");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_game_method_with_a_driver_name_is_replaced_by_the_driver_method() {
+        let mut app = App::new();
+        app.add_plugins(RemotePlugin::default().with_method_main(STATUS_METHOD, echo_parameters));
+        let game_id = instant_id(app.world().resource::<RemoteMethods>(), STATUS_METHOD);
+        add_driver_methods_to_game_remote(&mut app);
+        let driver_id = instant_id(app.world().resource::<RemoteMethods>(), STATUS_METHOD);
+        assert!(driver_id.is_some());
+        assert_ne!(driver_id, game_id);
     }
 
     fn send_through_a_world(world: &mut World, parameters: Value) {

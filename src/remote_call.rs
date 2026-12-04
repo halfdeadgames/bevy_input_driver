@@ -94,10 +94,12 @@ pub fn failure_message(method: &str, error: &RemoteCallError) -> String {
     truncate_message(&escape_control_characters(&line))
 }
 
+// U+2028 and U+2029 are not control characters, but log viewers and JavaScript treat them as
+// line breaks, which would split one console line in two.
 pub(crate) fn escape_control_characters(text: &str) -> String {
     text.chars()
         .map(|character| {
-            if character.is_control() {
+            if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
                 character.escape_default().to_string()
             } else {
                 character.to_string()
