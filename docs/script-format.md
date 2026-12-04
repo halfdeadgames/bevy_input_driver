@@ -235,12 +235,13 @@ While any of these waits, `drive/status` shows it under `waiting`, with the time
 | `screenshot` | `path` | `region` (a UI node's `Name`, a call such as `ui_text(text="Options")`, or `[x, y, width, height]`), `padding` (logical pixels, 0 or more, default 0) | `screenshot shots/menu.png` | `{"command":"screenshot","path":"shots/menu.png"}` |
 | `screenshot` with a region | `path` | `region`, `padding` | `screenshot shots/inv.png region="Inventory Panel" padding=8` | `{"command":"screenshot","path":"shots/inv.png","region":"Inventory Panel","padding":8}` |
 | `screenshot` with a region call | `path` | `region`, `padding` | `screenshot shots/opt.png region=ui_text(text="Options")` | `{"command":"screenshot","path":"shots/opt.png","region":{"target":"ui_text","text":"Options"}}` |
+| `screenshot` with a dotted path | `path` | | `screenshot ./shots/menu.png` | `{"command":"screenshot","path":"./shots/menu.png"}` |
 | `window_minimize` | | | `window_minimize` | `{"command":"window_minimize"}` |
 | `window_restore` | | | `window_restore` | `{"command":"window_restore"}` |
 | `focus` | `focused` | | `focus false` | `{"command":"focus","focused":false}` |
 | `resize` | `width`, `height` | | `resize 800 600` | `{"command":"resize","width":800,"height":600}` |
 
-A path with a space, `#`, or a character outside the bare-word set must be quoted. `shots/menu.png` is a bare word because `/` and `.` are allowed in bare words.
+A path with a space, `#`, or a character outside the bare-word set must be quoted. `shots/menu.png` is a bare word because `/` and `.` are allowed in bare words. A bare word must start with a letter or `_`, so other fields need quotes for text that starts with `.` or a digit. Path fields (`path` in `screenshot`, `save_state`, `load_state`, `file_hover`, and `file_drop`) also take unquoted paths that start with `.`, `..`, or a digit, such as `./shots/menu.png`, `../out/menu.png`, or `2024/shot.png`. The path is used exactly as written. A path that starts with `~` is an error, because `~` is not expanded to your home folder; use a relative or full path.
 
 A screenshot `region` can be:
 

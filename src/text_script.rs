@@ -100,6 +100,8 @@ fn make_invisible_characters_visible(message: &str) -> String {
 enum Kind {
     /// A string: a bare word, quoted text, or a number's source text.
     Text,
+    /// A file path: as `Text`, and also any unquoted atom such as `./shots/menu.png`.
+    Path,
     /// A JSON number.
     Number,
     /// `true` or `false`.
@@ -381,7 +383,7 @@ static COMMANDS: &[CommandSpec] = &[
         name: "screenshot",
         example: "screenshot shots/menu.png",
         fields: &[
-            required("path", Kind::Text).hinted(PATH_HINT),
+            required("path", Kind::Path).hinted(PATH_HINT),
             optional("region", Kind::Region),
             optional("padding", Kind::Number),
         ],
@@ -417,13 +419,13 @@ static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "file_hover",
         example: "file_hover \"my save.json\"",
-        fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
+        fields: &[required("path", Kind::Path).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "file_drop",
         example: "file_drop saves/a.json",
-        fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
+        fields: &[required("path", Kind::Path).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
@@ -540,13 +542,13 @@ static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "save_state",
         example: "save_state saves/before_bug.ron",
-        fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
+        fields: &[required("path", Kind::Path).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
         name: "load_state",
         example: "load_state saves/before_bug.ron",
-        fields: &[required("path", Kind::Text).hinted(PATH_HINT)],
+        fields: &[required("path", Kind::Path).hinted(PATH_HINT)],
         positional: 1,
     },
     CommandSpec {
@@ -744,7 +746,7 @@ fn expected_message(kind: Kind, field: &str, item: &Item) -> String {
     let wanted = match kind {
         Kind::Number => "a number",
         Kind::Seconds | Kind::Milliseconds => "a duration or number",
-        Kind::Text => "text",
+        Kind::Text | Kind::Path => "text",
         Kind::Boolean => "true or false",
         Kind::Any => "a value",
         Kind::Position => "a position ([x, y], a quoted entity name, or a target such as cell)",
@@ -833,12 +835,14 @@ fn convert_value(item: &Item, kind: Kind, field: &str) -> ParseResult<Value> {
             Kind::Seconds => TimeUnit::Seconds,
             Kind::Milliseconds => TimeUnit::Milliseconds,
             _ => {
-                let advice =
-                    if matches!(kind, Kind::Text | Kind::Position | Kind::Region | Kind::Any) {
-                        "; put text in quotes"
-                    } else {
-                        ""
-                    };
+                let advice = if matches!(
+                    kind,
+                    Kind::Text | Kind::Path | Kind::Position | Kind::Region | Kind::Any
+                ) {
+                    "; put text in quotes"
+                } else {
+                    ""
+                };
                 return Err(fail(
                     item.column,
                     format!("a duration like 5s is not accepted for \"{field}\"{advice}"),
@@ -858,7 +862,7 @@ fn convert_value(item: &Item, kind: Kind, field: &str) -> ParseResult<Value> {
             ItemValue::Number { number, .. } => Ok(Value::Number(number.clone())),
             _ => Err(wrong()),
         },
-        Kind::Text => match &item.value {
+        Kind::Text | Kind::Path => match &item.value {
             ItemValue::Word(text) | ItemValue::Text(text) => Ok(Value::String(text.clone())),
             ItemValue::Number { source, .. } => Ok(Value::String(source.clone())),
             _ => Err(wrong()),
@@ -1023,11 +1027,13 @@ impl Cursor {
         }
     }
 
-    // After `name`, an `=` that is not the start of `==` makes it a `name=value` field.
+    // After `name`, an `=` that is not the start of `==` makes it a `name=value` field. Field
+    // names start with a letter or `_`, so `./a=b.png` stays a value (an unquoted path).
     fn take_field_name(&mut self) -> Option<String> {
         let start = self.position;
         let atom = self.read_atom();
-        if !atom.is_empty() && self.peek() == Some('=') && self.peek_at(1) != Some('=') {
+        let looks_like_name = atom.starts_with(|first: char| first.is_alphabetic() || first == '_');
+        if looks_like_name && self.peek() == Some('=') && self.peek_at(1) != Some('=') {
             self.position += 1;
             return Some(atom);
         }
@@ -1039,6 +1045,35 @@ impl Cursor {
         let item = self.parse_item(true)?;
         self.require_boundary()?;
         Ok(item)
+    }
+
+    // An unquoted path: the atom's exact source text, whatever it looks like.
+    fn parse_path_item(&mut self) -> ParseResult<Item> {
+        let column = self.column();
+        let atom = self.read_atom();
+        if atom.is_empty() {
+            return Err(self.unexpected());
+        }
+        if atom.starts_with('~') {
+            return Err(fail(
+                column,
+                format!(
+                    "\"{atom}\" is not expanded to your home folder; use a relative or full path"
+                ),
+            ));
+        }
+        // The atom stops at characters such as `!`, `<`, `=`, and `,`; inside a path the only
+        // fix is quotes, whatever the character means elsewhere.
+        if let Some(character) = self.peek().filter(|character| !character.is_whitespace()) {
+            return Err(fail(
+                self.column(),
+                format!("put a path that contains \"{character}\" in quotes"),
+            ));
+        }
+        Ok(Item {
+            column,
+            value: ItemValue::Text(atom),
+        })
     }
 
     fn parse_item(&mut self, allow_call: bool) -> ParseResult<Item> {
@@ -1402,8 +1437,17 @@ impl LineParser {
             .spec
             .field_index(name)
             .ok_or_else(|| self.unknown_field(name, column))?;
-        let item = self.cursor.parse_value_item()?;
+        let item = self.parse_field_item(index)?;
         self.assign_field(index, column, &item)
+    }
+
+    // A path field takes any unquoted atom as text; every other field uses the normal rules.
+    fn parse_field_item(&mut self, index: usize) -> ParseResult<Item> {
+        let is_path = self.spec.fields[index].kind == Kind::Path;
+        if is_path && !matches!(self.cursor.peek(), Some('"' | '[' | '{')) {
+            return self.cursor.parse_path_item();
+        }
+        self.cursor.parse_value_item()
     }
 
     fn extra_value_error(&self) -> TextParseError {
@@ -1456,7 +1500,7 @@ impl LineParser {
             else {
                 return Err(self.extra_value_error());
             };
-            let item = self.cursor.parse_value_item()?;
+            let item = self.parse_field_item(index)?;
             self.assign_field(index, column, &item)?;
         }
     }
@@ -2120,7 +2164,7 @@ mod tests {
 
     #[test]
     fn a_digit_led_bare_value_suggests_quotes() {
-        for line in ["screenshot 01_menu.png", "save_state 1.bin"] {
+        for line in ["log 01_menu.png", "key_down 1.bin"] {
             let message = parse_error(line).message;
             assert!(
                 message.ends_with("; if this is text, put it in quotes"),
@@ -2130,6 +2174,84 @@ mod tests {
         assert_eq!(
             parse("screenshot \"01_menu.png\""),
             parse_command_text(r#"{"command":"screenshot","path":"01_menu.png"}"#).expect("json")
+        );
+    }
+
+    #[test]
+    fn path_fields_take_unquoted_paths_as_exact_text() {
+        for path in [
+            "./menu.png",
+            "../out/menu.png",
+            "2024/shot.png",
+            ".hidden/x.png",
+            "01_menu.png",
+            "2024",
+            "5s",
+        ] {
+            for command in ["screenshot", "save_state", "load_state"] {
+                let json = format!(r#"{{"command":"{command}","path":"{path}"}}"#);
+                let expected = parse_command_text(&json).expect("json");
+                assert_eq!(parse(&format!("{command} {path}")), expected, "{path}");
+                assert_eq!(parse(&format!("{command} path={path}")), expected, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_paths_are_unchanged() {
+        assert_eq!(
+            parse(r#"screenshot "./my shots/menu.png""#),
+            parse_command_text(r#"{"command":"screenshot","path":"./my shots/menu.png"}"#)
+                .expect("json")
+        );
+        assert_eq!(
+            parse(r#"load_state "~/a.ron""#),
+            parse_command_text(r#"{"command":"load_state","path":"~/a.ron"}"#).expect("json")
+        );
+    }
+
+    #[test]
+    fn an_unquoted_tilde_path_explains_that_it_is_not_expanded() {
+        for line in ["screenshot ~/menu.png", "save_state path=~/a.ron"] {
+            let message = parse_error(line).message;
+            assert!(
+                message
+                    .contains("is not expanded to your home folder; use a relative or full path"),
+                "{message}"
+            );
+            assert!(message.contains('~'), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_unquoted_path_with_a_stop_character_asks_for_quotes() {
+        for (line, character) in [
+            ("screenshot ./a!.png", '!'),
+            ("screenshot ./a<b.png", '<'),
+            ("screenshot ./a=b.png", '='),
+            ("screenshot ./a,b.png", ','),
+            ("save_state path=2024/a(1).ron", '('),
+        ] {
+            let message = parse_error(line).message;
+            assert_eq!(
+                message,
+                format!("put a path that contains \"{character}\" in quotes"),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            parse(r#"screenshot "./a=b.png""#),
+            serde_json::from_str::<DriverCommand>(r#"{"command":"screenshot","path":"./a=b.png"}"#)
+                .expect("json")
+        );
+    }
+
+    #[test]
+    fn non_path_fields_still_reject_unquoted_dotted_values() {
+        let message = parse_error("log ./x").message;
+        assert!(
+            message.contains("is not a bare word or a number; put text in quotes"),
+            "{message}"
         );
     }
 

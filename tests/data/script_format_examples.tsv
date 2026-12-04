@@ -30,6 +30,7 @@ wait_until GameState == Playing timeout_seconds=5s	{"command":"wait_until","chec
 screenshot shots/menu.png	{"command":"screenshot","path":"shots/menu.png"}
 screenshot shots/inv.png region="Inventory Panel" padding=8	{"command":"screenshot","path":"shots/inv.png","region":"Inventory Panel","padding":8}
 screenshot shots/opt.png region=ui_text(text="Options")	{"command":"screenshot","path":"shots/opt.png","region":{"target":"ui_text","text":"Options"}}
+screenshot ./shots/menu.png	{"command":"screenshot","path":"./shots/menu.png"}
 window_minimize	{"command":"window_minimize"}
 window_restore	{"command":"window_restore"}
 focus false	{"command":"focus","focused":false}
