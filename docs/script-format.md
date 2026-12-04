@@ -376,7 +376,7 @@ COMPARISON = == VALUE | != VALUE | < NUMBER | <= NUMBER | > NUMBER | >= NUMBER
 
 | Text | JSON keys added to the `expect` object |
 | --- | --- |
-| `expect player_hp` | none (passes on any returned value) |
+| `expect player_hp` | none (fails on a returned null or false, passes on any other value) |
 | `expect player_hp >= 3` | `"at_least":3` |
 | `expect player_hp > 3` | `"greater_than":3` |
 | `expect player_hp <= 3` | `"at_most":3` |
@@ -396,8 +396,8 @@ Rules:
 - `within N of X` means `equals=X, within=N`. It is the straight-line distance: on one number it is the absolute difference; on number lists of equal length it is the Euclidean distance. If float rounding pushes the distance past `N` by a few units in the last digit (relative to the largest number involved), the check still passes, so `0.1 within 0.3 of 0.4` passes. Lists of different lengths, or non-numbers, fail. `N` must be a number zero or greater.
 - `==` and `!=` compare numbers by numeric value and everything else exactly, as `equals` does today. `== null` expects null.
 - `contains X` passes when the returned value is text that has the text `X` inside it (case-sensitive), or a list with an item that equals `X` by the same rule as `==`. `X` must be text when the value is text. Any other returned value fails with `contains needs text or a list`.
-- A bare `expect name` passes on any returned value, as JSON does without `equals`.
-- `wait_until CHECK [COMPARISON]` takes exactly the same check and comparison forms, with the same rules and the same JSON keys. A bare `wait_until name` waits until the check returns any value.
+- A bare `expect name` fails when the check returns null or false and passes on any other value, as JSON does without `equals`. To accept null or false, write `expect name == null` or `expect name == false`. A check that returns `()` or `Ok(())` gives null, so it needs `== null` (JSON `"equals": null`) in `expect` and in `wait_until`.
+- `wait_until CHECK [COMPARISON]` takes the same check and comparison forms, with the same rules and the same JSON keys. A bare `wait_until name` keeps waiting while the check returns null or false, and ends on any other value.
 - The right-hand side of `==`, `!=`, `contains`, and `within ... of` is any value (number, word, string, list, object). The right-hand side of the ordering operators must be a number token. An unquoted word that looks like a number (`3`) is a number.
 
 Failure messages come from the same comparison code the JSON `expect` uses, so both formats word them alike. A failure in `errors` starts with the script path as given on the command line, the line number, and the line's original text. The same prefix is used for a failed `wait_until`, a failed target, a failed `remote` call, a `wait_until_drawn` that timed out, and a failed `save_state` or `load_state`. Examples of what the status `errors` list shows:

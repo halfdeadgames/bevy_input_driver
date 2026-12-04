@@ -34,6 +34,8 @@ The order matters: if `RemotePlugin` is added after `InputDriverPlugin` while th
 
 `InputDriverPlugin` has `port` (default none, which means idle unless another activator is set), `script_path` (default none), `seed` (default none), and `update_window_cursor_position` (default false). By default the driver keeps its cursor only in `drive/status` and does not write `Window::cursor_position`, so `window.cursor_position()` stays empty; `bevy_picking` and `bevy_ui` are unaffected. Set the field to true if your game reads `window.cursor_position()`. Warning: `bevy_winit` compares each changed window with a private cache, so with the field on, any later change to the `Window` (a title or cursor icon, for example) warps your real OS cursor to the injected position. Turn it on only for unattended runs. Without your own `RemotePlugin` added first, the active driver adds one, with the built-in `world.*` methods still available.
 
+`InputDriverPlugin` also has `allow_failed_pipelines` (default false). By default a screenshot taken while any shader pipeline has failed to compile still saves its image, but counts in `screenshots_failed`, because the image may be blank. Set the field to true for a game with known, harmless pipeline failures. It does not change `wait_until_drawn`'s own check.
+
 Try it with the demo scene: `cargo run --example driver_demo -- --drive-port 15702`, then `python tools/drive.py status` in another terminal. Without a flag the demo runs idle.
 
 ## Commands
@@ -93,7 +95,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 `wait_until` stops guessing times: it runs a check each frame and continues the script once the check passes.
 
 - The check can be any registered check: one from `add_check`, the `GameState` check that `add_driver_state` registers, or a built-in resource or component check. For example `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5}` (text form: `wait_until GameState == Playing timeout_seconds=5s`), or `{"command":"wait_until","check":"resource","arguments":{"type":"Volume","path":".0"},"at_least":0.5}`.
-- A bare `wait_until <check>` with no comparison ends on any Ok value, including null. A check that returns null for "not ready" should return an error instead, or the script should use a comparison.
+- A bare `wait_until <check>` with no comparison keeps waiting while the check returns null or false, and ends on any other Ok value. To wait for null or false, use a comparison such as `== false`.
 - `timeout_seconds` is wall-clock time, so pausing game time does not stretch it.
 - An unknown check name fails at once. Any other error (the check returned an error, an `entity_named` marker did not resolve, Bevy could not run it) keeps retrying until the timeout, because it can still come true.
 - A timeout records one failed check naming the last value or error, stops the run like any failure (or continues, after `on_failure continue`), and `quit` exits with code 1.
@@ -590,6 +592,7 @@ The driver watches Bevy's `PipelineCache` in the render world. The game counts a
 - A game that keeps making new pipelines (materials or variants that change over time) may never have 3 quiet frames in a row, so the wait runs until the timeout. Pass a lower `settle_frames`, such as `{"command":"wait_until_drawn","settle_frames":1}`, to end on the first quiet frame. Fewer frames give slow assets less time to queue their pipelines, so keep the default when the game allows it.
 - A minimized window does not stop the wait: on Windows it succeeds at once, though nothing is on screen. See [Minimized windows](#minimized-windows).
 - A shader that fails to compile counts as finished, so the wait does not hang. The error says how many pipelines failed, and `failed_pipelines` in `drive/status` lists each failed pipeline's label, shader paths, and error text.
+- A `screenshot` taken while any pipeline has failed to compile still saves its image, but counts in `screenshots_failed` and exits 1, because the image may be blank. A game with known, harmless pipeline failures sets `allow_failed_pipelines: true` on `InputDriverPlugin`. That does not change `wait_until_drawn`'s own check.
 - With no renderer (no `RenderPlugin`), the command records an error and the script continues.
 - It checks the pipelines queued so far. Pipelines only queue once their assets have loaded, so a slow asset that arrives after the 3 steady frames is not waited for. Something spawned later in the game (a new material) is not covered either: run `wait_until_drawn` again after spawning it.
 
@@ -664,6 +667,8 @@ fn cell_color(In(cell): In<Cell>, grid: Res<Grid>) -> Result<String> {
 }
 ```
 
+A check that returns `()` or `Ok(())` gives null. Such a check needs a comparison to pass: write `expect name == null` (JSON `"equals": null`), in `expect` and in `wait_until` alike. Without one, `expect` fails and `wait_until` keeps waiting.
+
 The game needs its own `serde = { version = "1", features = ["derive"] }` dependency to derive `Deserialize` and `Serialize`. `BrpResult` (below) is `bevy::remote::BrpResult`.
 
 Mistakes become failed checks with a clear message, never a panic:
@@ -679,10 +684,11 @@ A check cannot return `Result<T, String>`. That type is itself serializable and 
 `expect` ends the current frame, then runs the check at the start of the next one, so the check sees how the game reacted to every command before it. The check fails when:
 
 - it returns an error,
-- the comparison you gave does not hold for the returned value (see below), or
+- the comparison you gave does not hold for the returned value (see below),
+- it returned null or false and you gave no comparison, or
 - no check has that name (the message lists the registered names).
 
-Give at most one comparison key per `expect`; with none, any returned value passes. Two comparison keys are a parse error naming both.
+Give at most one comparison key per `expect`; with none, a returned null or false fails and any other value passes. To accept null or false, compare with `equals`. Two comparison keys are a parse error naming both.
 
 | Key | Passes when the returned value | Failure message |
 | --- | --- | --- |

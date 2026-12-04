@@ -1001,6 +1001,16 @@ impl DriverStatus {
         self.push_error(format!("screenshot {path}: {problem}"), true);
     }
 
+    /// Counts an already saved screenshot in [`DriverStatus::screenshots_failed`] because
+    /// pipelines failed to compile, so its image may be blank.
+    pub(crate) fn note_screenshot_with_failed_pipelines(&mut self, path: &str, failed: usize) {
+        self.screenshots_failed += 1;
+        self.push_error(
+            format!("screenshot {path}: {}", failed_pipelines_text(failed)),
+            true,
+        );
+    }
+
     // Two requests for one path are two captures, so each result clears only one entry.
     fn remove_one_pending_screenshot(&mut self, path: &str) {
         if let Some(index) = self
@@ -1011,6 +1021,14 @@ impl DriverStatus {
             self.pending_screenshots.remove(index);
         }
     }
+}
+
+/// Why a screenshot taken while pipelines have failed counts as failed.
+pub(crate) fn failed_pipelines_text(failed: usize) -> String {
+    let noun = if failed == 1 { "pipeline" } else { "pipelines" };
+    format!(
+        "{failed} {noun} failed to compile, so the image may be blank; see failed_pipelines in drive/status; set InputDriverPlugin::allow_failed_pipelines to accept this"
+    )
 }
 
 #[cfg(test)]

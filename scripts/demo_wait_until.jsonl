@@ -4,7 +4,7 @@
 // the process exits with code 0. The click turns the button green and the drag moves the square
 // from left 400, top 250 by (200, 80).
 {"command":"wait_until_drawn"}
-// With no comparison, the wait ends as soon as the check returns any value.
+// With no comparison, the wait ends as soon as the check returns a value other than null or false.
 {"command":"wait_until","check":"demo_score","timeout_seconds":5}
 {"command":"click","x":140,"y":80}
 // Waits for the click to show up in the game instead of guessing a number of frames.

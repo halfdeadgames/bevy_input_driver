@@ -10,8 +10,10 @@ use bevy::{
 };
 
 use crate::{
+    plugin::DriverSettings,
+    render_readiness::RenderReadiness,
     report::RunReport,
-    status::{DriverStatus, ScreenshotRegion},
+    status::{DriverStatus, ScreenshotRegion, failed_pipelines_text},
 };
 
 /// Why a captured screenshot could not be written.
@@ -301,11 +303,19 @@ pub fn request_screenshot(
         world.spawn(Screenshot::primary_window()).observe(
             move |captured: On<ScreenshotCaptured>,
                   mut status: ResMut<DriverStatus>,
-                  mut report: ResMut<RunReport>| {
+                  mut report: ResMut<RunReport>,
+                  readiness: Option<Res<RenderReadiness>>,
+                  settings: Option<Res<DriverSettings>>| {
+                // Read now, so the count is the one the image was drawn under.
+                let blank_risk = pipelines_that_risk_a_blank_image(
+                    readiness.as_deref(),
+                    settings.is_some_and(|settings| settings.allow_failed_pipelines),
+                );
                 match save_captured(&captured.image, &file, crop.as_ref(), &window) {
                     Ok(None) => {
                         status.note_screenshot_saved(&path);
                         report.note_screenshot_written(&path, &file, line);
+                        note_blank_risk(&mut status, &path, blank_risk);
                     }
                     Ok(Some(saved)) => {
                         status.note_region_screenshot_saved(ScreenshotRegion {
@@ -313,12 +323,38 @@ pub fn request_screenshot(
                             ..saved
                         });
                         report.note_screenshot_written(&path, &file, line);
+                        note_blank_risk(&mut status, &path, blank_risk);
                     }
-                    Err(problem) => status.note_screenshot_failed(&path, &problem.to_string()),
+                    Err(problem) => {
+                        let message = if blank_risk > 0 {
+                            format!("{problem}; {}", failed_pipelines_text(blank_risk))
+                        } else {
+                            problem.to_string()
+                        };
+                        status.note_screenshot_failed(&path, &message);
+                    }
                 }
             },
         );
     });
+}
+
+// How many failed pipelines make this screenshot count as failed; 0 when none do.
+fn pipelines_that_risk_a_blank_image(
+    readiness: Option<&RenderReadiness>,
+    allow_failed_pipelines: bool,
+) -> usize {
+    if allow_failed_pipelines {
+        return 0;
+    }
+    readiness.map_or(0, RenderReadiness::failed_pipelines)
+}
+
+// A saved image still counts as failed once when its pipelines failed.
+fn note_blank_risk(status: &mut DriverStatus, path: &str, blank_risk: usize) {
+    if blank_risk > 0 {
+        status.note_screenshot_with_failed_pipelines(path, blank_risk);
+    }
 }
 
 fn save_captured(
@@ -388,6 +424,41 @@ fn save_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_screenshot_with_failed_pipelines_counts_once() {
+        let mut status = DriverStatus::default();
+        status.pending_screenshots.push("shots/menu.png".to_owned());
+        status.note_screenshot_saved("shots/menu.png");
+        note_blank_risk(&mut status, "shots/menu.png", 2);
+        assert_eq!(status.screenshots_failed, 1);
+        assert_eq!(status.screenshots_saved, vec!["shots/menu.png".to_owned()]);
+        assert_eq!(
+            status.errors,
+            vec![format!(
+                "screenshot shots/menu.png: {}",
+                failed_pipelines_text(2)
+            )]
+        );
+        assert!(status.errors[0].starts_with(
+            "screenshot shots/menu.png: 2 pipelines failed to compile, so the image may be blank"
+        ));
+        assert!(
+            status.errors[0]
+                .ends_with("set InputDriverPlugin::allow_failed_pipelines to accept this")
+        );
+    }
+
+    #[test]
+    fn allowed_or_absent_failures_count_nothing() {
+        let mut status = DriverStatus::default();
+        let readiness = RenderReadiness::default();
+        assert_eq!(pipelines_that_risk_a_blank_image(Some(&readiness), true), 0);
+        assert_eq!(pipelines_that_risk_a_blank_image(None, false), 0);
+        note_blank_risk(&mut status, "shots/menu.png", 0);
+        assert_eq!(status.screenshots_failed, 0);
+        assert!(status.errors.is_empty());
+    }
 
     fn screenshots_requested_with(mut status: DriverStatus) -> (DriverStatus, usize) {
         let mut world = World::new();

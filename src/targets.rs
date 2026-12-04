@@ -1917,6 +1917,7 @@ mod tests {
                 script_path: None,
                 update_window_cursor_position: false,
                 off_screen_for_scripts: false,
+                allow_failed_pipelines: false,
             })
             .init_resource::<DriverQueue>()
             .init_resource::<DriverStatus>()

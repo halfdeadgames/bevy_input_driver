@@ -645,6 +645,7 @@ mod tests {
             script_path: None,
             update_window_cursor_position: false,
             off_screen_for_scripts: false,
+            allow_failed_pipelines: false,
         });
         let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
         (app, window_entity)

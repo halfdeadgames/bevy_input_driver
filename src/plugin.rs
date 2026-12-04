@@ -123,6 +123,9 @@ pub struct DriverSettings {
     pub update_window_cursor_position: bool,
     /// Whether a script run starts with the primary window off every monitor.
     pub off_screen_for_scripts: bool,
+    /// Whether a screenshot taken while shader pipelines have failed to compile still counts as
+    /// passed.
+    pub allow_failed_pipelines: bool,
 }
 
 /// Present while the driver is idle: nothing activated it, so it adds no per-frame work.
@@ -195,6 +198,11 @@ pub struct InputDriverPlugin {
     /// argument does the same for a live run without a script; `--drive-on-screen` wins over it.
     /// Setting it to false also ignores `--drive-off-screen`. Defaults to true.
     pub off_screen_for_scripts: bool,
+    /// Let a screenshot pass even while shader pipelines have failed to compile. Defaults to
+    /// false: such a screenshot is still saved, but counts in `screenshots_failed`, since its
+    /// image may be blank. Turn it on for a game with known, harmless pipeline failures. It does
+    /// not change the pipeline check of `wait_until_drawn`.
+    pub allow_failed_pipelines: bool,
 }
 
 impl Default for InputDriverPlugin {
@@ -205,6 +213,7 @@ impl Default for InputDriverPlugin {
             seed: None,
             update_window_cursor_position: false,
             off_screen_for_scripts: true,
+            allow_failed_pipelines: false,
         }
     }
 }
@@ -299,6 +308,7 @@ impl InputDriverPlugin {
             script_path: self.script_path.clone(),
             update_window_cursor_position: self.update_window_cursor_position,
             off_screen_for_scripts: self.off_screen_for_scripts,
+            allow_failed_pipelines: self.allow_failed_pipelines,
         })
         .add_plugins((
             DriverRealInputPlugin,

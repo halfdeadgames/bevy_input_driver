@@ -585,7 +585,7 @@ pub enum DriverCommand {
     /// Run a check the game registered with `add_check` in the frame after everything
     /// before it, and record whether it passed in `drive/status`.
     ///
-    /// At most one comparison key may be given; with none, any returned value passes. Examples:
+    /// At most one comparison key may be given; with none, a returned null or false fails and any other value passes. Examples:
     /// `{"command":"expect","check":"player_hp","at_least":3}`,
     /// `{"command":"expect","check":"player_pos","equals":[14,3.25],"within":0.5}`,
     /// `{"command":"expect","check":"enemy_count","not_equals":0}`, and
@@ -629,7 +629,8 @@ pub enum DriverCommand {
     /// wall-clock time have passed. The check can be any registered check: one added with
     /// `add_check`, the `GameState` check `add_driver_state` registers, or a built-in
     /// resource or component check. Takes the same `arguments` and comparison keys as `expect`;
-    /// with no comparison key, the wait ends once the check returns any Ok value, including null.
+    /// with no comparison key, the wait ends once the check returns an Ok value other than null
+    /// or false.
     /// An unknown check name fails at once; any other error keeps retrying until the timeout. A
     /// timeout records one failed check result and the script goes on.
     ///

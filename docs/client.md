@@ -98,7 +98,7 @@ Check::new("timer").less_than(30.0)
 Check::new("inventory").with_arguments(serde_json::json!({"slot": 1}))
 ```
 
-With no comparison, any value the check returns passes. Adding a second comparison replaces the first.
+With no comparison, a returned null or false fails and any other value passes. To accept null or false, use an equals comparison. Adding a second comparison replaces the first.
 
 ## Reading values
 

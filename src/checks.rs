@@ -298,8 +298,8 @@ fn floats_equal(left: Option<f64>, right: Option<f64>) -> bool {
     )
 }
 
-/// Runs the check and judges the value it returns against `comparison`; without one, any
-/// returned value passes.
+/// Runs the check and judges the value it returns against `comparison`; without one, a returned
+/// null or false fails and any other value passes.
 pub fn evaluate_check(
     world: &mut World,
     name: &str,
@@ -307,21 +307,41 @@ pub fn evaluate_check(
     comparison: Option<&Comparison>,
 ) -> CheckResult {
     let outcome = run_check(world, name, arguments);
-    check_result_from(name, outcome, comparison)
+    check_result_from("expect", name, outcome, comparison)
 }
 
+// `command` names the caller's command in the hint of a failed bare check.
 fn check_result_from(
+    command: &str,
     name: &str,
     outcome: Result<Value, CheckError>,
     comparison: Option<&Comparison>,
 ) -> CheckResult {
     match outcome {
         Err(problem) => CheckResult::failed(name, None, &problem.to_string()),
-        Ok(value) => match comparison.map(|comparison| comparison.judge(&value)) {
-            Some(Err(message)) => CheckResult::failed(name, Some(value), &message),
-            Some(Ok(())) | None => CheckResult::passed(name, value),
+        Ok(value) => match comparison {
+            Some(comparison) => match comparison.judge(&value) {
+                Ok(()) => CheckResult::passed(name, value),
+                Err(message) => CheckResult::failed(name, Some(value), &message),
+            },
+            None => match bare_check_problem(command, name, &value) {
+                Some(message) => CheckResult::failed(name, Some(value), &message),
+                None => CheckResult::passed(name, value),
+            },
         },
     }
+}
+
+// With no comparison, null and false mean "not true", so they must not pass by accident.
+fn bare_check_problem(command: &str, name: &str, value: &Value) -> Option<String> {
+    let word = match value {
+        Value::Null => "null",
+        Value::Bool(false) => "false",
+        _ => return None,
+    };
+    Some(format!(
+        "{name} returned {word}; add a comparison such as \"{command} {name} == {word}\" (JSON: \"equals\": {word}) to accept {word}"
+    ))
 }
 
 /// Queues a world command that runs the check and records the result in [`DriverStatus`].
@@ -360,7 +380,12 @@ pub fn queue_check_wait_evaluation(commands: &mut Commands, evaluation: CheckEva
             queue.record_unknown_check_evaluation(evaluation.generation, &problem.to_string());
             return;
         }
-        let result = check_result_from(&evaluation.check, outcome, evaluation.comparison.as_ref());
+        let result = check_result_from(
+            "wait_until",
+            &evaluation.check,
+            outcome,
+            evaluation.comparison.as_ref(),
+        );
         queue.record_check_evaluation(evaluation.generation, result);
     });
 }
@@ -1775,5 +1800,77 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(exits, vec![AppExit::error()]);
+    }
+
+    fn bare_result(value: Value) -> CheckResult {
+        check_result_from("expect", "has_boss", Ok(value), None)
+    }
+
+    fn does_nothing() -> Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn a_bare_check_fails_on_null_and_false_and_says_how_to_accept_them() {
+        let null = bare_result(Value::Null);
+        assert!(!null.passed);
+        assert_eq!(
+            null.message.as_deref(),
+            Some(
+                "has_boss returned null; add a comparison such as \"expect has_boss == null\" \
+                 (JSON: \"equals\": null) to accept null"
+            )
+        );
+        let false_result = check_result_from("wait_until", "has_boss", Ok(json!(false)), None);
+        assert!(!false_result.passed);
+        assert_eq!(
+            false_result.message.as_deref(),
+            Some(
+                "has_boss returned false; add a comparison such as \"wait_until has_boss == \
+                 false\" (JSON: \"equals\": false) to accept false"
+            )
+        );
+    }
+
+    #[test]
+    fn a_check_returning_ok_unit_gives_null_so_it_needs_an_equals_null() {
+        let mut world = world_with_checks();
+        register_driver_check_in_world(&mut world, "does_nothing".to_owned(), does_nothing);
+        let bare = evaluate_check(&mut world, "does_nothing", Value::Null, None);
+        assert!(!bare.passed);
+        assert!(
+            bare.message
+                .as_deref()
+                .is_some_and(|message| message.contains("\"expect does_nothing == null\""))
+        );
+        let equals_null = Comparison::Equals(Value::Null);
+        let accepted = evaluate_check(&mut world, "does_nothing", Value::Null, Some(&equals_null));
+        assert!(accepted.passed);
+    }
+
+    #[test]
+    fn a_bare_check_passes_on_every_other_value() {
+        for value in [json!(true), json!(0), json!(""), json!({"hp": 3})] {
+            assert!(bare_result(value.clone()).passed, "{value} should pass");
+        }
+    }
+
+    #[test]
+    fn an_explicit_comparison_still_accepts_null_and_false() {
+        let equals_null = Comparison::Equals(Value::Null);
+        let judged_null =
+            check_result_from("expect", "has_boss", Ok(Value::Null), Some(&equals_null));
+        assert!(judged_null.passed);
+        let equals_false = Comparison::Equals(json!(false));
+        let judged_false =
+            check_result_from("expect", "has_boss", Ok(json!(false)), Some(&equals_false));
+        assert!(judged_false.passed);
+    }
+
+    // A wait ends only on a passed result, so a failed one here means it keeps waiting.
+    #[test]
+    fn a_bare_wait_keeps_waiting_on_false_and_ends_on_true() {
+        assert!(!bare_result(json!(false)).passed);
+        assert!(bare_result(json!(true)).passed);
     }
 }

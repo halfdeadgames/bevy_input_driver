@@ -272,8 +272,8 @@ pub struct Check {
 }
 
 impl Check {
-    /// A check by the name the game registered it under. With no comparison added, any value
-    /// the check returns passes.
+    /// A check by the name the game registered it under. With no comparison added, a returned
+    /// null or false fails and any other value passes.
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
         Self {

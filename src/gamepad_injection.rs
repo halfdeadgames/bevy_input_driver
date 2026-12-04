@@ -455,6 +455,7 @@ mod tests {
             script_path: None,
             update_window_cursor_position: false,
             off_screen_for_scripts: false,
+            allow_failed_pipelines: false,
         });
         app.world_mut().spawn((Window::default(), PrimaryWindow));
         app

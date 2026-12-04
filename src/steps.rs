@@ -220,7 +220,7 @@ pub enum DriverStep {
         check: String,
         /// Input handed to the check.
         arguments: Value,
-        /// What the returned value must satisfy: `Ok(None)` accepts any value, and an error
+        /// What the returned value must satisfy: `Ok(None)` accepts any value except null and false, and an error
         /// message fails the check without running it (only a hand-built `Expect` command that
         /// skipped parsing can carry one).
         comparison: Result<Option<Comparison>, String>,
@@ -778,7 +778,7 @@ pub struct CheckEvaluation {
     pub check: String,
     /// Input handed to the check.
     pub arguments: Value,
-    /// What the returned value must satisfy; none accepts any value.
+    /// What the returned value must satisfy; none accepts any value except null and false.
     pub comparison: Option<Comparison>,
     /// [`DriverQueue::generation`] when the wait began; a later clear makes the outcome stale.
     pub generation: u64,
@@ -829,9 +829,16 @@ impl CheckWait {
 
     fn timed_out_result(self) -> CheckResult {
         let wanted = self.wanted();
+        let bare = self.comparison.is_none();
         let (value, last) = match self.last {
             Some(Ok(value)) => {
-                let last = format!("last value {value}");
+                let mut last = format!("last value {value}");
+                if bare && matches!(value, Value::Null | Value::Bool(false)) {
+                    last.push_str(
+                        "; a bare wait_until ends only on a value other than null or false; \
+                         add a comparison such as == false to wait for false",
+                    );
+                }
                 (Some(value), last)
             }
             Some(Err(error)) => (None, format!("last error: {error}")),
@@ -1949,6 +1956,40 @@ mod tests {
             result.message.as_deref(),
             Some("wait_until state: timed out after 5s; last error: no such check")
         );
+    }
+
+    fn timeout_message(comparison: Option<Comparison>, last: Value) -> String {
+        let mut queue = DriverQueue::default();
+        let start = Instant::now();
+        let evaluation =
+            queue.begin_check_wait(start, "state".to_owned(), Value::Null, comparison, 5.0);
+        queue.record_check_evaluation(evaluation.generation, failed_result(Some(last), "no"));
+        let CheckWaitProgress::TimedOut(result) =
+            queue.poll_check_wait(start + Duration::from_secs(6))
+        else {
+            unreachable!("the deadline passed");
+        };
+        result.message.unwrap_or_default()
+    }
+
+    #[test]
+    fn a_bare_wait_timeout_explains_null_and_false_only() {
+        let hint = "; a bare wait_until ends only on a value other than null or false; add a \
+                    comparison such as == false to wait for false";
+        let null = timeout_message(None, Value::Null);
+        assert_eq!(
+            null,
+            format!("wait_until state: timed out after 5s; last value null{hint}")
+        );
+        let false_value = timeout_message(None, Value::Bool(false));
+        assert_eq!(
+            false_value,
+            format!("wait_until state: timed out after 5s; last value false{hint}")
+        );
+        let other = timeout_message(None, Value::from(0));
+        assert!(!other.contains("a bare wait_until"));
+        let compared = timeout_message(Some(Comparison::Equals(Value::from(true))), Value::Null);
+        assert!(!compared.contains("a bare wait_until"));
     }
 
     #[test]

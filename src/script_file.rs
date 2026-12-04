@@ -532,6 +532,7 @@ mod tests {
             script_path: Some(script_path),
             update_window_cursor_position: false,
             off_screen_for_scripts: false,
+            allow_failed_pipelines: false,
         });
         world.init_resource::<DriverQueue>();
         world.init_resource::<DriverStatus>();
