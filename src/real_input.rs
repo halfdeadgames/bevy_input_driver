@@ -4,10 +4,11 @@
 use std::path::Path;
 
 use bevy::{
+    app::MainScheduleOrder,
     ecs::{
-        message::{MessageUpdateSystems, Messages},
-        schedule::SystemCondition,
-        system::{NonSendMarker, SystemParam},
+        message::Messages,
+        schedule::{ScheduleLabel, SystemCondition},
+        system::NonSendMarker,
     },
     input::{
         gamepad::{
@@ -75,50 +76,36 @@ impl RealInputBlocking {
     }
 }
 
-/// Typed input messages that only arrive while the operating system window has focus.
-#[derive(SystemParam)]
-struct FocusDependentMessages<'w> {
-    keyboard: ResMut<'w, Messages<KeyboardInput>>,
-    mouse_button: ResMut<'w, Messages<MouseButtonInput>>,
-    mouse_wheel: ResMut<'w, Messages<MouseWheel>>,
-    cursor_moved: ResMut<'w, Messages<CursorMoved>>,
-    mouse_motion: ResMut<'w, Messages<MouseMotion>>,
-    touch: ResMut<'w, Messages<TouchInput>>,
-    pinch: ResMut<'w, Messages<PinchGesture>>,
-    rotation: ResMut<'w, Messages<RotationGesture>>,
-    pan: ResMut<'w, Messages<PanGesture>>,
-    double_tap: ResMut<'w, Messages<DoubleTapGesture>>,
-}
+// Runs right after `Last`, only while real input is blocked, and moves each typed message store
+// aside so that winit's between-frame writes land in an empty one.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct StashInjectedMessages;
 
-impl FocusDependentMessages<'_> {
-    fn clear_all(&mut self) {
-        self.keyboard.clear();
-        self.mouse_button.clear();
-        self.mouse_wheel.clear();
-        self.cursor_moved.clear();
-        self.mouse_motion.clear();
-        self.touch.clear();
-        self.pinch.clear();
-        self.rotation.clear();
-        self.pan.clear();
-        self.double_tap.clear();
+// Runs before `First`, so no `First` system (the game's or a plugin's) can read the temporary
+// stores. It first records the focus decision, then puts every stash back.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct RestoreStashedMessagesSchedule;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RestoreStashedMessages;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RecordFocusDecision;
+
+// The store of one message type, set aside by `stash_messages` until `restore_messages`.
+#[derive(Resource)]
+struct MessageStash<T: Message>(Option<Messages<T>>);
+
+impl<T: Message> Default for MessageStash<T> {
+    fn default() -> Self {
+        Self(None)
     }
 }
 
-/// Typed messages the operating system sends whatever the window focus, so a drag over the
-/// window or an input method editor reaches the game even while it is unfocused.
-#[derive(SystemParam)]
-struct FocusIndependentMessages<'w> {
-    ime: ResMut<'w, Messages<Ime>>,
-    file_drag_and_drop: ResMut<'w, Messages<FileDragAndDrop>>,
-}
-
-impl FocusIndependentMessages<'_> {
-    fn clear_all(&mut self) {
-        self.ime.clear();
-        self.file_drag_and_drop.clear();
-    }
-}
+// Whether real messages of the focus-dependent types are dropped this frame (true) or kept
+// because the operating system window is unfocused (false).
+#[derive(Resource, Debug, Default)]
+struct DropRealFocusDependentMessages(bool);
 
 /// Marks a gamepad entity the driver owns, so blocking real input leaves its `Gamepad` alone.
 #[derive(Component, Debug, Default, Clone, Copy)]
@@ -149,22 +136,94 @@ fn primary_window_has_operating_system_focus(
     should_clear_for_focus(focus)
 }
 
-// `Messages` cannot drop single messages, so every typed message goes. Real keyboard input only
-// arrives while the operating system window has focus and real pointer input is routed away by
-// `hit_test`, so clearing those runs only then; that spares injected messages otherwise. Ime and
-// file drag messages do not depend on keyboard focus, so `clear_focus_independent_messages`
-// clears them whenever input is blocked. Real
-// messages are written before `First`, injected ones in `PreUpdate`, and their readers run in
-// the injection frame, so dropping everything at the start of the next frame removes only real
-// input. `Messages::clear` keeps the message count, so reader cursors stay valid. It runs after
-// the buffer swap so both buffers are emptied in one pass. `WindowEvent` is left alone because
-// `bevy_picking` reads last frame's injected ones in `First`.
-fn clear_real_input_messages(mut messages: FocusDependentMessages) {
-    messages.clear_all();
+fn record_focus_decision(
+    In(drop_real): In<bool>,
+    mut decision: ResMut<DropRealFocusDependentMessages>,
+) {
+    decision.0 = drop_real;
 }
 
-fn clear_focus_independent_messages(mut messages: FocusIndependentMessages) {
-    messages.clear_all();
+// `Messages` cannot drop single messages, so real input is separated from injected input by
+// where it is written. Real messages (winit) are written between frames, injected ones in
+// `PreUpdate`. While input is blocked, `stash_messages` runs right after `Last` and moves each
+// typed message store aside, so winit writes the real messages into an empty store. Before the
+// next frame's `First` (and so before the buffer swap), the `RestoreStashedMessagesSchedule`
+// calls `restore_messages`, which puts the stored messages back and drops what winit wrote. Injected messages therefore keep Bevy's normal two-frame life, and a
+// reader that did not run in the injection frame, such as a `FixedUpdate` system, still sees
+// them. The restored store keeps its message count, so reader cursors stay valid.
+//
+// Restoring is not gated on blocking, so turning blocking off never strands a stash.
+//
+// Real keyboard input only arrives while the operating system window has focus, so while the
+// window is unfocused the focus-dependent types keep what winit wrote; the driver cannot tell
+// that apart from real input being absent. Ime and file drag messages do not depend on keyboard
+// focus, so their real messages are always dropped. `WindowEvent` is left alone because
+// `bevy_picking` reads last frame's injected ones in `First`.
+//
+// A game system that writes these message types after `Last` while blocked loses its messages.
+fn stash_messages<T: Message>(
+    mut messages: ResMut<Messages<T>>,
+    mut stash: ResMut<MessageStash<T>>,
+) {
+    if stash.0.is_none() {
+        stash.0 = Some(std::mem::take(&mut *messages));
+    }
+}
+
+// Does nothing when nothing was stashed, which is normal whenever input was not blocked.
+fn restore_messages<T: Message>(
+    drop_real: bool,
+    messages: &mut Messages<T>,
+    stash: &mut MessageStash<T>,
+) {
+    let Some(stashed) = stash.0.take() else {
+        return;
+    };
+    let mut real = std::mem::replace(messages, stashed);
+    if !drop_real {
+        // The real messages were never read, so writing them again duplicates nothing.
+        messages.write_batch(real.drain());
+    }
+}
+
+fn restore_focus_dependent_messages<T: Message>(
+    decision: Res<DropRealFocusDependentMessages>,
+    mut messages: ResMut<Messages<T>>,
+    mut stash: ResMut<MessageStash<T>>,
+) {
+    restore_messages(decision.0, &mut messages, &mut stash);
+}
+
+fn restore_focus_independent_messages<T: Message>(
+    mut messages: ResMut<Messages<T>>,
+    mut stash: ResMut<MessageStash<T>>,
+) {
+    restore_messages(true, &mut messages, &mut stash);
+}
+
+fn stash_while_blocked<T: Message>(app: &mut App) {
+    app.init_resource::<MessageStash<T>>().add_systems(
+        StashInjectedMessages,
+        stash_messages::<T>.run_if(real_input_is_blocked),
+    );
+}
+
+fn stash_focus_dependent<T: Message>(app: &mut App) {
+    stash_while_blocked::<T>(app);
+    app.add_systems(
+        RestoreStashedMessagesSchedule,
+        restore_focus_dependent_messages::<T>
+            .in_set(RestoreStashedMessages)
+            .after(RecordFocusDecision),
+    );
+}
+
+fn stash_focus_independent<T: Message>(app: &mut App) {
+    stash_while_blocked::<T>(app);
+    app.add_systems(
+        RestoreStashedMessagesSchedule,
+        restore_focus_independent_messages::<T>.in_set(RestoreStashedMessages),
+    );
 }
 
 // The game's own `CursorOptions::hit_test`, kept on the window while the driver holds it false.
@@ -365,7 +424,35 @@ pub fn place_window_off_screen_for_scripts(
     }
 }
 
-/// Registers the blocking state, the message clearing, and the pointer pass-through.
+// A bare `App::empty()` has no `MainScheduleOrder` and runs no main schedule, so there is nothing
+// to stash then. Building the plugin twice must not list the schedule twice.
+fn add_message_stashing(app: &mut App) {
+    if let Some(mut order) = app.world_mut().get_resource_mut::<MainScheduleOrder>() {
+        if !order.labels.contains(&StashInjectedMessages.intern()) {
+            order.insert_after(Last, StashInjectedMessages);
+        }
+        if !order
+            .labels
+            .contains(&RestoreStashedMessagesSchedule.intern())
+        {
+            order.insert_before(First, RestoreStashedMessagesSchedule);
+        }
+    }
+    stash_focus_dependent::<KeyboardInput>(app);
+    stash_focus_dependent::<MouseButtonInput>(app);
+    stash_focus_dependent::<MouseWheel>(app);
+    stash_focus_dependent::<CursorMoved>(app);
+    stash_focus_dependent::<MouseMotion>(app);
+    stash_focus_dependent::<TouchInput>(app);
+    stash_focus_dependent::<PinchGesture>(app);
+    stash_focus_dependent::<RotationGesture>(app);
+    stash_focus_dependent::<PanGesture>(app);
+    stash_focus_dependent::<DoubleTapGesture>(app);
+    stash_focus_independent::<Ime>(app);
+    stash_focus_independent::<FileDragAndDrop>(app);
+}
+
+/// Registers the blocking state, the message stashing, and the pointer pass-through.
 pub struct DriverRealInputPlugin;
 
 impl Plugin for DriverRealInputPlugin {
@@ -386,14 +473,12 @@ impl Plugin for DriverRealInputPlugin {
             .add_message::<FileDragAndDrop>()
             .add_message::<GamepadConnectionEvent>()
             .add_message::<RawGamepadEvent>()
+            .init_resource::<DropRealFocusDependentMessages>()
             .add_systems(
-                First,
-                (
-                    clear_real_input_messages.run_if(primary_window_has_operating_system_focus),
-                    clear_focus_independent_messages,
-                )
-                    .after(MessageUpdateSystems)
-                    .run_if(real_input_is_blocked),
+                RestoreStashedMessagesSchedule,
+                primary_window_has_operating_system_focus
+                    .pipe(record_focus_decision)
+                    .in_set(RecordFocusDecision),
             )
             .add_systems(
                 PreUpdate,
@@ -414,6 +499,24 @@ impl Plugin for DriverRealInputPlugin {
                     ),
                 ),
             );
+        add_message_stashing(app);
+    }
+
+    // Other plugins insert schedules after `Last` too (bevy_remote adds `RemoteLast`), and
+    // whichever plugin builds later lands first. Moving the stash schedule to the very end once
+    // every plugin is built keeps those schedules' readers from seeing emptied stores. The restore
+    // schedule moves to the very front for the mirror reason: nothing may run before it and read
+    // a temporary store. The inserts in `build` stay for apps that never run `cleanup`.
+    fn cleanup(&self, app: &mut App) {
+        if let Some(mut order) = app.world_mut().get_resource_mut::<MainScheduleOrder>() {
+            let stash = StashInjectedMessages.intern();
+            let restore = RestoreStashedMessagesSchedule.intern();
+            order
+                .labels
+                .retain(|existing| *existing != stash && *existing != restore);
+            order.labels.push(stash);
+            order.labels.insert(0, restore);
+        }
     }
 }
 
@@ -448,29 +551,200 @@ mod tests {
             .write_message(MouseMotion { delta: Vec2::X });
     }
 
-    fn pending_counts(app: &App) -> (usize, usize) {
-        (
-            app.world().resource::<Messages<KeyboardInput>>().len(),
-            app.world().resource::<Messages<MouseMotion>>().len(),
-        )
-    }
-
     #[test]
-    fn messages_are_cleared_only_while_blocked() {
+    fn real_messages_between_updates_are_dropped_only_while_blocked() {
         let mut app = app_with_real_input();
+        app.init_resource::<SeenLengths>()
+            .add_systems(Update, record_lengths);
         write_keyboard_and_motion(&mut app);
         app.update();
-        assert_eq!(pending_counts(&app), (1, 1));
-
         app.world_mut()
             .resource_mut::<RealInputBlocking>()
             .set_blocked(true);
         app.update();
-        assert_eq!(pending_counts(&app), (0, 0));
-
         write_keyboard_and_motion(&mut app);
         app.update();
-        assert_eq!(pending_counts(&app), (0, 0));
+        let seen = app.world().resource::<SeenLengths>();
+        assert_eq!(seen.keyboard, vec![1, 0, 0]);
+        assert_eq!(seen.motion, vec![1, 0, 0]);
+    }
+
+    fn keyboard_message() -> KeyboardInput {
+        KeyboardInput {
+            key_code: KeyCode::KeyA,
+            logical_key: Key::Character("a".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        }
+    }
+
+    // Lengths of the stores as an `Update` system sees them, one entry per frame. The stores
+    // are stashed after `Last`, so a read between updates would always see an empty one.
+    #[derive(Resource, Default)]
+    struct SeenLengths {
+        keyboard: Vec<usize>,
+        ime: Vec<usize>,
+        motion: Vec<usize>,
+    }
+
+    fn inject_once(
+        mut keyboard: MessageWriter<KeyboardInput>,
+        mut ime: MessageWriter<Ime>,
+        mut done: Local<bool>,
+    ) {
+        if !*done {
+            *done = true;
+            keyboard.write(keyboard_message());
+            ime.write(Ime::Disabled {
+                window: Entity::PLACEHOLDER,
+            });
+        }
+    }
+
+    fn record_lengths(
+        keyboard: Res<Messages<KeyboardInput>>,
+        ime: Res<Messages<Ime>>,
+        motion: Res<Messages<MouseMotion>>,
+        mut seen: ResMut<SeenLengths>,
+    ) {
+        seen.motion.push(motion.len());
+        seen.keyboard.push(keyboard.len());
+        seen.ime.push(ime.len());
+    }
+
+    fn blocked_app_with_injection() -> App {
+        let mut app = app_with_real_input();
+        app.init_resource::<SeenLengths>()
+            .add_systems(PreUpdate, inject_once)
+            .add_systems(Update, record_lengths);
+        app.world_mut()
+            .resource_mut::<RealInputBlocking>()
+            .set_blocked(true);
+        app
+    }
+
+    #[test]
+    fn injected_messages_survive_into_the_next_frame_while_blocked() {
+        let mut app = blocked_app_with_injection();
+        app.update();
+        app.update();
+        let seen = app.world().resource::<SeenLengths>();
+        assert_eq!(seen.keyboard, vec![1, 1]);
+        assert_eq!(seen.ime, vec![1, 1]);
+    }
+
+    #[test]
+    fn injected_messages_live_exactly_two_updates_while_blocked() {
+        let mut app = blocked_app_with_injection();
+        for _ in 0..4 {
+            app.update();
+        }
+        let seen = app.world().resource::<SeenLengths>();
+        assert_eq!(seen.keyboard, vec![1, 1, 0, 0]);
+        assert_eq!(seen.ime, vec![1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn real_messages_written_between_updates_are_dropped_while_blocked() {
+        let mut app = blocked_app_with_injection();
+        app.update();
+        app.world_mut().write_message(keyboard_message());
+        app.world_mut().write_message(Ime::Disabled {
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        let seen = app.world().resource::<SeenLengths>();
+        assert_eq!(seen.keyboard, vec![1, 1]);
+        assert_eq!(seen.ime, vec![1, 1]);
+    }
+
+    #[test]
+    fn turning_blocking_off_restores_the_stash() {
+        let mut app = blocked_app_with_injection();
+        app.update();
+        app.world_mut()
+            .resource_mut::<RealInputBlocking>()
+            .set_blocked(false);
+        app.update();
+        let seen = app.world().resource::<SeenLengths>();
+        assert_eq!(seen.keyboard, vec![1, 1]);
+        assert!(
+            app.world()
+                .resource::<MessageStash<KeyboardInput>>()
+                .0
+                .is_none()
+        );
+        assert_eq!(app.world().resource::<Messages<KeyboardInput>>().len(), 1);
+    }
+
+    #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+    struct LaterPluginSchedule;
+
+    #[test]
+    fn the_stash_schedule_runs_last_and_the_restore_first_after_cleanup() {
+        let mut app = App::new();
+        app.init_schedule(LaterPluginSchedule);
+        app.world_mut()
+            .resource_mut::<MainScheduleOrder>()
+            .insert_after(Last, LaterPluginSchedule);
+        app.add_plugins(DriverRealInputPlugin);
+        let stash = StashInjectedMessages.intern();
+        let restore = RestoreStashedMessagesSchedule.intern();
+        let later = LaterPluginSchedule.intern();
+        let position = |app: &App, label| {
+            app.world()
+                .resource::<MainScheduleOrder>()
+                .labels
+                .iter()
+                .position(|existing| *existing == label)
+        };
+        // Built after the other plugin's schedule, the stash lands first after `Last`.
+        assert_eq!(position(&app, stash), position(&app, later).map(|at| at - 1));
+
+        app.finish();
+        app.cleanup();
+        let order = app.world().resource::<MainScheduleOrder>();
+        assert_eq!(order.labels.last(), Some(&stash));
+        assert_eq!(order.labels.first(), Some(&restore));
+        for label in [stash, restore] {
+            let count = order.labels.iter().filter(|existing| **existing == label).count();
+            assert_eq!(count, 1);
+        }
+    }
+
+    fn motion_store(count: usize) -> Messages<MouseMotion> {
+        let mut store = Messages::<MouseMotion>::default();
+        for _ in 0..count {
+            store.write(MouseMotion { delta: Vec2::X });
+        }
+        store
+    }
+
+    #[test]
+    fn unfocused_restore_keeps_real_messages_exactly_once() {
+        let mut messages = motion_store(2);
+        let mut stash = MessageStash(Some(motion_store(1)));
+        restore_messages(false, &mut messages, &mut stash);
+        assert_eq!(messages.len(), 3);
+        assert!(stash.0.is_none());
+    }
+
+    #[test]
+    fn focused_restore_drops_real_messages() {
+        let mut messages = motion_store(2);
+        let mut stash = MessageStash(Some(motion_store(1)));
+        restore_messages(true, &mut messages, &mut stash);
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn restoring_without_a_stash_changes_nothing() {
+        let mut messages = motion_store(2);
+        let mut stash = MessageStash::<MouseMotion>::default();
+        restore_messages(true, &mut messages, &mut stash);
+        assert_eq!(messages.len(), 2);
     }
 
     #[test]
@@ -564,19 +838,6 @@ mod tests {
             .set_blocked(false);
         app.update();
         assert_eq!(pressed(&app), Some(false));
-    }
-
-    #[test]
-    fn ime_and_file_messages_are_cleared_while_blocked() {
-        let mut app = app_with_real_input();
-        app.world_mut().write_message(Ime::Disabled {
-            window: Entity::PLACEHOLDER,
-        });
-        app.world_mut()
-            .resource_mut::<RealInputBlocking>()
-            .set_blocked(true);
-        app.update();
-        assert_eq!(app.world().resource::<Messages<Ime>>().len(), 0);
     }
 
     #[test]
