@@ -31,8 +31,7 @@ use crate::{
     state_handlers::queue_state_operation,
     status::{DriverStatus, FailedOperation},
     steps::{
-        CheckWaitProgress, DragFinger, DrawnWaitProgress, DriverQueue, DriverStep,
-        QuitWaitProgress,
+        CheckWaitProgress, DragFinger, DrawnWaitProgress, DriverQueue, DriverStep, QuitWaitProgress,
     },
     targets::queue_target_resolution,
     time_control::{TimeControlAction, queue_time_action},
@@ -619,7 +618,12 @@ fn apply_step(
 
 /// Fails a finger start on an id that is already held, naming the lowest free id.
 fn refuse_held_touch(status: &DriverStatus, id: u64) -> Result<(), InjectionError> {
-    let is_held = |candidate: u64| status.held_touches.iter().any(|touch| touch.id == candidate);
+    let is_held = |candidate: u64| {
+        status
+            .held_touches
+            .iter()
+            .any(|touch| touch.id == candidate)
+    };
     if !is_held(id) {
         return Ok(());
     }
@@ -642,7 +646,12 @@ fn apply_drag_touch(
         // With no requested id, finger 0 when it is free, as it is the lowest id.
         let id = requested_id.unwrap_or_else(|| {
             (0..)
-                .find(|candidate| status.held_touches.iter().all(|touch| touch.id != *candidate))
+                .find(|candidate| {
+                    status
+                        .held_touches
+                        .iter()
+                        .all(|touch| touch.id != *candidate)
+                })
                 .unwrap_or(0)
         });
         refuse_held_touch(status, id)?;
@@ -1156,7 +1165,10 @@ mod tests {
         enqueue_lines(
             &mut app,
             "drive/send",
-            &["touch_drag [10, 10] [20, 20]", "touch_drag [10, 10] [20, 20]"],
+            &[
+                "touch_drag [10, 10] [20, 20]",
+                "touch_drag [10, 10] [20, 20]",
+            ],
         );
         let mut seen = Vec::new();
         for _ in 0..200 {

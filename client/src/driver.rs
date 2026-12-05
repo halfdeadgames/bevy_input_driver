@@ -9,9 +9,9 @@ use serde::Serialize;
 use serde_json::{Number, Value, json};
 
 use crate::command::{Check, Command};
-use crate::non_finite::checked_value;
 use crate::error::DriverError;
 use crate::exit::GameExit;
+use crate::non_finite::checked_value;
 use crate::process::{GameProcess, Launch, TempFolder, deadline_after, pick_free_port};
 use crate::reply::{FinishedCommand, Outcome, RpcFailure, WaitReply, parse_queued_ids};
 use crate::reply::{parse_wait_reply, parse_wait_timeout, status_is_ready};

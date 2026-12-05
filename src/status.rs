@@ -1137,7 +1137,10 @@ mod tests {
         let json = serde_json::to_value(&status).expect("status should serialize");
         assert_eq!(json["screenshots_saved_count"], 60);
         assert!(json["screenshots_saved"][0]["region"].is_null());
-        assert_eq!(json["screenshots_saved"][0]["image_size"], serde_json::json!([4, 3]));
+        assert_eq!(
+            json["screenshots_saved"][0]["image_size"],
+            serde_json::json!([4, 3])
+        );
     }
 
     #[test]

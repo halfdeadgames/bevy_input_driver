@@ -385,7 +385,9 @@ mod tests {
     use super::*;
 
     fn detail_of<T: Serialize>(value: &T) -> Option<String> {
-        checked_value("equals", value).1.map(|problem| problem.detail)
+        checked_value("equals", value)
+            .1
+            .map(|problem| problem.detail)
     }
 
     #[test]

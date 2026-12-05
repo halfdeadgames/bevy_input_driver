@@ -1034,7 +1034,9 @@ mod tests {
     fn a_non_finite_number_inside_a_check_value_is_refused_by_name() {
         for bad in [f64::NAN, f64::INFINITY] {
             let units = vec![Unit { speed: 1.0 }, Unit { speed: bad }];
-            let problem = wait(Check::new("a").equals(&units)).problem().expect("refused");
+            let problem = wait(Check::new("a").equals(&units))
+                .problem()
+                .expect("refused");
             assert_eq!(
                 problem,
                 format!("wait_until equals is {bad} at [1].speed; numbers must be finite")
@@ -1057,9 +1059,7 @@ mod tests {
             let problem = Command::Click(target).problem().expect("refused");
             assert_eq!(
                 problem,
-                format!(
-                    "click target with(\"row\") is {bad} at [1].speed; numbers must be finite"
-                )
+                format!("click target with(\"row\") is {bad} at [1].speed; numbers must be finite")
             );
         }
     }
@@ -1097,11 +1097,15 @@ mod tests {
             "wait_until equals is NaN at [1]; numbers must be finite"
         );
         assert_eq!(
-            problem(Check::new("a").equals(Shape::Named { size: f64::INFINITY })),
+            problem(Check::new("a").equals(Shape::Named {
+                size: f64::INFINITY
+            })),
             "wait_until equals is inf at size; numbers must be finite"
         );
         assert_eq!(
-            problem(Check::new("a").equals(Optional { speed: Some(f64::NAN) })),
+            problem(Check::new("a").equals(Optional {
+                speed: Some(f64::NAN)
+            })),
             "wait_until equals is NaN at speed; numbers must be finite"
         );
     }
