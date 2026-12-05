@@ -356,6 +356,10 @@ A name in braces is replaced by the value of the check with that name, read when
 
 `read` runs a check once and records its value. It never passes or fails: it takes the same check forms as `expect` but no comparison, and a comparison after the check is a parse error that names `read`. The value goes in the new `value` field of the command's entry in `results` (absent for every other command), and `read` writes an `info!` line such as `input driver read: scripts/x.drive:4: GameState = "Playing"`, with the value as compact JSON. The console result line also ends with ` = <value>` (cut at 100 characters). Reading a check is not an `expect`: it adds nothing to `checks` and never counts in `checks_failed`. In a launch script, a name that no check has stops the run before it starts, with code 2 (see section 7). Sent over `drive/send`, the same unknown name fails the `read` command and adds the error to `errors`, prefixed with where the command came from; it counts in `reads_failed` of `drive/status`, so a `quit` exits with code 1. A check that exists but returns an error right now leaves the command `ok` with no `value`, and `message` holds `error: <problem>`. Like any command, `read` is skipped after an earlier failure unless it is marked `always`. Over `tools/drive.py send --wait`, each read prints a line `read <text> = <value>`.
 
+### Frames
+
+Input commands end the frame, so the game sees their input before the next command runs. Before an `expect`, `read`, or `log`, the driver ends the frame once, so the game reacts to earlier input first. Consecutive `expect`, `read`, and `log` lines then run in the same frame and see the same moment: three `read` lines in a row read the same frame of a moving animation. The next command of another kind starts on the following frame. A failure that stops the script stops the row at that line, and the lines after it are skipped; lines marked `always` then run on the next frame. Under `on_failure continue` (or `continue_expects`, for a failed `expect` or `read`), the row keeps going in the same frame.
+
 ### Remote
 
 | Command | Positional | Optional | Example text | Equivalent JSON |

@@ -304,6 +304,22 @@ impl DriverStep {
     fn is_command_marker(&self) -> bool {
         matches!(self, Self::BeginCommand(_) | Self::EndCommand)
     }
+
+    /// Steps that only read the game, so a row of them can run in one frame.
+    fn is_instant(&self) -> bool {
+        matches!(
+            self,
+            Self::Check { .. } | Self::ReadCheck { .. } | Self::Log { .. }
+        )
+    }
+
+    /// Steps an instant run may pass over to reach the next instant step.
+    fn is_instant_run_filler(&self) -> bool {
+        matches!(
+            self,
+            Self::BeginCommand(_) | Self::EndCommand | Self::EndFrame
+        )
+    }
 }
 
 /// Where a queued command came from, kept so a failure can name the script line.
@@ -1209,6 +1225,32 @@ impl DriverQueue {
         let step = self.steps.pop_front()?;
         self.counted_steps -= usize::from(!step.is_command_marker());
         Some(step)
+    }
+
+    /// True when the next step is a `Check`, `ReadCheck`, or `Log`.
+    pub(crate) fn front_is_instant(&self) -> bool {
+        self.steps.front().is_some_and(DriverStep::is_instant)
+    }
+
+    /// Pops the next step when it belongs to a row of instant steps: an instant step, an
+    /// `EndCommand`, or a `BeginCommand` or `EndFrame` that is followed (past more such steps) by
+    /// an instant step.
+    pub(crate) fn pop_instant_run_step(&mut self) -> Option<DriverStep> {
+        let continues = match self.steps.front()? {
+            DriverStep::EndCommand => true,
+            step if step.is_instant() => true,
+            step if step.is_instant_run_filler() => self
+                .steps
+                .iter()
+                .find(|step| !step.is_instant_run_filler())
+                .is_some_and(DriverStep::is_instant),
+            _ => false,
+        };
+        if continues {
+            self.pop_next_step()
+        } else {
+            None
+        }
     }
 
     /// Starts skipping frames. Returns false when `frames` is zero and no wait is needed.

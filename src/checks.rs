@@ -355,14 +355,24 @@ pub fn queue_check(
     comparison: Result<Option<Comparison>, String>,
 ) {
     commands.queue(move |world: &mut World| {
-        let result = match &comparison {
-            Ok(comparison) => evaluate_check(world, &name, arguments, comparison.as_ref()),
-            Err(message) => CheckResult::failed(&name, None, message),
-        };
-        world
-            .resource_mut::<DriverStatus>()
-            .note_check_result(result);
+        run_check_step(world, &name, arguments, &comparison);
     });
+}
+
+/// Runs a `Check` step now and records the result in [`DriverStatus`].
+pub(crate) fn run_check_step(
+    world: &mut World,
+    name: &str,
+    arguments: Value,
+    comparison: &Result<Option<Comparison>, String>,
+) {
+    let result = match comparison {
+        Ok(comparison) => evaluate_check(world, name, arguments, comparison.as_ref()),
+        Err(message) => CheckResult::failed(name, None, message),
+    };
+    world
+        .resource_mut::<DriverStatus>()
+        .note_check_result(result);
 }
 
 /// Queues a world command that runs one evaluation of a `wait_until` check and hands the outcome

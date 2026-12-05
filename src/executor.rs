@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{
     checks::{
-        CheckError, CheckResult, queue_check, queue_check_wait_evaluation, queue_quit, run_check,
+        CheckError, CheckResult, queue_check_wait_evaluation, queue_quit, run_check, run_check_step,
     },
     clipboard_injection::queue_clipboard_action,
     commands::{LogPiece, parse_log_template},
@@ -247,7 +247,16 @@ pub fn execute_driver_steps(
         && !waiting_to_quit
         && !queue.is_still_waiting(now)
     {
-        while let Some(step) = queue.pop_next_step() {
+        loop {
+            if queue.front_is_instant() {
+                // The checks run after this system, so the whole row of them runs there, in this
+                // frame, and the next command starts on the following frame.
+                queue_instant_run(&mut commands, queue.generation());
+                break;
+            }
+            let Some(step) = queue.pop_next_step() else {
+                break;
+            };
             match step {
                 DriverStep::EndFrame => break,
                 DriverStep::Quit => {
@@ -257,28 +266,10 @@ pub fn execute_driver_steps(
                 }
                 DriverStep::BeginCommand(origin) => status.begin_command(origin),
                 DriverStep::EndCommand => status.finish_command(),
-                // The check runs after this system, so the next frame must see its outcome before
-                // another command starts.
-                DriverStep::Check {
-                    check,
-                    arguments,
-                    comparison,
-                } => {
-                    queue_check(&mut commands, check, arguments, comparison);
-                    break;
-                }
-                // Like a check, the log fills its placeholders after this system, so the next
-                // frame must see its outcome before another command starts.
-                DriverStep::Log { text } => {
-                    queue_log(&mut commands, text);
-                    break;
-                }
-                // Like a check, the read runs after this system, so the next frame must see its
-                // outcome before another command starts.
-                DriverStep::ReadCheck { check, arguments } => {
-                    queue_read(&mut commands, check, arguments);
-                    break;
-                }
+                // The instant run is queued before the loop pops the step, so none can get here.
+                DriverStep::Check { .. }
+                | DriverStep::Log { .. }
+                | DriverStep::ReadCheck { .. } => {}
                 DriverStep::ResolveTargets(command) => {
                     queue.begin_target_resolution();
                     queue_target_resolution(&mut commands, command, queue.generation());
@@ -422,44 +413,82 @@ pub fn execute_driver_steps(
     status.synchronize_with_queue(&queue);
 }
 
-/// Queues a world command that fills in the placeholders of a `log` text and records the note.
+/// Queues a world command that runs the row of `expect`, `read`, and `log` steps at the front of
+/// the queue, all in this frame.
 ///
-/// The checks run through [`run_check`] and never through `note_check_result`, so a log adds
-/// nothing to the `checks` list and never counts in `checks_failed`.
-fn queue_log(commands: &mut Commands, text: String) {
+/// Nothing that is not an instant step runs inside the row, so the game has not changed since
+/// the frame began and the barrier before each later line is not needed. The row stops at a
+/// requested stop, and leaves the markers and barriers of a following non-instant command for the
+/// executor. A queue cleared since `generation` was read is left alone, even by a game check
+/// partway through the row.
+fn queue_instant_run(commands: &mut Commands, generation: u64) {
     commands.queue(move |world: &mut World| {
-        match fill_log_text(world, &text) {
-            Ok(filled) => world.resource_mut::<DriverStatus>().note_log(filled),
-            Err(reason) => world
+        while world.resource::<DriverQueue>().generation() == generation
+            && world.resource::<DriverStatus>().stop_request.is_none()
+        {
+            let Some(step) = world.resource_mut::<DriverQueue>().pop_instant_run_step() else {
+                break;
+            };
+            run_instant_step(world, step);
+        }
+        world.resource_scope(|world, queue: Mut<DriverQueue>| {
+            world
                 .resource_mut::<DriverStatus>()
-                .note_log_failure(&reason),
-        };
+                .synchronize_with_queue(&queue);
+        });
     });
 }
 
-/// Queues a world command that runs a check once and records its value on the running `read`
-/// command.
+fn run_instant_step(world: &mut World, step: DriverStep) {
+    match step {
+        DriverStep::Check {
+            check,
+            arguments,
+            comparison,
+        } => run_check_step(world, &check, arguments, &comparison),
+        DriverStep::ReadCheck { check, arguments } => run_read_step(world, &check, arguments),
+        DriverStep::Log { text } => run_log_step(world, &text),
+        DriverStep::BeginCommand(origin) => {
+            world.resource_mut::<DriverStatus>().begin_command(origin)
+        }
+        DriverStep::EndCommand => world.resource_mut::<DriverStatus>().finish_command(),
+        _ => {}
+    }
+}
+
+/// Fills in the placeholders of a `log` text and records the note.
+///
+/// The checks run through [`run_check`] and never through `note_check_result`, so a log adds
+/// nothing to the `checks` list and never counts in `checks_failed`.
+fn run_log_step(world: &mut World, text: &str) {
+    match fill_log_text(world, text) {
+        Ok(filled) => world.resource_mut::<DriverStatus>().note_log(filled),
+        Err(reason) => world
+            .resource_mut::<DriverStatus>()
+            .note_log_failure(&reason),
+    };
+}
+
+/// Runs a check once and records its value on the running `read` command.
 ///
 /// The check runs through [`run_check`] and never through `note_check_result`, so a read adds
 /// nothing to the `checks` list and never counts in `checks_failed`. An unknown name fails the
 /// command; a check that errors right now leaves it ok with no value.
-fn queue_read(commands: &mut Commands, check: String, arguments: Value) {
-    commands.queue(move |world: &mut World| {
-        let label = if arguments.is_null() {
-            check.clone()
-        } else {
-            format!("{check}({arguments})")
-        };
-        let outcome = run_check(world, &check, arguments);
-        let mut status = world.resource_mut::<DriverStatus>();
-        match outcome {
-            Ok(value) => status.note_read(&label, value),
-            Err(problem @ CheckError::Unknown { .. }) => {
-                status.note_read_failure(&problem.to_string());
-            }
-            Err(problem) => status.note_read_error(&label, &problem.to_string()),
+fn run_read_step(world: &mut World, check: &str, arguments: Value) {
+    let label = if arguments.is_null() {
+        check.to_owned()
+    } else {
+        format!("{check}({arguments})")
+    };
+    let outcome = run_check(world, check, arguments);
+    let mut status = world.resource_mut::<DriverStatus>();
+    match outcome {
+        Ok(value) => status.note_read(&label, value),
+        Err(problem @ CheckError::Unknown { .. }) => {
+            status.note_read_failure(&problem.to_string());
         }
-    });
+        Err(problem) => status.note_read_error(&label, &problem.to_string()),
+    }
 }
 
 // An unknown check name is the only error that fails the command; a check that errors right now
@@ -1996,6 +2025,160 @@ mod tests {
         let status = app.world().resource::<DriverStatus>();
         assert_eq!(status.commands_skipped, 1);
         assert_eq!(status.checks_failed, 2);
+    }
+
+    #[derive(Resource, Default)]
+    struct FrameCount {
+        frames: u32,
+        key_frame: Option<u32>,
+    }
+
+    fn count_frame(mut counter: ResMut<FrameCount>, keys: Res<ButtonInput<KeyCode>>) {
+        counter.frames += 1;
+        if keys.just_pressed(KeyCode::KeyA) {
+            counter.key_frame = Some(counter.frames);
+        }
+    }
+
+    fn frame_check(counter: Res<FrameCount>) -> u32 {
+        counter.frames
+    }
+
+    fn frame_app() -> App {
+        let mut app = log_app();
+        app.init_resource::<FrameCount>()
+            .add_systems(Update, count_frame);
+        register_driver_check_in_world(app.world_mut(), "frame".to_owned(), frame_check);
+        app
+    }
+
+    #[test]
+    fn a_row_of_reads_sees_one_frame() {
+        let mut app = frame_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &["read frame", "read frame", "read frame"],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        let values: Vec<_> = status.results.iter().map(|result| &result.value).collect();
+        assert_eq!(values.len(), 3);
+        assert!(values[0].is_some());
+        assert!(values.iter().all(|value| *value == values[0]));
+    }
+
+    #[test]
+    fn a_failed_expect_in_a_row_skips_the_rest_of_the_row() {
+        let mut app = frame_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "expect state == NameEntry",
+                "expect state == Playing",
+                "expect state == NameEntry",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Ok),
+                (2, CommandOutcome::Failed),
+                (3, CommandOutcome::Skipped)
+            ]
+        );
+        assert_eq!(status.checks.len(), 2);
+        assert!(
+            status.errors[0].starts_with("scripts/test.drive:2:"),
+            "{:?}",
+            status.errors
+        );
+    }
+
+    #[test]
+    fn a_row_of_expects_keeps_going_after_a_failure_in_continue_mode() {
+        let mut app = frame_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "on_failure continue",
+                "expect state == NameEntry",
+                "expect state == Playing",
+                "expect state == NameEntry",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(
+            outcomes(status),
+            vec![
+                (1, CommandOutcome::Ok),
+                (2, CommandOutcome::Ok),
+                (3, CommandOutcome::Failed),
+                (4, CommandOutcome::Ok)
+            ]
+        );
+        assert_eq!(status.commands_skipped, 0);
+    }
+
+    #[test]
+    fn a_key_after_a_row_of_checks_is_pressed_on_the_next_frame() {
+        let mut app = frame_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "expect state == NameEntry",
+                "read frame",
+                "expect state == NameEntry",
+                "key_tap KeyA",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        let read_frame = status.results[1]
+            .value
+            .as_ref()
+            .and_then(Value::as_u64)
+            .expect("the read recorded a frame");
+        // A read runs before that frame's `Update`, so it sees the count of the frame before.
+        let checks_frame = read_frame + 1;
+        let key_frame = app.world().resource::<FrameCount>().key_frame;
+        assert_eq!(key_frame.map(u64::from), Some(checks_frame + 1));
+    }
+
+    #[test]
+    fn a_log_and_a_read_in_a_row_of_expects_run_in_the_same_frame() {
+        let mut app = frame_app();
+        enqueue_lines(
+            &mut app,
+            "scripts/test.drive",
+            &[
+                "expect state == NameEntry",
+                r#"log "frame {frame}""#,
+                "read frame",
+                "expect frame >= 1",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        let read_frame = status.results[2]
+            .value
+            .as_ref()
+            .and_then(Value::as_u64)
+            .expect("the read recorded a frame");
+        assert_eq!(status.notes[0].text, format!("frame {read_frame}"));
+        assert_eq!(status.commands_skipped, 0);
+        assert_eq!(status.checks_failed, 0);
     }
 
     #[derive(Resource)]
