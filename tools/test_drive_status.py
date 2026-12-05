@@ -115,13 +115,31 @@ class StatusTextTests(unittest.TestCase):
         status.update(
             failed_pipelines=[{"label": "ui_pipeline", "shader_paths": [], "error": "bad\nmore"}],
             real_input_blocked=True,
-            screenshots_saved=["a.png", "b.png"],
+            screenshots_saved=[
+                {"path": "a.png", "image_size": [4, 3], "region": None, "clipped": False},
+                {
+                    "path": "b.png",
+                    "image_size": [2, 2],
+                    "region": [0.0, 0.0, 2.0, 2.0],
+                    "clipped": True,
+                },
+            ],
+            screenshots_saved_count=2,
             pending_screenshots=["c.png"],
         )
         lines = drive.format_status_lines(status, [])
         self.assertIn("pipelines   failed ui_pipeline: bad", lines)
         self.assertIn("input       real input blocked", lines)
         self.assertIn("screenshots 2 saved, 1 pending", lines)
+
+    def test_the_saved_screenshot_count_can_exceed_the_listed_records(self):
+        status = sample_status()
+        status.update(
+            screenshots_saved=[{"path": "a.png", "image_size": [1, 1], "region": None, "clipped": False}],
+            screenshots_saved_count=75,
+        )
+        lines = drive.format_status_lines(status, [])
+        self.assertIn("screenshots 75 saved, 0 pending", lines)
 
     def test_read_states_returns_none_quietly_when_nothing_answers(self):
         errors = io.StringIO()

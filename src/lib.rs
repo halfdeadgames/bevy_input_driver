@@ -109,7 +109,7 @@ pub use render_readiness::{FailedPipeline, RenderReadiness};
 pub use seed::DriverSeed;
 pub use state_handlers::{DriverAppExt, DriverStateHandlers, IntoDriverSaveHook};
 pub use status::{
-    ActiveWait, CommandOutcome, CommandResult, DriverStatus, LogEntry, ScreenshotRegion,
+    ActiveWait, CommandOutcome, CommandResult, DriverStatus, LogEntry, SavedScreenshot,
 };
 pub use steps::{DriverQueue, DriverStep};
 pub use targets::{DriverTargets, IntoDriverTarget, TargetError, TargetOutput};

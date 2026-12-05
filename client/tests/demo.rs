@@ -29,6 +29,8 @@ fn drives_the_demo_example() -> Result<(), DriverError> {
     println!("demo_score is {}", score.as_json());
     let shot = driver.screenshot()?;
     assert!(shot.path().exists());
+    let [width, height] = shot.image_size().expect("the game reported the image size");
+    assert!(width > 0 && height > 0, "image size {width} by {height}");
     let error = driver
         .send(Command::Click(Target::named("Nonexistent Button")))
         .expect_err("no such node");

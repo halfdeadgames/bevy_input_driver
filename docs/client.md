@@ -69,6 +69,8 @@ The game itself must add `InputDriverPlugin` and register the checks and targets
 
 `Command` is `#[non_exhaustive]`. `command.to_json()` shows the JSON the game receives.
 
+The window commands are `WindowMinimize`, `WindowRestore`, `Focus(bool)`, and `Resize { width, height }` (whole logical pixels, 1 to 8192; use `Command::line` for a fractional size). `driver.screenshot()` returns a `Screenshot` whose `image_size()` is the saved file's `[width, height]` in pixels, read from the `image_size` of its `drive/status` record, or `None` when the game did not report it.
+
 Before it sends anything, `send` checks the command and returns `DriverError::InvalidCommand` for a position, fraction, or comparison limit that is NaN or infinite, and for a `WaitUntil` timeout that is zero or above 3600 seconds, and for a `TimeFixedStep` above 10,000 milliseconds (the game's own limits). The builders never fail, so the error comes from `send`. The value builders `Check::equals`, `not_equals`, and `with_arguments`, `Target::with`, and the arguments of `check_with` take any `Serialize` value. They refuse a NaN or infinity at any depth, such as inside a `Vec` or a struct, and the error names the builder and the place, for example `equals is NaN at [2].speed`. `assert_check!` panics with the same words. Some mistakes are not caught: a NaN inside a `serde_json::Value` you build yourself (`json!` has already turned it into `null`), direct construction of a `Command` variant such as `ReadWith`, `Command::line`, and `Custom`.
 
 ### Targets

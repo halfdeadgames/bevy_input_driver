@@ -93,6 +93,23 @@ fn every_command_variant_parses() {
 }
 
 #[test]
+fn every_window_command_variant_parses() {
+    let commands = [
+        Command::WindowMinimize,
+        Command::WindowRestore,
+        Command::Focus(true),
+        Command::Focus(false),
+        Command::Resize {
+            width: 800,
+            height: 600,
+        },
+    ];
+    for command in &commands {
+        assert_parses(command);
+    }
+}
+
+#[test]
 fn the_key_list_is_every_unit_variant_of_key_code() {
     use std::collections::BTreeSet;
 

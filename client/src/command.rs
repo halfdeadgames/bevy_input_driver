@@ -35,6 +35,19 @@ fn fixed_step_problem(step: Duration) -> Option<String> {
     })
 }
 
+/// The largest width or height `resize` accepts, in logical pixels.
+const MAXIMUM_WINDOW_SIZE: u32 = 8192;
+
+fn window_size_problem(width: u32, height: u32) -> Option<String> {
+    let usable = |size: u32| (1..=MAXIMUM_WINDOW_SIZE).contains(&size);
+    (!usable(width) || !usable(height)).then(|| {
+        format!(
+            "resize width and height must be above 0 and at most {MAXIMUM_WINDOW_SIZE}, \
+             got {width} by {height}"
+        )
+    })
+}
+
 fn timeout_problem(timeout: Duration) -> Option<String> {
     let allowed = Duration::from_secs(MAXIMUM_WAIT_UNTIL_TIMEOUT_SECONDS);
     (timeout.is_zero() || timeout > allowed).then(|| {
@@ -504,6 +517,22 @@ pub enum Command {
     Custom(String),
     /// A line of `.drive` text, such as `key_tap Escape`. Build it with [`Command::line`].
     Line(String),
+    /// Ask the game to minimize its primary window. This only requests the change; wait a few
+    /// frames and read `window_minimized` in the status to see it happen.
+    WindowMinimize,
+    /// Ask the game to restore its primary window from minimized. This only requests the change.
+    WindowRestore,
+    /// Tell the game its primary window gained (`true`) or lost (`false`) focus. The window's
+    /// real operating system focus does not change.
+    Focus(bool),
+    /// Really resize the game's primary window to this size in logical pixels. Each side must be
+    /// above 0 and at most 8192. For a fractional size, use [`Command::line`].
+    Resize {
+        /// Logical width.
+        width: u32,
+        /// Logical height.
+        height: u32,
+    },
 }
 
 impl Command {
@@ -559,6 +588,12 @@ impl Command {
             Self::Quit => json!({ "command": "quit" }),
             Self::Custom(method) => json!({ "command": "remote", "method": method }),
             Self::Line(text) => json!(text),
+            Self::WindowMinimize => json!({ "command": "window_minimize" }),
+            Self::WindowRestore => json!({ "command": "window_restore" }),
+            Self::Focus(focused) => json!({ "command": "focus", "focused": focused }),
+            Self::Resize { width, height } => {
+                json!({ "command": "resize", "width": width, "height": height })
+            }
         }
     }
 
@@ -577,6 +612,7 @@ impl Command {
                 timeout_problem(*timeout).or_else(|| check.problem())
             }
             Self::TimeFixedStep(step) => fixed_step_problem(*step),
+            Self::Resize { width, height } => window_size_problem(*width, *height),
             _ => None,
         }
     }
@@ -625,6 +661,10 @@ impl fmt::Display for Command {
             Self::Quit => write!(formatter, "quit"),
             Self::Custom(method) => write!(formatter, "remote {method}"),
             Self::Line(text) => write!(formatter, "{text}"),
+            Self::WindowMinimize => write!(formatter, "window_minimize"),
+            Self::WindowRestore => write!(formatter, "window_restore"),
+            Self::Focus(focused) => write!(formatter, "focus {focused}"),
+            Self::Resize { width, height } => write!(formatter, "resize {width} by {height}"),
         }
     }
 }
@@ -671,6 +711,22 @@ mod tests {
             pixels.to_json(),
             json!({"command":"drag","from":[1.0,2.0],"to":[3.0,4.0]})
         );
+    }
+
+    #[test]
+    fn resize_refuses_sizes_the_game_refuses() {
+        for (width, height) in [(0, 600), (800, 0), (8193, 600), (800, 8193)] {
+            let problem = Command::Resize { width, height }
+                .problem()
+                .expect("the game refuses this size");
+            assert!(
+                problem.contains(&format!("got {width} by {height}")),
+                "{problem}"
+            );
+        }
+        for (width, height) in [(1, 1), (8192, 8192)] {
+            assert_eq!(Command::Resize { width, height }.problem(), None);
+        }
     }
 
     #[test]

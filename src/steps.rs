@@ -903,6 +903,9 @@ pub enum DrawnWaitProgress {
 #[derive(Resource, Debug, Default)]
 pub struct DriverQueue {
     steps: VecDeque<DriverStep>,
+    // How many of `steps` are not command markers; every change to `steps` goes through the
+    // helpers below so `step_count` needs no scan.
+    counted_steps: usize,
     wait: PendingWait,
     stepping_frames: bool,
     generation: u64,
@@ -934,6 +937,27 @@ impl DriverQueue {
     /// Remembers the finger of the running `touch_drag`.
     pub(crate) fn set_drag_finger(&mut self, finger: DragFinger) {
         self.drag_finger = finger;
+    }
+
+    fn push_back_step(&mut self, step: DriverStep) {
+        self.counted_steps += usize::from(!step.is_command_marker());
+        self.steps.push_back(step);
+    }
+
+    fn push_front_step(&mut self, step: DriverStep) {
+        self.counted_steps += usize::from(!step.is_command_marker());
+        self.steps.push_front(step);
+    }
+
+    fn extend_back_steps(&mut self, steps: impl IntoIterator<Item = DriverStep>) {
+        for step in steps {
+            self.push_back_step(step);
+        }
+    }
+
+    fn clear_steps(&mut self) {
+        self.steps.clear();
+        self.counted_steps = 0;
     }
 
     /// Starts a `quit` that waits for pending screenshots, giving up after 5 seconds from `now`.
@@ -979,9 +1003,9 @@ impl DriverQueue {
                 text: capped_command_text(sourced.text),
                 always: sourced.always,
             });
-            self.steps.push_back(DriverStep::BeginCommand(origin));
-            self.steps.extend(expand_command(&sourced.command));
-            self.steps.push_back(DriverStep::EndCommand);
+            self.push_back_step(DriverStep::BeginCommand(origin));
+            self.extend_back_steps(expand_command(&sourced.command));
+            self.push_back_step(DriverStep::EndCommand);
         }
         ids
     }
@@ -1015,15 +1039,15 @@ impl DriverQueue {
         self.quit_pending |= failed_from_script;
         let was_stepping_frames = std::mem::take(&mut self.stepping_frames);
         let queued = std::mem::take(&mut self.steps);
+        self.counted_steps = 0;
         self.generation = self.generation.wrapping_add(1);
         self.wait = PendingWait::default();
         self.drag_finger = DragFinger::Idle;
-        self.steps.push_back(DriverStep::ReleaseAll);
+        self.push_back_step(DriverStep::ReleaseAll);
         if was_stepping_frames {
-            self.steps
-                .push_back(DriverStep::Time(TimeControlAction::EndFrameStepping));
+            self.push_back_step(DriverStep::Time(TimeControlAction::EndFrameStepping));
         }
-        self.steps.push_back(DriverStep::EndFrame);
+        self.push_back_step(DriverStep::EndFrame);
         let mut skipped = Vec::new();
         // Steps before the first begin marker are the rest of the failed command.
         let mut keeping = false;
@@ -1036,13 +1060,16 @@ impl DriverQueue {
                 }
             }
             if keeping {
-                self.steps.push_back(step);
+                self.push_back_step(step);
             }
         }
         if self.quit_pending {
             // The quit always comes last, and only once.
+            let before = self.steps.len();
             self.steps.retain(|step| *step != DriverStep::Quit);
-            self.steps.extend(then_end_frame(DriverStep::Quit));
+            // `Quit` is not a marker, so each one removed was counted.
+            self.counted_steps -= before - self.steps.len();
+            self.extend_back_steps(then_end_frame(DriverStep::Quit));
         }
         skipped
     }
@@ -1079,14 +1106,14 @@ impl DriverQueue {
     /// Puts `steps` before everything already queued, keeping their order.
     pub fn push_steps_to_front(&mut self, steps: Vec<DriverStep>) {
         for step in steps.into_iter().rev() {
-            self.steps.push_front(step);
+            self.push_front_step(step);
         }
     }
 
     /// Appends the expansion of every command.
     pub fn enqueue_commands<'a>(&mut self, commands: impl IntoIterator<Item = &'a DriverCommand>) {
         for command in commands {
-            self.steps.extend(expand_command(command));
+            self.extend_back_steps(expand_command(command));
         }
     }
 
@@ -1096,17 +1123,16 @@ impl DriverQueue {
     /// restores the pause state from before the command.
     pub fn clear_and_release_all(&mut self) {
         let was_stepping_frames = std::mem::take(&mut self.stepping_frames);
-        self.steps.clear();
+        self.clear_steps();
         self.generation = self.generation.wrapping_add(1);
         self.wait = PendingWait::default();
         self.quit_pending = false;
         self.drag_finger = DragFinger::Idle;
-        self.steps.push_back(DriverStep::ReleaseAll);
+        self.push_back_step(DriverStep::ReleaseAll);
         if was_stepping_frames {
-            self.steps
-                .push_back(DriverStep::Time(TimeControlAction::EndFrameStepping));
+            self.push_back_step(DriverStep::Time(TimeControlAction::EndFrameStepping));
         }
-        self.steps.push_back(DriverStep::EndFrame);
+        self.push_back_step(DriverStep::EndFrame);
     }
 
     /// Clears like `clear_and_release_all`, but a run that belongs to a launch script still ends:
@@ -1136,7 +1162,7 @@ impl DriverQueue {
         self.clear_and_release_all();
         if ends_the_run {
             self.quit_pending = true;
-            self.steps.extend(then_end_frame(DriverStep::Quit));
+            self.extend_back_steps(then_end_frame(DriverStep::Quit));
         }
     }
 
@@ -1163,10 +1189,7 @@ impl DriverQueue {
     /// Number of steps not yet run. The markers that carry a command's origin do not count.
     #[must_use]
     pub fn step_count(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|step| !step.is_command_marker())
-            .count()
+        self.counted_steps
     }
 
     /// True when no step is pending, no target resolution is in flight, and no wait is active.
@@ -1183,7 +1206,9 @@ impl DriverQueue {
 
     /// Removes and returns the next step.
     pub fn pop_next_step(&mut self) -> Option<DriverStep> {
-        self.steps.pop_front()
+        let step = self.steps.pop_front()?;
+        self.counted_steps -= usize::from(!step.is_command_marker());
+        Some(step)
     }
 
     /// Starts skipping frames. Returns false when `frames` is zero and no wait is needed.
@@ -1444,6 +1469,55 @@ mod tests {
         }]);
         let origins = queue.queued_command_origins();
         assert!(origins[0].text.ends_with("(4000 more characters cut)"));
+    }
+
+    fn scanned_step_count(queue: &DriverQueue) -> usize {
+        queue
+            .steps
+            .iter()
+            .filter(|step| !step.is_command_marker())
+            .count()
+    }
+
+    #[test]
+    fn the_running_step_count_matches_a_full_scan_after_every_queue_operation() {
+        let mut queue = DriverQueue::default();
+        let sourced = |line: Option<usize>, always: bool, text: &str| SourcedCommand {
+            source: "scripts/test.drive".to_owned(),
+            line,
+            text: text.to_owned(),
+            always,
+            command: parse_command_text(text).expect("command should parse"),
+        };
+        let check = |queue: &DriverQueue| {
+            assert_eq!(queue.step_count(), scanned_step_count(queue));
+        };
+        check(&queue);
+        queue.enqueue_sourced_commands([
+            sourced(Some(1), false, r#"{"command":"key_tap","key":"KeyA"}"#),
+            sourced(Some(2), true, r#"{"command":"quit"}"#),
+            sourced(Some(3), false, r#"{"command":"key_tap","key":"KeyB"}"#),
+        ]);
+        check(&queue);
+        queue.push_steps_to_front(vec![DriverStep::EndFrame, DriverStep::Quit]);
+        check(&queue);
+        queue.enqueue_commands(&[parse_command_text(r#"{"command":"quit"}"#).expect("parses")]);
+        check(&queue);
+        queue.pop_next_step();
+        queue.pop_next_step();
+        check(&queue);
+        queue.stop_after_failure(true);
+        check(&queue);
+        queue.clear_keeping_script_quit(None);
+        check(&queue);
+        while queue.pop_next_step().is_some() {
+            check(&queue);
+        }
+        assert_eq!(queue.step_count(), 0);
+        queue.enqueue_sourced_commands([sourced(None, false, r#"{"command":"quit"}"#)]);
+        queue.clear_and_release_all();
+        check(&queue);
+        assert_eq!(queue.step_count(), 2);
     }
 
     fn expand(text: &str) -> Vec<DriverStep> {

@@ -32,19 +32,20 @@ const MAXIMUM_RECORDED_STATE_OPERATIONS: usize = 50;
 const MAXIMUM_RECORDED_CHECKS: usize = 50;
 const MAXIMUM_RECORDED_LOG_ENTRIES: usize = 50;
 
-const MAXIMUM_RECORDED_SCREENSHOT_REGIONS: usize = 50;
+const MAXIMUM_RECORDED_SCREENSHOTS: usize = 50;
 
-/// A saved screenshot that was cropped to a region.
+/// A screenshot the driver saved.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ScreenshotRegion {
-    /// Where the file was written.
+pub struct SavedScreenshot {
+    /// Where the file was written, as given in the command.
     pub path: String,
-    /// The region kept as `[x, y, width, height]` in logical pixels, after padding and clipping to
-    /// the window.
-    pub region: [f32; 4],
     /// Width and height of the saved file in pixels.
-    pub image: [u32; 2],
+    pub image_size: [u32; 2],
+    /// The region kept as `[x, y, width, height]` in logical pixels, after padding and clipping to
+    /// the window. Null for a full-window screenshot.
+    pub region: Option<[f32; 4]>,
     /// True when padding or the node reached outside the window and the region was cut to fit.
+    /// Always false for a full-window screenshot.
     pub clipped: bool,
 }
 
@@ -138,11 +139,12 @@ pub struct DriverStatus {
     pub(crate) ime_preedit_open: bool,
     /// Screenshot paths requested but not yet written.
     pub pending_screenshots: Vec<String>,
-    /// Screenshot paths written successfully.
-    pub screenshots_saved: Vec<String>,
-    /// The latest 50 saved screenshots that were cropped to a region, oldest first. Older entries
-    /// are dropped here; `screenshots_saved` keeps every path.
-    pub screenshot_regions: Vec<ScreenshotRegion>,
+    /// The latest 50 saved screenshots, full and cropped, oldest first. Older entries are dropped
+    /// here; `screenshots_saved_count` counts every one.
+    pub screenshots_saved: Vec<SavedScreenshot>,
+    /// How many screenshots were saved in this run, including those dropped from
+    /// `screenshots_saved`.
+    pub screenshots_saved_count: u64,
     /// The most recent 50 errors.
     pub errors: Vec<String>,
     /// Path of the launch script that was loaded, if any.
@@ -1017,28 +1019,23 @@ impl DriverStatus {
         self.injected_focus = Some(focused);
     }
 
-    /// Records a finished screenshot and removes one matching pending entry.
-    pub fn note_screenshot_saved(&mut self, path: &str) {
-        self.remove_one_pending_screenshot(path);
-        self.screenshots_saved.push(path.to_owned());
+    /// Records a finished screenshot, removes one matching pending entry, and keeps the latest 50
+    /// records, dropping the oldest. [`DriverStatus::screenshots_saved_count`] is never capped.
+    pub fn note_screenshot_saved(&mut self, saved: SavedScreenshot) {
+        self.remove_one_pending_screenshot(&saved.path);
+        self.screenshots_saved.push(saved);
+        self.screenshots_saved_count += 1;
+        let excess = self
+            .screenshots_saved
+            .len()
+            .saturating_sub(MAXIMUM_RECORDED_SCREENSHOTS);
+        self.screenshots_saved.drain(..excess);
     }
 
     /// Counts one more executor frame and refreshes the process id.
     pub(crate) fn note_frame_started(&mut self) {
         self.frame_count += 1;
         self.pid = std::process::id();
-    }
-
-    /// Records a finished screenshot like [`DriverStatus::note_screenshot_saved`] and keeps what
-    /// region it was cropped to, dropping the oldest past 50.
-    pub fn note_region_screenshot_saved(&mut self, saved: ScreenshotRegion) {
-        self.note_screenshot_saved(&saved.path);
-        self.screenshot_regions.push(saved);
-        let excess = self
-            .screenshot_regions
-            .len()
-            .saturating_sub(MAXIMUM_RECORDED_SCREENSHOT_REGIONS);
-        self.screenshot_regions.drain(..excess);
     }
 
     /// Removes one matching screenshot from the pending list after it failed, and counts it in
@@ -1111,11 +1108,36 @@ mod tests {
             pending_screenshots: vec!["a.png".to_owned(), "a.png".to_owned()],
             ..DriverStatus::default()
         };
-        status.note_screenshot_saved("a.png");
+        status.note_screenshot_saved(full_screenshot("a.png"));
         assert_eq!(status.pending_screenshots, vec!["a.png".to_owned()]);
         status.note_screenshot_failed("a.png", "disk full");
         assert!(status.pending_screenshots.is_empty());
-        assert_eq!(status.screenshots_saved, vec!["a.png".to_owned()]);
+        assert_eq!(status.screenshots_saved, vec![full_screenshot("a.png")]);
+    }
+
+    fn full_screenshot(path: &str) -> SavedScreenshot {
+        SavedScreenshot {
+            path: path.to_owned(),
+            image_size: [4, 3],
+            region: None,
+            clipped: false,
+        }
+    }
+
+    #[test]
+    fn only_the_latest_fifty_screenshots_are_kept_but_all_are_counted() {
+        let mut status = DriverStatus::default();
+        for number in 0..60 {
+            status.note_screenshot_saved(full_screenshot(&format!("{number}.png")));
+        }
+        assert_eq!(status.screenshots_saved.len(), MAXIMUM_RECORDED_SCREENSHOTS);
+        assert_eq!(status.screenshots_saved_count, 60);
+        assert_eq!(status.screenshots_saved[0].path, "10.png");
+        assert_eq!(status.screenshots_saved[49].path, "59.png");
+        let json = serde_json::to_value(&status).expect("status should serialize");
+        assert_eq!(json["screenshots_saved_count"], 60);
+        assert!(json["screenshots_saved"][0]["region"].is_null());
+        assert_eq!(json["screenshots_saved"][0]["image_size"], serde_json::json!([4, 3]));
     }
 
     #[test]
@@ -1127,7 +1149,7 @@ mod tests {
         assert_eq!(status.screenshots_failed, 0);
         status.note_screenshot_failed("a.png", "disk full");
         assert_eq!(status.screenshots_failed, 1);
-        status.note_screenshot_saved("b.png");
+        status.note_screenshot_saved(full_screenshot("b.png"));
         assert_eq!(status.screenshots_failed, 1);
         let json = serde_json::to_value(&status).expect("status should serialize");
         assert_eq!(json["screenshots_failed"], 1);

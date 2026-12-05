@@ -1893,7 +1893,12 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<DriverStatus>()
-            .note_screenshot_saved("shot.png");
+            .note_screenshot_saved(crate::status::SavedScreenshot {
+                path: "shot.png".to_owned(),
+                image_size: [1, 1],
+                region: None,
+                clipped: false,
+            });
         update_until_idle(&mut app);
         assert_eq!(written::<AppExit>(&app), vec![AppExit::Success]);
     }

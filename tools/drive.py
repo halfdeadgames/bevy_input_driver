@@ -931,7 +931,8 @@ def format_status_lines(status: dict, states: list | None) -> list[str]:
         lines.append(status_line("pipelines" if position == 0 else "", f"failed {label}{detail}"))
     if status.get("real_input_blocked"):
         lines.append(status_line("input", "real input blocked"))
-    saved = len(status.get("screenshots_saved") or [])
+    listed = status.get("screenshots_saved") or []
+    saved = status.get("screenshots_saved_count", len(listed))
     pending_screenshots = len(status.get("pending_screenshots") or [])
     if saved or pending_screenshots:
         lines.append(

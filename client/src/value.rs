@@ -166,6 +166,7 @@ impl CommandOutput {
 pub struct Screenshot {
     pub(crate) path: PathBuf,
     pub(crate) details: Option<Value>,
+    pub(crate) image: Option<[u32; 2]>,
 }
 
 impl Screenshot {
@@ -179,6 +180,12 @@ impl Screenshot {
     #[must_use]
     pub fn details(&self) -> Option<&Value> {
         self.details.as_ref()
+    }
+
+    /// The width and height of the saved file in pixels, when the game reported them.
+    #[must_use]
+    pub fn image_size(&self) -> Option<[u32; 2]> {
+        self.image
     }
 }
 

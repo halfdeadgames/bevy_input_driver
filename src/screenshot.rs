@@ -13,7 +13,7 @@ use crate::{
     plugin::DriverSettings,
     render_readiness::RenderReadiness,
     report::RunReport,
-    status::{DriverStatus, ScreenshotRegion, failed_pipelines_text},
+    status::{DriverStatus, SavedScreenshot, failed_pipelines_text},
 };
 
 /// Why a captured screenshot could not be written.
@@ -202,7 +202,7 @@ pub fn plan_crop(
 /// "region": {"x", "y", "width", "height"} or null, "clipped": bool}`.
 ///
 /// The region is in logical window pixels after padding and clipping, like
-/// [`DriverStatus::screenshot_regions`], and null for a full-window capture. With no window size
+/// [`DriverStatus::screenshots_saved`], and null for a full-window capture. With no window size
 /// (no primary window) the padded rectangle is reported unclipped.
 #[must_use]
 pub fn screenshot_result_value(
@@ -253,7 +253,7 @@ pub fn screenshot_result_value(
 /// extension, so use `.png`) and [`DriverStatus`] is updated with the result. When the process was
 /// started with `--drive-screenshot-dir <dir>`, a relative `path` is saved under `<dir>`; the
 /// status still names the path as given. With a `crop`, only
-/// that part of the window is saved, and [`DriverStatus::screenshot_regions`] records what was
+/// that part of the window is saved, and [`DriverStatus::screenshots_saved`] records what was
 /// kept; a region with nothing inside the window or with a value that is not a finite number, or a
 /// capture whose size no longer matches the window as it was when this was called, records an
 /// error and writes no file. A full-window capture is saved at whatever size arrives, unless the
@@ -312,13 +312,8 @@ pub fn request_screenshot(
                     settings.is_some_and(|settings| settings.allow_failed_pipelines),
                 );
                 match save_captured(&captured.image, &file, crop.as_ref(), &window) {
-                    Ok(None) => {
-                        status.note_screenshot_saved(&path);
-                        report.note_screenshot_written(&path, &file, line);
-                        note_blank_risk(&mut status, &path, blank_risk);
-                    }
-                    Ok(Some(saved)) => {
-                        status.note_region_screenshot_saved(ScreenshotRegion {
+                    Ok(saved) => {
+                        status.note_screenshot_saved(SavedScreenshot {
                             path: path.clone(),
                             ..saved
                         });
@@ -362,7 +357,7 @@ fn save_captured(
     path: &Path,
     crop: Option<&ScreenshotCrop>,
     window: &WindowSnapshot,
-) -> Result<Option<ScreenshotRegion>, ScreenshotSaveError> {
+) -> Result<SavedScreenshot, ScreenshotSaveError> {
     let image_size = [image.width(), image.height()];
     // A full capture has no coordinates to keep right, so only a crop is refused after a resize,
     // which the GPU surface can lag by a frame or two.
@@ -381,12 +376,12 @@ fn save_captured(
         })
         .transpose()?;
     let saved_size = save_image(image.clone(), path, plan.as_ref())?;
-    Ok(plan.map(|plan| ScreenshotRegion {
+    Ok(SavedScreenshot {
         path: String::new(),
-        region: plan.region,
-        image: saved_size,
-        clipped: plan.clipped,
-    }))
+        image_size: saved_size,
+        region: plan.as_ref().map(|plan| plan.region),
+        clipped: plan.is_some_and(|plan| plan.clipped),
+    })
 }
 
 fn save_image(
@@ -429,10 +424,16 @@ mod tests {
     fn a_saved_screenshot_with_failed_pipelines_counts_once() {
         let mut status = DriverStatus::default();
         status.pending_screenshots.push("shots/menu.png".to_owned());
-        status.note_screenshot_saved("shots/menu.png");
+        let saved = SavedScreenshot {
+            path: "shots/menu.png".to_owned(),
+            image_size: [2, 2],
+            region: None,
+            clipped: false,
+        };
+        status.note_screenshot_saved(saved.clone());
         note_blank_risk(&mut status, "shots/menu.png", 2);
         assert_eq!(status.screenshots_failed, 1);
-        assert_eq!(status.screenshots_saved, vec!["shots/menu.png".to_owned()]);
+        assert_eq!(status.screenshots_saved, vec![saved]);
         assert_eq!(
             status.errors,
             vec![format!(
@@ -654,6 +655,39 @@ mod tests {
     }
 
     #[test]
+    fn a_cropped_capture_records_its_region_size_and_clipping() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+        let snapshot = WindowSnapshot {
+            logical_size: [4.0, 3.0],
+            scale_factor: 1.0,
+        };
+        let image = Image::new_fill(
+            Extent3d {
+                width: 4,
+                height: 3,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        let crop = ScreenshotCrop {
+            rectangle: [-1.0, 1.0, 3.0, 1.0],
+            padding: 0.0,
+        };
+        let path = std::env::temp_dir().join("bevy_input_driver_cropped_capture.png");
+        let saved = save_captured(&image, &path, Some(&crop), &snapshot);
+        let _ = fs::remove_file(&path);
+        let saved = saved.expect("a crop partly inside the window is saved");
+        assert_eq!(saved.region, Some([0.0, 1.0, 2.0, 1.0]));
+        assert_eq!(saved.image_size, [2, 1]);
+        assert!(saved.clipped);
+    }
+
+    #[test]
     fn a_full_capture_after_a_resize_is_still_saved() {
         use bevy::asset::RenderAssetUsages;
         use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -677,7 +711,10 @@ mod tests {
         let saved = save_captured(&image, &path, None, &snapshot);
         let written = path.is_file();
         let _ = fs::remove_file(&path);
-        assert!(matches!(saved, Ok(None)), "{saved:?}");
+        let saved = saved.expect("a full capture is saved");
+        assert_eq!(saved.image_size, [4, 3]);
+        assert_eq!(saved.region, None);
+        assert!(!saved.clipped);
         assert!(written);
     }
 

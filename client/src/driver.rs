@@ -510,9 +510,16 @@ impl Driver {
             thread::sleep(Duration::from_millis(20));
         }
         self.last_screenshot = Some(path.clone());
+        // The game records the status entry in the same step that writes the file. A failed
+        // status read only leaves the size unknown.
+        let image = self
+            .status()
+            .ok()
+            .and_then(|status| saved_image_size(&status, &path.to_string_lossy()));
         Ok(Screenshot {
             path,
             details: output.into_value(),
+            image,
         })
     }
 
@@ -635,6 +642,21 @@ impl Drop for Driver {
     }
 }
 
+/// The saved file's `[width, height]` from the latest `drive/status` record for `path`. The
+/// latest wins, since a path can be saved more than once.
+fn saved_image_size(status: &Value, path: &str) -> Option<[u32; 2]> {
+    let entry = status
+        .get("screenshots_saved")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|entry| entry.get("path").and_then(Value::as_str) == Some(path))?;
+    let size = entry.get("image_size")?.as_array()?;
+    let width = u32::try_from(size.first()?.as_u64()?).ok()?;
+    let height = u32::try_from(size.get(1)?.as_u64()?).ok()?;
+    Some([width, height])
+}
+
 /// True when two values are equal, comparing numbers by numeric value.
 fn values_match(left: &Value, right: &Value) -> bool {
     match (left, right) {
@@ -750,6 +772,19 @@ macro_rules! assert_check {
 mod tests {
     use super::*;
     use crate::command::Target;
+
+    #[test]
+    fn the_image_size_comes_from_the_status_entry_with_the_same_path() {
+        let status = json!({"screenshots_saved": [
+            {"path": "a.png", "image_size": [4, 3], "region": null, "clipped": false},
+            {"path": "b.png", "image_size": [800, 600], "region": null, "clipped": false},
+            {"path": "a.png", "image_size": [10, 20], "region": null, "clipped": false},
+        ]});
+        assert_eq!(saved_image_size(&status, "b.png"), Some([800, 600]));
+        assert_eq!(saved_image_size(&status, "a.png"), Some([10, 20]));
+        assert_eq!(saved_image_size(&status, "c.png"), None);
+        assert_eq!(saved_image_size(&json!({}), "a.png"), None);
+    }
 
     #[test]
     fn numbers_match_by_value_and_other_values_exactly() {
