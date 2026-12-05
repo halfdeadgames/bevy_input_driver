@@ -356,7 +356,7 @@ pub enum DriverCommand {
         /// Game-defined target to touch, instead of `x` and `y`.
         #[serde(default)]
         at: Option<DriverTarget>,
-        /// Finger identifier.
+        /// Finger identifier. A `started` phase on a finger that is already held fails.
         #[serde(default)]
         id: u64,
     },
@@ -372,9 +372,11 @@ pub enum DriverCommand {
         /// the end position. It is never a target.
         #[serde(default)]
         by: Option<LogicalPoint>,
-        /// Finger identifier.
+        /// Finger identifier. Without one, the drag uses finger 0, or the lowest finger that is
+        /// not held when the drag starts running when finger 0 is held. A drag that names a held
+        /// finger fails.
         #[serde(default)]
-        id: u64,
+        id: Option<u64>,
         /// Number of moves from `from` to `to`. Must be at least 1.
         #[serde(default = "default_drag_frames")]
         frames: u32,
@@ -1755,7 +1757,27 @@ mod tests {
                 from: PointerPosition::Pixels([0.0, 0.0]),
                 to: Some(PointerPosition::Pixels([9.0, 9.0])),
                 by: None,
-                id: 2,
+                id: Some(2),
+                frames: 10
+            }
+        );
+        assert_eq!(
+            parse(r#"{"command":"touch_drag","from":[0,0],"to":[9,9],"id":0}"#),
+            DriverCommand::TouchDrag {
+                from: PointerPosition::Pixels([0.0, 0.0]),
+                to: Some(PointerPosition::Pixels([9.0, 9.0])),
+                by: None,
+                id: Some(0),
+                frames: 10
+            }
+        );
+        assert_eq!(
+            parse(r#"{"command":"touch_drag","from":[0,0],"to":[9,9]}"#),
+            DriverCommand::TouchDrag {
+                from: PointerPosition::Pixels([0.0, 0.0]),
+                to: Some(PointerPosition::Pixels([9.0, 9.0])),
+                by: None,
+                id: None,
                 frames: 10
             }
         );
@@ -2525,7 +2547,7 @@ mod tests {
                 from: PointerPosition::Target(cell_target(3, 5)),
                 to: Some(PointerPosition::Pixels([9.0, 9.0])),
                 by: None,
-                id: 0,
+                id: None,
                 frames: 10
             }
         );

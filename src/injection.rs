@@ -26,6 +26,13 @@ use crate::steps::character_for_key_code;
 pub enum InjectionError {
     /// The app has no `PrimaryWindow` entity to target.
     NoPrimaryWindow,
+    /// A finger was started on an id that is already held.
+    TouchAlreadyHeld {
+        /// The held id the command asked for.
+        id: u64,
+        /// The lowest id that is not held.
+        free_id: u64,
+    },
 }
 
 impl fmt::Display for InjectionError {
@@ -37,6 +44,10 @@ impl fmt::Display for InjectionError {
                     "no primary window exists, so input was not injected"
                 )
             }
+            Self::TouchAlreadyHeld { id, free_id } => write!(
+                formatter,
+                "touch id {id} is already held; give this command another id, such as id={free_id}"
+            ),
         }
     }
 }

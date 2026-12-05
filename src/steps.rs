@@ -148,6 +148,16 @@ pub enum DriverStep {
         /// Finger identifier.
         id: u64,
     },
+    /// Send a touch event for a `touch_drag`. The finger is chosen when the drag starts running
+    /// and kept for the rest of the drag.
+    TouchDrag {
+        /// Phase.
+        phase: TouchPhase,
+        /// Logical position.
+        position: Vec2,
+        /// The finger the command named, or none to use finger 0 or the lowest free one.
+        requested_id: Option<u64>,
+    },
     /// Pinch gesture.
     Pinch {
         /// Amount.
@@ -414,11 +424,11 @@ fn mouse_drag_steps(from: Vec2, to: Vec2, button: MouseButton, frames: u32) -> V
     with_picking_barrier(steps)
 }
 
-fn touch_drag_steps(from: Vec2, to: Vec2, id: u64, frames: u32) -> Vec<DriverStep> {
-    let touch = |phase, position| DriverStep::Touch {
+fn touch_drag_steps(from: Vec2, to: Vec2, id: Option<u64>, frames: u32) -> Vec<DriverStep> {
+    let touch = |phase, position| DriverStep::TouchDrag {
         phase,
         position,
-        id,
+        requested_id: id,
     };
     let mut steps = Vec::new();
     steps.extend(then_end_frame(touch(TouchPhase::Started, from)));
@@ -901,9 +911,31 @@ pub struct DriverQueue {
     // Set once a stop involved a launch script. Every later stop appends the `quit` again,
     // because a stop drops the steps of the run's earlier `quit`.
     quit_pending: bool,
+    // The finger of the `touch_drag` that is running, chosen when its first step ran.
+    drag_finger: DragFinger,
+}
+
+/// The finger a running `touch_drag` uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DragFinger {
+    /// No drag is running, or its start failed, so its other steps do nothing.
+    #[default]
+    Idle,
+    /// The drag runs with this finger.
+    Active(u64),
 }
 
 impl DriverQueue {
+    /// The finger of the running `touch_drag`.
+    pub(crate) fn drag_finger(&self) -> DragFinger {
+        self.drag_finger
+    }
+
+    /// Remembers the finger of the running `touch_drag`.
+    pub(crate) fn set_drag_finger(&mut self, finger: DragFinger) {
+        self.drag_finger = finger;
+    }
+
     /// Starts a `quit` that waits for pending screenshots, giving up after 5 seconds from `now`.
     pub(crate) fn begin_quit_wait(&mut self, now: Instant) {
         self.wait.quit_deadline = Some(now.checked_add(QUIT_SCREENSHOT_WAIT).unwrap_or(now));
@@ -985,6 +1017,7 @@ impl DriverQueue {
         let queued = std::mem::take(&mut self.steps);
         self.generation = self.generation.wrapping_add(1);
         self.wait = PendingWait::default();
+        self.drag_finger = DragFinger::Idle;
         self.steps.push_back(DriverStep::ReleaseAll);
         if was_stepping_frames {
             self.steps
@@ -1067,6 +1100,7 @@ impl DriverQueue {
         self.generation = self.generation.wrapping_add(1);
         self.wait = PendingWait::default();
         self.quit_pending = false;
+        self.drag_finger = DragFinger::Idle;
         self.steps.push_back(DriverStep::ReleaseAll);
         if was_stepping_frames {
             self.steps
@@ -1502,7 +1536,11 @@ mod tests {
         let phases: Vec<TouchPhase> = steps
             .iter()
             .filter_map(|step| match step {
-                DriverStep::Touch { phase, .. } => Some(*phase),
+                DriverStep::TouchDrag {
+                    phase,
+                    requested_id: Some(7),
+                    ..
+                } => Some(*phase),
                 _ => None,
             })
             .collect();

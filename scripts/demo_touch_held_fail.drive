@@ -1,0 +1,12 @@
+# Deliberately failing test of starting a finger that is already held, for
+# examples/driver_demo.rs. Run from the crate folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_touch_held_fail.drive --seed 42
+# Expected: the second touch fails with "touch id 0 is already held; give this command another id,
+# such as id=1", nothing is injected for it, and the process exits with code 1.
+# expected exit code: 1
+# expected output: [drive] FAIL demo_touch_held_fail.drive (line 11)
+# expected output: touch id 0 is already held; give this command another id, such as id=1
+wait_until_drawn
+touch started [100, 100]
+touch started [200, 200]            # fails: finger 0 is still held
+quit                                # skipped

@@ -203,11 +203,15 @@ Rules for every table:
 | Command | Positional | Optional | Example text | Equivalent JSON |
 | --- | --- | --- | --- | --- |
 | `touch` | `phase`, position | `id` (default 0) | `touch started [5, 6] id=1` | `{"command":"touch","phase":"started","x":5,"y":6,"id":1}` |
-| `touch_drag` | `from`, and one of `to` or `by` | `id`, `frames` (default 10) | `touch_drag [0, 0] [90, 90] frames=20`, or `touch_drag [0, 0] by=[90, 90]` | `{"command":"touch_drag","from":[0,0],"to":[90,90],"frames":20}`, or `{"command":"touch_drag","from":[0,0],"by":[90,90]}` |
+| `touch_drag` | `from`, and one of `to` or `by` | `id` (default: 0, or the lowest free id if 0 is already held as the drag starts running), `frames` (default 10) | `touch_drag [0, 0] [90, 90] frames=20`, or `touch_drag [0, 0] by=[90, 90]` | `{"command":"touch_drag","from":[0,0],"to":[90,90],"frames":20}`, or `{"command":"touch_drag","from":[0,0],"by":[90,90]}` |
 | `pinch` | `delta` | | `pinch 0.5` | `{"command":"pinch","delta":0.5}` |
 | `rotate` | `delta` | | `rotate -0.25` | `{"command":"rotate","delta":-0.25}` |
 | `pan` | `x`, `y` | | `pan 10 -4` | `{"command":"pan","x":10,"y":-4}` |
 | `double_tap` | | | `double_tap` | `{"command":"double_tap"}` |
+
+Starting a finger that is already held fails, for `touch` with phase `started` and for `touch_drag` with an explicit `id`. The error names the lowest free id, such as `id=1`, and nothing is injected.
+
+A `touch_drag` reports the finger it used as its result value, `{"id": 1}`, whether the id was given or chosen. The id is chosen when the drag starts running, not when the line is queued.
 
 ### Gamepad
 

@@ -53,8 +53,8 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `click` | `{"command":"click","x":140,"y":80}` (moves first when `x` and `y` or `at` are given) |
 | `drag` | `{"command":"drag","from":[450,300],"to":[200,300],"frames":10}` (`from` and `to` can each be a target object; or give `"by":[200,0]` instead of `to` to end at `from` plus that offset, in logical pixels; negative values are allowed) |
 | `scroll` | `{"command":"scroll","y":-3,"unit":"line"}` (`line` or `pixel`) |
-| `touch` | `{"command":"touch","phase":"started","x":50,"y":60,"id":0}` (`started`, `moved`, `ended`, `canceled`) |
-| `touch_drag` | `{"command":"touch_drag","from":[0,0],"to":[100,100],"id":0,"frames":10}` (takes `by` instead of `to`, like `drag`) |
+| `touch` | `{"command":"touch","phase":"started","x":50,"y":60,"id":0}` (`started`, `moved`, `ended`, `canceled`; starting a finger that is already held fails) |
+| `touch_drag` | `{"command":"touch_drag","from":[0,0],"to":[100,100],"id":0,"frames":10}` (takes `by` instead of `to`, like `drag`; without `id` it uses finger 0, or the lowest free finger if 0 is already held as the drag starts running; the result value is `{"id": N}`, the finger used) |
 | `pinch` / `rotate` | `{"command":"pinch","delta":0.5}` |
 | `pan` | `{"command":"pan","x":10,"y":0}` |
 | `double_tap` | `{"command":"double_tap"}` |

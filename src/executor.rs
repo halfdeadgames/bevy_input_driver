@@ -30,7 +30,10 @@ use crate::{
     seed::queue_set_seed,
     state_handlers::queue_state_operation,
     status::{DriverStatus, FailedOperation},
-    steps::{CheckWaitProgress, DrawnWaitProgress, DriverQueue, DriverStep, QuitWaitProgress},
+    steps::{
+        CheckWaitProgress, DragFinger, DrawnWaitProgress, DriverQueue, DriverStep,
+        QuitWaitProgress,
+    },
     targets::queue_target_resolution,
     time_control::{TimeControlAction, queue_time_action},
     window_control::queue_window_action,
@@ -362,7 +365,28 @@ pub fn execute_driver_steps(
                         );
                     }
                 }
+                DriverStep::TouchDrag {
+                    phase,
+                    position,
+                    requested_id,
+                } => {
+                    if let Err(problem) = apply_drag_touch(
+                        phase,
+                        position,
+                        requested_id,
+                        &mut injectors.input,
+                        &mut status,
+                        &mut queue,
+                    ) {
+                        status.note_operation_failure(
+                            FailedOperation::Input,
+                            "input",
+                            &problem.to_string(),
+                        );
+                    }
+                }
                 DriverStep::ReleaseAll => {
+                    queue.set_drag_finger(DragFinger::Idle);
                     if let Err(problem) = release_everything_held(&mut injectors, &mut status) {
                         // With no command running, this is the driver's own cleanup after a
                         // stop, a clear, or the end of a script, so it fails no command.
@@ -527,6 +551,9 @@ fn apply_step(
             position,
             id,
         } => {
+            if *phase == TouchPhase::Started {
+                refuse_held_touch(status, *id)?;
+            }
             injector.touch(*phase, *position, *id)?;
             status.note_touch(*phase, *id, *position);
         }
@@ -568,7 +595,8 @@ fn apply_step(
         DriverStep::State { operation, path } => {
             queue_state_operation(commands, *operation, path.clone());
         }
-        DriverStep::Gamepad { .. }
+        DriverStep::TouchDrag { .. }
+        | DriverStep::Gamepad { .. }
         | DriverStep::ReleaseAll
         | DriverStep::EndFrame
         | DriverStep::ResolveTargets(_)
@@ -585,6 +613,52 @@ fn apply_step(
         | DriverStep::EndCommand
         | DriverStep::BeginSteppedFrames
         | DriverStep::EndSteppedFrames => {}
+    }
+    Ok(())
+}
+
+/// Fails a finger start on an id that is already held, naming the lowest free id.
+fn refuse_held_touch(status: &DriverStatus, id: u64) -> Result<(), InjectionError> {
+    let is_held = |candidate: u64| status.held_touches.iter().any(|touch| touch.id == candidate);
+    if !is_held(id) {
+        return Ok(());
+    }
+    let free_id = (0..).find(|candidate| !is_held(*candidate)).unwrap_or(id);
+    Err(InjectionError::TouchAlreadyHeld { id, free_id })
+}
+
+/// Runs one step of a `touch_drag`. The finger is chosen at the start and kept in the queue until
+/// the drag ends, so a drag that failed to start never touches a held finger.
+fn apply_drag_touch(
+    phase: TouchPhase,
+    position: Vec2,
+    requested_id: Option<u64>,
+    injector: &mut InputInjector,
+    status: &mut DriverStatus,
+    queue: &mut DriverQueue,
+) -> Result<(), InjectionError> {
+    if phase == TouchPhase::Started {
+        queue.set_drag_finger(DragFinger::Idle);
+        // With no requested id, finger 0 when it is free, as it is the lowest id.
+        let id = requested_id.unwrap_or_else(|| {
+            (0..)
+                .find(|candidate| status.held_touches.iter().all(|touch| touch.id != *candidate))
+                .unwrap_or(0)
+        });
+        refuse_held_touch(status, id)?;
+        injector.touch(phase, position, id)?;
+        status.note_touch(phase, id, position);
+        queue.set_drag_finger(DragFinger::Active(id));
+        // Set at the start step, which runs inside the command, so the result carries it.
+        status.note_command_value(serde_json::json!({ "id": id }));
+        return Ok(());
+    }
+    if let DragFinger::Active(id) = queue.drag_finger() {
+        injector.touch(phase, position, id)?;
+        status.note_touch(phase, id, position);
+    }
+    if phase == TouchPhase::Ended {
+        queue.set_drag_finger(DragFinger::Idle);
     }
     Ok(())
 }
@@ -1038,6 +1112,206 @@ mod tests {
             .iter()
             .map(|result| (result.id, result.outcome))
             .collect()
+    }
+
+    fn held_touch_ids(app: &App) -> Vec<u64> {
+        let status = app.world().resource::<DriverStatus>();
+        status.held_touches.iter().map(|touch| touch.id).collect()
+    }
+
+    // Runs the queued drag one frame at a time and returns the held ids once a second finger
+    // shows up, or after the drag when none did.
+    fn held_ids_during_drag(app: &mut App) -> Vec<u64> {
+        for _ in 0..200 {
+            app.update();
+            let held = held_touch_ids(app);
+            if held.len() > 1 {
+                return held;
+            }
+            if app.world().resource::<DriverQueue>().is_idle() {
+                return held;
+            }
+        }
+        panic!("the queue never became idle");
+    }
+
+    #[test]
+    fn a_touch_drag_without_an_id_uses_the_lowest_free_finger_and_keeps_finger_zero() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &["touch started [100, 100]", "touch_drag [10, 10] [20, 20]"],
+        );
+        assert_eq!(held_ids_during_drag(&mut app), vec![0, 1]);
+        update_until_idle(&mut app);
+        assert_eq!(held_touch_ids(&app), vec![0]);
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.inputs_failed, 0, "{:?}", status.errors);
+    }
+
+    #[test]
+    fn a_touch_drag_without_an_id_uses_finger_zero_when_nothing_is_held() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &["touch_drag [10, 10] [20, 20]", "touch_drag [10, 10] [20, 20]"],
+        );
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            app.update();
+            for id in held_touch_ids(&app) {
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            if app.world().resource::<DriverQueue>().is_idle() {
+                break;
+            }
+        }
+        assert_eq!(seen, vec![0]);
+        assert!(held_touch_ids(&app).is_empty());
+        assert_eq!(app.world().resource::<DriverStatus>().inputs_failed, 0);
+    }
+
+    #[test]
+    fn starting_a_held_finger_fails_and_injects_nothing() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &[
+                "on_failure continue",
+                "touch started [100, 100]",
+                "touch started [5, 5]",
+                "touch_drag [10, 10] [20, 20] id=0",
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.inputs_failed, 2, "{:?}", status.errors);
+        let message = "touch id 0 is already held; give this command another id, such as id=1";
+        assert!(
+            status.errors.iter().all(|error| error.contains(message)),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(status.held_touches.len(), 1);
+        assert_eq!(status.held_touches[0].position, [100.0, 100.0]);
+    }
+
+    #[test]
+    fn a_stopped_drag_leaves_no_remembered_finger() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &["touch started [100, 100]", "touch_drag [10, 10] [20, 20]"],
+        );
+        assert_eq!(held_ids_during_drag(&mut app), vec![0, 1]);
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .clear_and_release_all();
+        update_until_idle(&mut app);
+        assert!(held_touch_ids(&app).is_empty());
+        enqueue_lines(&mut app, "drive/send", &["touch_drag [10, 10] [20, 20]"]);
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            app.update();
+            for id in held_touch_ids(&app) {
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            if app.world().resource::<DriverQueue>().is_idle() {
+                break;
+            }
+        }
+        assert_eq!(seen, vec![0]);
+    }
+
+    #[test]
+    fn a_touch_drag_reports_the_finger_it_used_as_its_result_value() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &[
+                "touch started [100, 100]",
+                "touch_drag [10, 10] [20, 20]",
+                "touch_drag [10, 10] [20, 20] id=5",
+            ],
+        );
+        update_until_idle(&mut app);
+        let status = app.world().resource::<DriverStatus>();
+        let values: Vec<_> = status
+            .results
+            .iter()
+            .map(|result| result.value.clone())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                None,
+                Some(serde_json::json!({ "id": 1 })),
+                Some(serde_json::json!({ "id": 5 }))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_touch_drag_skips_to_the_lowest_free_finger_and_a_refusal_names_it() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_lines(
+            &mut app,
+            "drive/send",
+            &[
+                "on_failure continue",
+                "touch started [100, 100]",
+                "touch started [100, 100] id=2",
+                "touch_drag [10, 10] [20, 20]",
+            ],
+        );
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            app.update();
+            for id in held_touch_ids(&app) {
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            if app.world().resource::<DriverQueue>().is_idle() {
+                break;
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert_eq!(held_touch_ids(&app), vec![0, 2]);
+        enqueue_lines(&mut app, "drive/send", &["touch started [5, 5] id=2"]);
+        update_until_idle(&mut app);
+        let status = app.world().resource::<DriverStatus>();
+        assert!(
+            status.errors.iter().any(|error| error.contains(
+                "touch id 2 is already held; give this command another id, such as id=1"
+            )),
+            "{:?}",
+            status.errors
+        );
+    }
+
+    #[test]
+    fn a_failed_touch_start_error_names_the_lowest_free_id() {
+        let mut status = DriverStatus::default();
+        status.note_touch(TouchPhase::Started, 0, Vec2::ZERO);
+        status.note_touch(TouchPhase::Started, 1, Vec2::ZERO);
+        let problem = refuse_held_touch(&status, 1).expect_err("finger 1 is held");
+        assert_eq!(
+            problem.to_string(),
+            "touch id 1 is already held; give this command another id, such as id=2"
+        );
+        assert_eq!(refuse_held_touch(&status, 2), Ok(()));
     }
 
     #[test]
