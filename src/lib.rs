@@ -67,6 +67,7 @@
 #![warn(missing_docs)]
 
 pub mod checks;
+mod clipboard_check;
 pub mod clipboard_injection;
 pub mod commands;
 pub mod comparison;

@@ -1,0 +1,17 @@
+# Self-checking test of the built-in clipboard check for examples/driver_demo.rs. The demo leaves
+# out Bevy's system_clipboard feature, so this uses the in-game clipboard, never the real one.
+# Run from the crate folder:
+#   cargo run --example driver_demo -- --drive-script scripts/demo_clipboard.drive --seed 42
+# Expected: every check passes, one `input driver read:` line shows clipboard = "Ada", and the
+# process exits with code 0.
+# expected output: clipboard = "Ada"
+wait_until_drawn
+expect clipboard == null
+clipboard_set "Ada"
+wait_until clipboard timeout_seconds=2s
+expect clipboard == "Ada"
+read clipboard
+clipboard_set ""
+expect clipboard == null
+clipboard_restore
+quit

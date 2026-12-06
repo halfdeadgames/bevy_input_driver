@@ -231,7 +231,7 @@ A `touch_drag` reports the finger it used as its result value, `{"id": 1}`, whet
 | `wait_until_drawn` | | `timeout_seconds` (default 60, number or duration), `settle_frames` (default 3) | `wait_until_drawn timeout_seconds=30s` | `{"command":"wait_until_drawn","timeout_seconds":30.0}` |
 | `wait_until` | check (bare word or call), then at most one comparison | `timeout_seconds` (default 10, above 0 and at most 3600, number or duration) | `wait_until GameState == Playing timeout_seconds=5s` | `{"command":"wait_until","check":"GameState","equals":"Playing","timeout_seconds":5.0}` |
 
-`wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_driver_state` registers and the built-in resource and component checks. With no comparison it ends when the check returns any Ok value, including null. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors). Like any failure, it stops the script unless `on_failure continue` is in effect, and `quit` exits with code 1.
+`wait_until` runs the check once per frame until it passes, using the same check and comparison forms as `expect` (section 6). The check can be any registered check, including the `GameState` check `add_driver_state` registers and the built-in resource and component checks. With no comparison it keeps waiting while the check returns null or false, and ends on any other value. The time limit is wall-clock time. An unknown check name fails at once; other errors keep retrying until the timeout. On a timeout it records one failed check result such as `wait_until GameState == "Playing": timed out after 5s; last value "NameEntry"` (or `last error: ...` when the check only gave errors). Like any failure, it stops the script unless `on_failure continue` is in effect, and `quit` exits with code 1.
 
 While any of these waits, `drive/status` shows it under `waiting`, with the time or frames left and, for `wait_until`, the last value or error.
 
@@ -277,6 +277,8 @@ When a `screenshot` command finishes, its result in `drive/status` and `drive/wa
 | --- | --- | --- | --- | --- |
 | `clipboard_set` | `text` | | `clipboard_set "pasted text"` | `{"command":"clipboard_set","text":"pasted text"}` |
 | `clipboard_restore` | | | `clipboard_restore` | `{"command":"clipboard_restore"}` |
+
+To read the clipboard, use the built-in `clipboard` check (section 6).
 
 ### Control
 
@@ -423,9 +425,9 @@ The failing line is shown in its original text form. A JSON Lines script shows t
 
 Every queued command also gets one entry in the `results` list of `drive/status`: `{"id":17,"source":"scripts/menu.drive","line":9,"text":"expect GameState == Playing","outcome":"failed","message":"..."}`. The outcome is `ok`, `failed`, or `skipped`; `message` is null when the outcome is `ok` (except for a `read` whose check returned an error, which is `ok` with the message `error: <problem>`), and `line` is null for `drive/send`. A `read` adds `"value"` with what it read, a `screenshot` adds its path and region, and a `remote` adds the method's reply unless it is `null`. No other command has that key. The list keeps the latest 200 results, oldest first.
 
-### Built-in checks: state, resource, component, exists, and visible
+### Built-in checks: state, resource, component, exists, visible, and clipboard
 
-The driver offers five ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
+The driver offers six ways to read game data without a check system written by the game. They are ordinary checks, so every comparison above works on them.
 
 - A `States` type registered with `app.add_driver_state::<GameState>()` is a check named after the type's short name. It returns the `Debug` text of the current state. The state also shows in the `states` list of `drive/list`, which lists every check, target, state, and named entity the game offers.
 - `resource(type=NAME, path=PATH)` reads a reflected resource. `path` is optional.
@@ -433,6 +435,7 @@ The driver offers five ways to read game data without a check system written by 
 - `exists(name=NAME)` is `true` when one or more entities have exactly that `Name` (case-sensitive), and `false` otherwise. Entities with the `Disabled` component do not count, unlike the `Name` lookup used by `component(entity=...)`, which finds them. A missing or non-string `name`, or any other argument, is a check error.
 - `exists(text=TEXT)` is `true` when a visible UI text matches, by the rules in [Text on screen](#text-on-screen). Give exactly one of `name` and `text`; giving both or neither is a check error naming both.
 - `visible(name=NAME)` is `true` when the one entity with that `Name` (or path) is visible in the hierarchy, as its `InheritedVisibility` says, and `false` when it is hidden or has the `Disabled` component. With the `ui` feature it is also `false` when the entity or any ancestor is a UI node with `Display::None`, as for a click. Visibility is worked out each frame, so script a `wait_until_drawn` first. It fails, rather than returning `false`, when no entity has the name (the message lists the names that exist), when several do, and when the entity has no `InheritedVisibility`.
+- `clipboard` takes no arguments and returns the clipboard's text, or null when the clipboard is empty or holds no text. It fails when the game has no `ClipboardPlugin` or the clipboard can't be read. To test a copy, run `clipboard_set ""` first, so a bare `wait_until clipboard` waits for the copy instead of passing on old text.
 
 | Text | JSON |
 | --- | --- |
@@ -443,6 +446,7 @@ The driver offers five ways to read game data without a check system written by 
 | `expect exists(name="Inventory/Slot 0") == true` | `{"command":"expect","check":"exists","arguments":{"name":"Inventory/Slot 0"},"equals":true}` |
 | `expect exists(text="New Game") == true` | `{"command":"expect","check":"exists","arguments":{"text":"New Game"},"equals":true}` |
 | `expect visible(name=PlayButton) == true` | `{"command":"expect","check":"visible","arguments":{"name":"PlayButton"},"equals":true}` |
+| `expect clipboard == "Ada"` | `{"command":"expect","check":"clipboard","equals":"Ada"}` |
 | `expect last_message contains "Bought"` | `{"command":"expect","check":"last_message","contains":"Bought"}` |
 
 `component` takes the entity as a plain `Name` string, so no `entity_named` object is needed. The type must derive `Reflect` and have `#[reflect(Resource)]` or `#[reflect(Component)]`.

@@ -221,7 +221,7 @@ If the script ends with `quit`, the game may exit before its results are read. W
 
 `drive/list` tells you what the game registered, so you do not have to read its source. It takes no params, or `{"only": "checks"}`, `"targets"`, `"states"`, `"named_entities"`, `"commands"`, or `"methods"` to get one section. Any other key or value is an error that names the allowed ones. The reply holds these keys:
 
-- `checks` and `targets`: one entry per name, sorted, as `{"name","source","takes_arguments","takes","description"}`. `source` is `built_in`, `game`, or `state`. A game check that replaces a built-in shows `game`. `takes_arguments` is true when the system takes an `In` input; rely on it. `takes` is only a hint: the short type name of the `In<T>` input (`Value` for `In<Value>`), or null. Its text may change, and it cuts generic arguments, so `In<Vec<Cell>>` shows `Vec`. The built-in checks and targets (`resource`, `component`, `exists`, `hovered_entities`, and `name`) report `takes` null with `takes_arguments` true where they take arguments; their description lists the arguments. `description` is null unless the game gave one.
+- `checks` and `targets`: one entry per name, sorted, as `{"name","source","takes_arguments","takes","description"}`. `source` is `built_in`, `game`, or `state`. A game check that replaces a built-in shows `game`. `takes_arguments` is true when the system takes an `In` input; rely on it. `takes` is only a hint: the short type name of the `In<T>` input (`Value` for `In<Value>`), or null. Its text may change, and it cuts generic arguments, so `In<Vec<Cell>>` shows `Vec`. The built-in checks and targets (`resource`, `component`, `exists`, `hovered_entities`, `clipboard`, and `name`) report `takes` null with `takes_arguments` true where they take arguments; their description lists the arguments. `description` is null unless the game gave one.
 - `states`: one entry per `add_driver_state` type, as `{"name","current","values"}`. `current` is the `Debug` text of the state (the same text the state check returns), or null while it does not exist. `values` lists the variant names, so a data variant shows as `Level(3)` in `current` but as `Level` in `values`. `values` is null unless the state type has `#[derive(Reflect)]` and is registered in Bevy's type registry.
 - `named_entities`: every entity with a `Name`, disabled ones included, as `{"name","entity","parent","disabled","components","components_omitted"}`, sorted by name. `components` lists the short type names of the entity's components, without `Name`: the game's own components first, then Bevy's (types from a `bevy_` or `bevy::` path), alphabetical within each group, at most 8. Every entry is a real type name. `components_omitted` is how many more there were, 0 when none. A component whose name cannot be found is left out and not counted. It holds at most 500 entries; `named_entities_omitted` counts the rest. `named_entities_omitted` always sits next to `named_entities`, even when you ask for `only` `named_entities`.
 - `commands`: one entry per script command, in table order, as `{"name","fields","example"}`. `fields` lists `{"name","required","positional"}`; a positional field may be written without its name, in order. `example` is one `.drive` line that parses into that command. An agent that never saw the game can learn every command from this section.
@@ -566,6 +566,8 @@ A real mouse resting over a newly shown window sends cursor positions that mix w
 - If the game is killed (Task Manager, a test runner's timeout kill, or an abort), nothing can run. The test text stays on your clipboard.
 - Without `system_clipboard`, Bevy keeps a clipboard inside the game, and your real clipboard is not touched.
 
+To read the clipboard, use the built-in [`clipboard` check](#built-in-check-clipboard).
+
 ## Off-screen start
 
 When a script path is given (`--drive-script` or `InputDriverPlugin::script_path`) and the process arguments do not contain `--drive-on-screen`, the driver places the primary window at (-30000, -30000), far off every monitor, and sets `Window::focused` to false so it does not steal focus. This happens before the operating system window exists, so it never flashes on screen. The window is not minimized, because a minimized window has no surface and screenshots are skipped. Set `InputDriverPlugin::off_screen_for_scripts` to false (default true) to turn this off in code. The setting is also stored in `DriverSettings`.
@@ -679,7 +681,7 @@ Mistakes become failed checks with a clear message, never a panic:
 - `arguments` that do not deserialize into `T` fail with `check <name> has bad arguments: <serde message>`,
 - a system whose parameters cannot be fetched (for example a `Single` that matches no entity, or several) fails with `cannot run check: "<name>": <Bevy's reason>`.
 
-Register checks and targets through the `DriverAppExt` methods `add_check` and `add_target`. Registering a name twice panics at startup with a message naming it, such as `driver check "player_hp" is registered twice` or `driver target "cell" is registered twice`. The one exception is a name that belongs to a built-in check or target (`resource`, `component`, `hovered_entities`, `exists`, and the target `name`): your registration replaces the built-in and logs an info line naming it, in whichever order you add it and the driver plugin.
+Register checks and targets through the `DriverAppExt` methods `add_check` and `add_target`. Registering a name twice panics at startup with a message naming it, such as `driver check "player_hp" is registered twice` or `driver target "cell" is registered twice`. The one exception is a name that belongs to a built-in check or target (`resource`, `component`, `hovered_entities`, `exists`, `clipboard`, and the target `name`): your registration replaces the built-in and logs an info line naming it, in whichever order you add it and the driver plugin.
 
 A check cannot return `Result<T, String>`. That type is itself serializable and would silently become `{"Ok": ...}`, so it is a compile error ("type annotations needed"). Return bevy's `Result<T>`, or convert the error with `.map_err(BevyError::from)`.
 
@@ -761,6 +763,28 @@ The driver registers one check itself, `hovered_entities`. It reads bevy_picking
 - A game that does not run bevy_picking fails with `hovered_entities needs bevy_picking: no HoverMap resource (add DefaultPlugins or PickingPlugin)`.
 - A blocking layer (`Pickable { should_block_lower: true }`) keeps the entities below it out of the list, because the `HoverMap` leaves them out.
 - A check you register yourself under the name `hovered_entities` replaces the built-in one, whether you register it before or after adding the driver plugin.
+
+### Built-in check: clipboard
+
+The `clipboard` check reads the game's `Clipboard` resource, the same one `clipboard_set` writes (see [Clipboard](#clipboard)). Use it to test that the game copies text:
+
+```text
+clipboard_set ""
+click "Name field"
+key_down ControlLeft
+key_tap KeyA
+key_tap KeyC
+key_up ControlLeft
+wait_until clipboard timeout_seconds=2s
+expect clipboard == "Ada"
+```
+
+- It takes no arguments and returns the clipboard's text as a string.
+- It returns null when the clipboard is empty or holds something other than text, such as an image. Empty text counts as null because Bevy's in-game clipboard reads as empty text before anything is copied, while the operating system clipboard reports no text. So a script can't tell an empty copy from no copy.
+- Start a copy test with `clipboard_set ""`. A bare `wait_until clipboard` then waits until the game copies something, instead of passing at once on text left from earlier.
+- It fails when the game has no `ClipboardPlugin`, when the clipboard is locked by another app, or when the read is not ready yet. `wait_until` retries these errors until its timeout.
+- With Bevy's `system_clipboard` feature, it reads your real clipboard. A script that reads it before any `clipboard_set` sees whatever you copied last, which could be a password, and that text then shows in `drive/status`, in the console, and in failure messages.
+- A check you register yourself under the name `clipboard` replaces the built-in one, whether you register it before or after adding the driver plugin.
 
 ### Log notes
 

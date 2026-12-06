@@ -9,6 +9,7 @@ use bevy::{
 
 use crate::{
     checks::DriverChecksPlugin,
+    clipboard_check::DriverClipboardCheckPlugin,
     clipboard_injection::DriverClipboardPlugin,
     executor::DriverExecutorPlugin,
     gamepad_injection::DriverGamepadPlugin,
@@ -287,6 +288,7 @@ impl InputDriverPlugin {
                 DriverStateHandlersPlugin,
                 DriverChecksPlugin,
                 DriverHoverCheckPlugin,
+                DriverClipboardCheckPlugin,
                 DriverTargetsPlugin,
             ));
 

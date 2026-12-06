@@ -236,7 +236,7 @@ impl fmt::Display for ClipboardCommandError {
 impl std::error::Error for ClipboardCommandError {}
 
 /// The clipboard operations the driver needs, so tests can swap in a clipboard that fails.
-trait ClipboardAccess {
+pub(crate) trait ClipboardAccess {
     fn read_text(&mut self) -> ClipboardReadOutcome;
     fn write_text(&mut self, text: &str) -> Result<(), ClipboardError>;
 }
