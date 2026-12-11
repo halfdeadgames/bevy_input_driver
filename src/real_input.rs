@@ -24,7 +24,10 @@ use bevy::{
     log::{info, warn},
     math::IVec2,
     prelude::*,
-    window::{CursorMoved, CursorOptions, FileDragAndDrop, Ime, PrimaryWindow, WindowPosition},
+    window::{
+        CursorMoved, CursorOptions, FileDragAndDrop, Ime, PrimaryWindow, WindowEvent,
+        WindowPosition,
+    },
 };
 
 use crate::{
@@ -157,8 +160,9 @@ fn record_focus_decision(
 // Real keyboard input only arrives while the operating system window has focus, so while the
 // window is unfocused the focus-dependent types keep what winit wrote; the driver cannot tell
 // that apart from real input being absent. Ime and file drag messages do not depend on keyboard
-// focus, so their real messages are always dropped. `WindowEvent` is left alone because
-// `bevy_picking` reads it in `First`; blocking it is a separate change.
+// focus, so their real messages are always dropped. `WindowEvent` also carries non-input events
+// (resize, close request, focus, and so on), so `restore_window_events` filters it with
+// `should_drop_real_window_event` instead of dropping the whole store.
 //
 // A game system that writes these message types after `Last` while blocked loses its messages.
 fn stash_messages<T: Message>(
@@ -176,14 +180,52 @@ fn restore_messages<T: Message>(
     messages: &mut Messages<T>,
     stash: &mut MessageStash<T>,
 ) {
+    restore_messages_keeping(|_| !drop_real, messages, stash);
+}
+
+// Writes the kept real messages after the restored ones, since they were written later.
+fn restore_messages_keeping<T: Message>(
+    keep_real: impl Fn(&T) -> bool,
+    messages: &mut Messages<T>,
+    stash: &mut MessageStash<T>,
+) {
     let Some(stashed) = stash.0.take() else {
         return;
     };
     let mut real = std::mem::replace(messages, stashed);
-    if !drop_real {
-        // The real messages were never read, so writing them again duplicates nothing.
-        messages.write_batch(real.drain());
+    // The real messages were never read, so writing them again duplicates nothing.
+    messages.write_batch(real.drain().filter(|message| keep_real(message)));
+}
+
+// Real input variants are dropped; every other variant is kept, so variants added by new Bevy
+// versions are kept too.
+fn should_drop_real_window_event(event: &WindowEvent, drop_focus_dependent: bool) -> bool {
+    match event {
+        WindowEvent::Ime(_) | WindowEvent::FileDragAndDrop(_) => true,
+        WindowEvent::KeyboardInput(_)
+        | WindowEvent::MouseButtonInput(_)
+        | WindowEvent::MouseWheel(_)
+        | WindowEvent::CursorMoved(_)
+        | WindowEvent::MouseMotion(_)
+        | WindowEvent::TouchInput(_)
+        | WindowEvent::PinchGesture(_)
+        | WindowEvent::RotationGesture(_)
+        | WindowEvent::PanGesture(_)
+        | WindowEvent::DoubleTapGesture(_) => drop_focus_dependent,
+        _ => false,
     }
+}
+
+fn restore_window_events(
+    decision: Res<DropRealFocusDependentMessages>,
+    mut messages: ResMut<Messages<WindowEvent>>,
+    mut stash: ResMut<MessageStash<WindowEvent>>,
+) {
+    restore_messages_keeping(
+        |event| !should_drop_real_window_event(event, decision.0),
+        &mut messages,
+        &mut stash,
+    );
 }
 
 fn restore_focus_dependent_messages<T: Message>(
@@ -450,6 +492,13 @@ fn add_message_stashing(app: &mut App) {
     stash_focus_dependent::<DoubleTapGesture>(app);
     stash_focus_independent::<Ime>(app);
     stash_focus_independent::<FileDragAndDrop>(app);
+    stash_while_blocked::<WindowEvent>(app);
+    app.add_systems(
+        RestoreStashedMessagesSchedule,
+        restore_window_events
+            .in_set(RestoreStashedMessagesSystems)
+            .after(RecordFocusDecisionSystems),
+    );
 }
 
 /// Registers the blocking state, the message stashing, and the pointer pass-through.
@@ -471,6 +520,7 @@ impl Plugin for DriverRealInputPlugin {
             .add_message::<DoubleTapGesture>()
             .add_message::<Ime>()
             .add_message::<FileDragAndDrop>()
+            .add_message::<WindowEvent>()
             .add_message::<GamepadConnectionEvent>()
             .add_message::<RawGamepadEvent>()
             .init_resource::<DropRealFocusDependentMessages>()
@@ -531,6 +581,7 @@ mod tests {
         },
         keyboard::{Key, KeyCode},
     };
+    use bevy::window::WindowResized;
 
     fn app_with_real_input() -> App {
         let mut app = App::new();
@@ -680,6 +731,138 @@ mod tests {
                 .is_none()
         );
         assert_eq!(app.world().resource::<Messages<KeyboardInput>>().len(), 1);
+    }
+
+    // Counts of `WindowEvent` kinds as an `Update` system sees them, one entry per frame.
+    #[derive(Resource, Default)]
+    struct SeenWindowEvents {
+        keyboard: Vec<usize>,
+        resized: Vec<usize>,
+    }
+
+    fn record_window_events(
+        window_events: Res<Messages<WindowEvent>>,
+        mut seen: ResMut<SeenWindowEvents>,
+    ) {
+        let count = |wanted: fn(&WindowEvent) -> bool| {
+            window_events
+                .get_cursor()
+                .read(&window_events)
+                .filter(|event| wanted(event))
+                .count()
+        };
+        seen.keyboard.push(count(|event| {
+            matches!(event, WindowEvent::KeyboardInput(_))
+        }));
+        seen.resized.push(count(|event| {
+            matches!(event, WindowEvent::WindowResized(_))
+        }));
+    }
+
+    fn real_keyboard_window_event() -> WindowEvent {
+        WindowEvent::KeyboardInput(keyboard_message())
+    }
+
+    fn real_resize_window_event() -> WindowEvent {
+        WindowEvent::WindowResized(WindowResized {
+            window: Entity::PLACEHOLDER,
+            width: 10.0,
+            height: 10.0,
+        })
+    }
+
+    fn inject_window_event_once(
+        mut window_events: MessageWriter<WindowEvent>,
+        mut done: Local<bool>,
+    ) {
+        if !*done {
+            *done = true;
+            window_events.write(real_keyboard_window_event());
+        }
+    }
+
+    fn window_event_app(blocked: bool) -> App {
+        let mut app = app_with_real_input();
+        app.init_resource::<SeenWindowEvents>()
+            .add_systems(Update, record_window_events);
+        app.world_mut()
+            .resource_mut::<RealInputBlocking>()
+            .set_blocked(blocked);
+        app
+    }
+
+    #[test]
+    fn blocked_real_window_input_is_dropped_but_other_window_events_survive() {
+        let mut app = window_event_app(true);
+        app.update();
+        app.world_mut().write_message(real_keyboard_window_event());
+        app.world_mut().write_message(real_resize_window_event());
+        app.update();
+        let seen = app.world().resource::<SeenWindowEvents>();
+        assert_eq!(seen.keyboard, vec![0, 0]);
+        assert_eq!(seen.resized, vec![0, 1]);
+    }
+
+    #[test]
+    fn injected_window_events_survive_into_the_next_frame_while_blocked() {
+        let mut app = window_event_app(true);
+        app.add_systems(
+            First,
+            inject_window_event_once.after(bevy::ecs::message::MessageUpdateSystems),
+        );
+        app.update();
+        app.update();
+        let seen = app.world().resource::<SeenWindowEvents>();
+        assert_eq!(seen.keyboard, vec![1, 1]);
+    }
+
+    #[test]
+    fn real_window_input_is_untouched_while_not_blocked() {
+        let mut app = window_event_app(false);
+        app.world_mut().write_message(real_keyboard_window_event());
+        app.world_mut().write_message(real_resize_window_event());
+        app.update();
+        let seen = app.world().resource::<SeenWindowEvents>();
+        assert_eq!(seen.keyboard, vec![1]);
+        assert_eq!(seen.resized, vec![1]);
+    }
+
+    #[test]
+    fn unfocused_restore_keeps_real_window_input() {
+        let mut messages = Messages::<WindowEvent>::default();
+        messages.write(real_keyboard_window_event());
+        messages.write(real_resize_window_event());
+        let mut stash = MessageStash(Some(Messages::<WindowEvent>::default()));
+        restore_messages_keeping(
+            |event| !should_drop_real_window_event(event, false),
+            &mut messages,
+            &mut stash,
+        );
+        assert_eq!(messages.len(), 2);
+    }
+
+    #[test]
+    fn window_event_classification_follows_the_decided_rules() {
+        let ime = WindowEvent::Ime(Ime::Disabled {
+            window: Entity::PLACEHOLDER,
+        });
+        let file_drop = WindowEvent::FileDragAndDrop(FileDragAndDrop::HoveredFileCanceled {
+            window: Entity::PLACEHOLDER,
+        });
+        for drop_focus_dependent in [true, false] {
+            assert!(should_drop_real_window_event(&ime, drop_focus_dependent));
+            assert!(should_drop_real_window_event(
+                &file_drop,
+                drop_focus_dependent
+            ));
+            assert!(!should_drop_real_window_event(
+                &real_resize_window_event(),
+                drop_focus_dependent
+            ));
+        }
+        let keyboard = real_keyboard_window_event();
+        assert!(should_drop_real_window_event(&keyboard, true));
+        assert!(!should_drop_real_window_event(&keyboard, false));
     }
 
     #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
