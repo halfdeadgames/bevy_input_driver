@@ -145,7 +145,7 @@ fn record_focus_decision(
 
 // `Messages` cannot drop single messages, so real input is separated from injected input by
 // where it is written. Real messages (winit) are written between frames, injected ones in
-// `PreUpdate`. While input is blocked, `stash_messages` runs right after `Last` and moves each
+// `First`, after the buffer swap. While input is blocked, `stash_messages` runs right after `Last` and moves each
 // typed message store aside, so winit writes the real messages into an empty store. Before the
 // next frame's `First` (and so before the buffer swap), the `RestoreStashedMessagesSchedule`
 // calls `restore_messages`, which puts the stored messages back and drops what winit wrote. Injected messages therefore keep Bevy's normal two-frame life, and a
@@ -158,7 +158,7 @@ fn record_focus_decision(
 // window is unfocused the focus-dependent types keep what winit wrote; the driver cannot tell
 // that apart from real input being absent. Ime and file drag messages do not depend on keyboard
 // focus, so their real messages are always dropped. `WindowEvent` is left alone because
-// `bevy_picking` reads last frame's injected ones in `First`.
+// `bevy_picking` reads it in `First`; blocking it is a separate change.
 //
 // A game system that writes these message types after `Last` while blocked loses its messages.
 fn stash_messages<T: Message>(
@@ -617,7 +617,10 @@ mod tests {
     fn blocked_app_with_injection() -> App {
         let mut app = app_with_real_input();
         app.init_resource::<SeenLengths>()
-            .add_systems(PreUpdate, inject_once)
+            .add_systems(
+                First,
+                inject_once.after(bevy::ecs::message::MessageUpdateSystems),
+            )
             .add_systems(Update, record_lengths);
         app.world_mut()
             .resource_mut::<RealInputBlocking>()

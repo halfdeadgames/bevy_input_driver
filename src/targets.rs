@@ -2374,7 +2374,7 @@ mod tests {
         let generation = world.resource::<DriverQueue>().generation();
         queue_target_resolution(&mut world.commands(), command, generation);
         world.flush();
-        assert_eq!(world.resource::<DriverQueue>().step_count(), 2 + 7);
+        assert_eq!(world.resource::<DriverQueue>().step_count(), 2 + 6);
     }
 
     fn name_app() -> App {

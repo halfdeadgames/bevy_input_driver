@@ -393,13 +393,6 @@ fn then_end_frame(step: DriverStep) -> Vec<DriverStep> {
     vec![step, DriverStep::EndFrame]
 }
 
-// `bevy_picking` reads `WindowEvent`s in `First` of the frame after they are written, so its
-// result appears one frame later than the input. One more barrier lets the next command see it.
-fn with_picking_barrier(mut steps: Vec<DriverStep>) -> Vec<DriverStep> {
-    steps.push(DriverStep::EndFrame);
-    steps
-}
-
 // Connecting must end the frame because `Gamepad` is inserted through commands, so a button
 // written in the same frame would be ignored. The others end it like key presses do.
 fn gamepad_steps(slot: GamepadSlot, action: GamepadAction) -> Vec<DriverStep> {
@@ -437,7 +430,7 @@ fn mouse_drag_steps(from: Vec2, to: Vec2, button: MouseButton, frames: u32) -> V
         steps.extend(then_end_frame(DriverStep::MouseMove { position }));
     }
     steps.extend(then_end_frame(DriverStep::MouseUp { button }));
-    with_picking_barrier(steps)
+    steps
 }
 
 fn touch_drag_steps(from: Vec2, to: Vec2, id: Option<u64>, frames: u32) -> Vec<DriverStep> {
@@ -452,7 +445,7 @@ fn touch_drag_steps(from: Vec2, to: Vec2, id: Option<u64>, frames: u32) -> Vec<D
         steps.extend(then_end_frame(touch(TouchPhase::Moved, position)));
     }
     steps.extend(then_end_frame(touch(TouchPhase::Ended, to)));
-    with_picking_barrier(steps)
+    steps
 }
 
 fn key_tap_steps(key: KeyCode, text: Option<&str>, hold_frames: u32) -> Vec<DriverStep> {
@@ -481,7 +474,7 @@ fn click_steps(button: MouseButton, position: Option<Vec2>) -> Vec<DriverStep> {
     }
     steps.extend(then_end_frame(DriverStep::MouseDown { button }));
     steps.extend(then_end_frame(DriverStep::MouseUp { button }));
-    with_picking_barrier(steps)
+    steps
 }
 
 fn pixel_position(x: Option<f32>, y: Option<f32>) -> Option<Vec2> {
@@ -556,24 +549,22 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
         } => drag_ends(from, to.as_ref(), *by).map_or_else(Vec::new, |(from, to)| {
             mouse_drag_steps(from, to, *button, *frames)
         }),
-        DriverCommand::Scroll { x, y, unit } => {
-            with_picking_barrier(then_end_frame(DriverStep::Scroll {
-                unit: match unit {
-                    ScrollUnit::Line => MouseScrollUnit::Line,
-                    ScrollUnit::Pixel => MouseScrollUnit::Pixel,
-                },
-                x: *x,
-                y: *y,
-            }))
-        }
+        DriverCommand::Scroll { x, y, unit } => then_end_frame(DriverStep::Scroll {
+            unit: match unit {
+                ScrollUnit::Line => MouseScrollUnit::Line,
+                ScrollUnit::Pixel => MouseScrollUnit::Pixel,
+            },
+            x: *x,
+            y: *y,
+        }),
         DriverCommand::Touch {
             phase, x, y, id, ..
         } => pixel_position(*x, *y).map_or_else(Vec::new, |position| {
-            with_picking_barrier(then_end_frame(DriverStep::Touch {
+            then_end_frame(DriverStep::Touch {
                 phase: bevy_touch_phase(*phase),
                 position,
                 id: *id,
-            }))
+            })
         }),
         DriverCommand::TouchDrag {
             from,
@@ -1680,7 +1671,7 @@ mod tests {
                 position: Vec2::new(5.0, 6.0)
             })
         );
-        assert_eq!(steps.len(), 7);
+        assert_eq!(steps.len(), 6);
     }
 
     #[test]
@@ -2302,7 +2293,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_commands_end_with_two_barriers() {
+    fn pointer_commands_end_with_one_barrier() {
         for text in [
             r#"{"command":"click"}"#,
             r#"{"command":"scroll","y":1}"#,
@@ -2310,7 +2301,8 @@ mod tests {
         ] {
             let steps = expand(text);
             let tail = &steps[steps.len() - 2..];
-            assert_eq!(tail, [DriverStep::EndFrame, DriverStep::EndFrame], "{text}");
+            assert_eq!(tail[1], DriverStep::EndFrame, "{text}");
+            assert_ne!(tail[0], DriverStep::EndFrame, "{text}");
         }
     }
 

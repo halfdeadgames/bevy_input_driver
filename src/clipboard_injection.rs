@@ -505,7 +505,7 @@ fn restore_on_exit(world: &mut World) {
     }
 }
 
-// `quit` writes `AppExit` from a command queued in `PreUpdate`, and no driver system writes it in
+// `quit` writes `AppExit` from a command queued in `First`, and no driver system writes it in
 // `Last`, so this system sees every driver exit without an ordering constraint.
 fn restore_clipboard_when_exiting(mut exits: MessageReader<AppExit>, mut commands: Commands) {
     if exits.read().next().is_some() {

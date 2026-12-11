@@ -3,9 +3,14 @@
 use std::time::Instant;
 
 use bevy::{
-    ecs::system::{NonSendMarker, SystemParam},
-    input::{ButtonState, InputSystems, touch::TouchPhase},
+    ecs::{
+        message::MessageUpdateSystems,
+        system::{NonSendMarker, SystemParam},
+    },
+    input::{ButtonState, touch::TouchPhase},
+    picking::PickingSystems,
     prelude::*,
+    time::TimeSystems,
     window::PrimaryWindow,
 };
 use bevy_winit::WINIT_WINDOWS;
@@ -47,11 +52,16 @@ impl Plugin for DriverExecutorPlugin {
             .init_resource::<DriverStatus>()
             .init_resource::<RunReport>()
             .add_systems(Startup, set_progress_path)
+            // `First`, after the message buffers swap and before picking reads `WindowEvent`s, so
+            // picking, `bevy_input`, and the UI see driven input in the frame it is written, as
+            // they do for a real device.
             .add_systems(
-                PreUpdate,
+                First,
                 (refresh_window_status, execute_driver_steps)
                     .chain()
-                    .before(InputSystems),
+                    .after(TimeSystems)
+                    .after(MessageUpdateSystems)
+                    .before(PickingSystems::Input),
             )
             .add_systems(Last, report_game_exit_before_script_end);
     }
@@ -171,7 +181,8 @@ pub struct DriverInjectors<'w, 's> {
     gamepad: GamepadInjector<'w, 's>,
 }
 
-/// Runs steps until a barrier or wait, so injected input is read by `InputSystems` this frame.
+/// Runs steps until a barrier or wait. It runs in `First`, so injected input is read by picking
+/// in `First` and by `InputSystems` in `PreUpdate` this frame.
 pub fn execute_driver_steps(
     mut queue: ResMut<DriverQueue>,
     mut status: ResMut<DriverStatus>,
@@ -781,6 +792,11 @@ mod tests {
     use bevy::{
         ecs::message::Messages,
         input::InputPlugin,
+        picking::{
+            PickingPlugin,
+            input::PointerInputPlugin,
+            pointer::{PointerAction, PointerId, PointerInput},
+        },
         window::{FileDragAndDrop, Ime, WindowEvent, WindowFocused},
     };
 
@@ -850,6 +866,69 @@ mod tests {
         );
         let component = app.world().get::<Window>(window).expect("window exists");
         assert!(!component.focused);
+    }
+
+    /// Every `PointerInput` that picking wrote in `First`, with whether the pointer's entity
+    /// existed at that moment.
+    #[derive(Resource, Default)]
+    struct PickedInputs(Vec<(PointerInput, bool)>);
+
+    fn record_picked_inputs(
+        mut inputs: MessageReader<PointerInput>,
+        pointers: Query<&PointerId>,
+        mut recorded: ResMut<PickedInputs>,
+    ) {
+        for input in inputs.read() {
+            let pointer_exists = pointers.iter().any(|pointer| *pointer == input.pointer_id);
+            recorded.0.push((input.clone(), pointer_exists));
+        }
+    }
+
+    // The real picking plugins, so the test fails if the executor runs after picking reads.
+    fn picking_app() -> App {
+        let (mut app, _window) = window_app(Window::default());
+        app.add_plugins((PickingPlugin, PointerInputPlugin))
+            .init_resource::<PickedInputs>()
+            .add_systems(
+                First,
+                record_picked_inputs.in_set(PickingSystems::PostInput),
+            );
+        app
+    }
+
+    #[test]
+    fn picking_sees_a_driven_cursor_move_in_the_same_update() {
+        let mut app = picking_app();
+        run_command(&mut app, r#"{"command":"mouse_move","x":10,"y":20}"#);
+
+        let recorded = &app.world().resource::<PickedInputs>().0;
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        let (input, _) = &recorded[0];
+        assert_eq!(input.pointer_id, PointerId::Mouse);
+        assert_eq!(input.location.position, Vec2::new(10.0, 20.0));
+    }
+
+    #[test]
+    fn picking_releases_a_driven_touch_while_its_pointer_still_exists() {
+        let mut app = picking_app();
+        run_command(
+            &mut app,
+            r#"{"command":"touch","phase":"started","x":3,"y":4,"id":5}"#,
+        );
+        run_command(
+            &mut app,
+            r#"{"command":"touch","phase":"ended","x":3,"y":4,"id":5}"#,
+        );
+
+        let recorded = &app.world().resource::<PickedInputs>().0;
+        let release = recorded.iter().find(|(input, _)| {
+            input.pointer_id == PointerId::Touch(5)
+                && matches!(input.action, PointerAction::Release(_))
+        });
+        assert!(
+            release.is_some_and(|(_, pointer_exists)| *pointer_exists),
+            "{recorded:?}"
+        );
     }
 
     #[test]
