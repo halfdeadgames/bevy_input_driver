@@ -5,7 +5,8 @@ linker = "rust-lld.exe"
 # reused by all projects. The path is relative to the folder that holds .cargo,
 # so it is a .target folder next to this project's folder. A git worktree kept
 # somewhere else gets its own .target folder instead. Only one build can run in
-# it at a time (cargo waits on its lock). Trim it by hand from any project that
-# uses it: cargo sweep --time 14 (add --dry-run first to see what goes).
+# it at a time (cargo waits on its lock). Trim it with
+# py -3.15 -I C:/Users/halfdeadgamrs/.claude/scripts/trim-build-folder.py --days 3
+# (add --dry-run first to see what goes). cargo-sweep can't read this layout.
 [build]
 target-dir = "../.target/bevy-0.20"
