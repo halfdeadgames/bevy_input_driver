@@ -7,7 +7,7 @@ use std::{
 
 use bevy::{
     prelude::*,
-    time::{Time, TimeUpdateStrategy, Virtual},
+    time::{Fixed, Time, TimeUpdateStrategy, Virtual},
 };
 
 use crate::status::{DriverStatus, FailedOperation, note_operation_failure_in_world};
@@ -27,6 +27,20 @@ struct SavedGameTime {
     maximum_delta: Option<Duration>,
     relative_speed: Option<f32>,
     paused_before_stepping: Option<bool>,
+    fixed_leftover: FixedLeftover,
+}
+
+/// Whether the leftover time of `Time<Fixed>` is thrown away at an upcoming fixed loop, after a
+/// `time_fixed_step` switched from real time to stepped frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum FixedLeftover {
+    /// Nothing to throw away.
+    #[default]
+    Keep,
+    /// The step was just set; this frame's delta may still be real time.
+    DiscardRequested,
+    /// This frame's delta is the step: throw the leftover away before the fixed loop adds it.
+    DiscardDue,
 }
 
 fn saved_game_time(world: &mut World) -> Mut<'_, SavedGameTime> {
@@ -43,7 +57,9 @@ pub enum TimeControlAction {
     Resume,
     /// Set the relative speed of `Time<Virtual>`.
     SetSpeed(f32),
-    /// Make every frame advance real time by exactly this many milliseconds.
+    /// Make every frame advance real time by exactly this many milliseconds, and throw away the
+    /// time `Time<Fixed>` has gathered toward its next tick, so `FixedUpdate` ticks land on the same
+    /// frames in every run. The game's fixed timestep stays as it is.
     FixedStep {
         /// Milliseconds per frame.
         milliseconds: f64,
@@ -153,17 +169,52 @@ fn set_fixed_step(world: &mut World, milliseconds: f64) -> Result<(), TimeContro
     }
     let step = Duration::try_from_secs_f64(milliseconds / 1000.0)
         .map_err(TimeControlError::InvalidFixedStep)?;
-    *update_strategy(world)? = TimeUpdateStrategy::ManualDuration(step);
+    let was_stepping = {
+        let mut strategy = update_strategy(world)?;
+        let was_stepping = matches!(*strategy, TimeUpdateStrategy::ManualDuration(_));
+        *strategy = TimeUpdateStrategy::ManualDuration(step);
+        was_stepping
+    };
     let game_maximum_delta = virtual_time(world)?.max_delta();
-    saved_game_time(world)
-        .maximum_delta
-        .get_or_insert(game_maximum_delta);
+    let mut saved = saved_game_time(world);
+    saved.maximum_delta.get_or_insert(game_maximum_delta);
+    // A step that replaces another step keeps the leftover: it already came from stepped frames,
+    // so it is the same in every run, and dropping it would shift the ticks of scripts that change
+    // the step mid-run.
+    if !was_stepping {
+        saved.fixed_leftover = FixedLeftover::DiscardRequested;
+    }
     // Otherwise `Time<Virtual>` clamps the step and the game advances less than asked.
     let mut virtual_time = virtual_time(world)?;
     if step > virtual_time.max_delta() {
         virtual_time.set_max_delta(step);
     }
     Ok(())
+}
+
+/// Throws away the time `Time<Fixed>` has gathered toward its next `FixedUpdate` tick once the
+/// frames are stepped, so the ticks that follow a fixed step fall on the same frames in every run.
+/// Without this, the leftover comes from the real-time frames before the step (font loading,
+/// window setup), which differ from run to run. The game's own fixed timestep is left as it is.
+///
+/// It runs just before the fixed loop adds the frame's time. The frame on which the step command
+/// is applied still has a real-time delta, which the fixed loop adds right after any discard, so
+/// the discard waits for the next pass, whose delta is the step itself.
+fn discard_fixed_leftover_when_stepped(
+    mut saved: ResMut<SavedGameTime>,
+    fixed_time: Option<ResMut<Time<Fixed>>>,
+) {
+    match saved.fixed_leftover {
+        FixedLeftover::Keep => {}
+        FixedLeftover::DiscardRequested => saved.fixed_leftover = FixedLeftover::DiscardDue,
+        FixedLeftover::DiscardDue => {
+            saved.fixed_leftover = FixedLeftover::Keep;
+            if let Some(mut fixed_time) = fixed_time {
+                let leftover = fixed_time.overstep();
+                fixed_time.discard_overstep(leftover);
+            }
+        }
+    }
 }
 
 fn give_back_game_time(world: &mut World) -> Result<(), TimeControlError> {
@@ -196,12 +247,18 @@ pub fn queue_time_action(commands: &mut Commands, action: TimeControlAction) {
     });
 }
 
-/// Registers the system that reports the game clock in the status.
+/// Registers the system that reports the game clock in the status, and the one that makes fixed
+/// ticks repeat from run to run after a fixed step.
 pub struct DriverTimeControlPlugin;
 
 impl Plugin for DriverTimeControlPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SavedGameTime>()
+            .add_systems(
+                RunFixedMainLoop,
+                discard_fixed_leftover_when_stepped
+                    .in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
+            )
             .add_systems(Last, report_time_state);
     }
 }
@@ -222,6 +279,8 @@ fn report_time_state(
 
 #[cfg(test)]
 mod tests {
+    use bevy::{ecs::system::RunSystemOnce, platform::time::Instant, time::TimeSystems};
+
     use super::*;
 
     fn world_with_time() -> World {
@@ -245,6 +304,125 @@ mod tests {
             world.resource::<TimeUpdateStrategy>(),
             TimeUpdateStrategy::ManualDuration(step) if *step == Duration::from_millis(20)
         ));
+    }
+
+    fn fixed_leftover(world: &mut World) -> FixedLeftover {
+        saved_game_time(world).fixed_leftover
+    }
+
+    #[test]
+    fn a_step_from_real_time_requests_one_discard_and_a_repeated_step_does_not() {
+        let mut world = world_with_time();
+        let fixed_step = TimeControlAction::FixedStep { milliseconds: 20.0 };
+        apply_time_action(&mut world, fixed_step).expect("fixed step");
+        assert_eq!(fixed_leftover(&mut world), FixedLeftover::DiscardRequested);
+        saved_game_time(&mut world).fixed_leftover = FixedLeftover::Keep;
+        let other_step = TimeControlAction::FixedStep { milliseconds: 10.0 };
+        apply_time_action(&mut world, other_step).expect("second fixed step");
+        assert_eq!(fixed_leftover(&mut world), FixedLeftover::Keep);
+    }
+
+    #[test]
+    fn a_refused_step_requests_no_discard() {
+        let mut world = world_with_time();
+        let too_long = TimeControlAction::FixedStep {
+            milliseconds: MAXIMUM_FIXED_STEP_MILLISECONDS * 2.0,
+        };
+        apply_time_action(&mut world, too_long).expect_err("too long");
+        assert_eq!(fixed_leftover(&mut world), FixedLeftover::Keep);
+    }
+
+    #[test]
+    fn the_discard_waits_one_fixed_loop_and_needs_no_fixed_time() {
+        let mut world = world_with_time();
+        world.init_resource::<SavedGameTime>();
+        saved_game_time(&mut world).fixed_leftover = FixedLeftover::DiscardRequested;
+        world
+            .run_system_once(discard_fixed_leftover_when_stepped)
+            .expect("first pass");
+        assert_eq!(fixed_leftover(&mut world), FixedLeftover::DiscardDue);
+        world
+            .run_system_once(discard_fixed_leftover_when_stepped)
+            .expect("second pass");
+        assert_eq!(fixed_leftover(&mut world), FixedLeftover::Keep);
+    }
+
+    #[test]
+    fn the_due_discard_empties_the_leftover_and_keeps_the_fixed_timestep() {
+        let mut world = world_with_time();
+        let mut fixed_time = Time::<Fixed>::from_hz(64.0);
+        fixed_time.accumulate_overstep(Duration::from_millis(7));
+        world.insert_resource(fixed_time);
+        world.init_resource::<SavedGameTime>();
+        saved_game_time(&mut world).fixed_leftover = FixedLeftover::DiscardDue;
+        world
+            .run_system_once(discard_fixed_leftover_when_stepped)
+            .expect("discard");
+        let fixed_time = world.resource::<Time<Fixed>>();
+        assert_eq!(fixed_time.overstep(), Duration::ZERO);
+        assert_eq!(
+            fixed_time.timestep(),
+            Time::<Fixed>::from_hz(64.0).timestep()
+        );
+    }
+
+    #[derive(Resource, Default)]
+    struct FixedTicks(u32);
+
+    #[derive(Resource, Default)]
+    struct StepThisFrame(bool);
+
+    fn count_fixed_tick(mut ticks: ResMut<FixedTicks>) {
+        ticks.0 += 1;
+    }
+
+    /// Applies the step in `First` after the clocks update, where the driver applies it.
+    fn apply_step_when_asked(world: &mut World) {
+        if std::mem::take(&mut world.resource_mut::<StepThisFrame>().0) {
+            let fixed_step = TimeControlAction::FixedStep { milliseconds: 20.0 };
+            apply_time_action(world, fixed_step).expect("fixed step");
+        }
+    }
+
+    /// The number of `FixedUpdate` ticks in each of 16 stepped frames, after `real_milliseconds`
+    /// of real time ran on the frame that applied a 20 ms step (64 Hz fixed timestep).
+    fn ticks_per_stepped_frame(real_milliseconds: u64) -> Vec<u32> {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, DriverTimeControlPlugin))
+            .init_resource::<DriverStatus>()
+            .init_resource::<FixedTicks>()
+            .init_resource::<StepThisFrame>()
+            .add_systems(FixedUpdate, count_fixed_tick)
+            .add_systems(First, apply_step_when_asked.after(TimeSystems));
+        let start = Instant::now();
+        app.insert_resource(TimeUpdateStrategy::ManualInstant(start));
+        app.update();
+        app.insert_resource(TimeUpdateStrategy::ManualInstant(
+            start + Duration::from_millis(real_milliseconds),
+        ));
+        app.world_mut().resource_mut::<StepThisFrame>().0 = true;
+        app.update();
+        (0..16)
+            .map(|_| {
+                let before = app.world().resource::<FixedTicks>().0;
+                app.update();
+                app.world().resource::<FixedTicks>().0 - before
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fixed_ticks_after_a_step_do_not_depend_on_the_real_time_before_it() {
+        let reference = ticks_per_stepped_frame(9);
+        for real_milliseconds in [3, 23, 140] {
+            assert_eq!(
+                ticks_per_stepped_frame(real_milliseconds),
+                reference,
+                "after {real_milliseconds} ms of real time"
+            );
+        }
+        // 16 frames of 20 ms hold 320 ms, which is 20 ticks of 15.625 ms.
+        assert_eq!(reference.iter().sum::<u32>(), 20);
     }
 
     #[test]
