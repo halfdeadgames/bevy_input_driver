@@ -257,6 +257,12 @@ pub enum DriverStep {
     /// Turn the command's targets into pixels, then queue the command's normal steps in front of
     /// everything else. The executor stops for the frame so nothing runs before that happens.
     ResolveTargets(DriverCommand),
+    /// Marks the start of one step of a `same_frame` group. A failure in the steps that follow is
+    /// reported with this number, and drops the rest of the group.
+    GroupStep {
+        /// One-based position of the step in the group.
+        number: usize,
+    },
     /// Stop executing until the next frame so game systems see the steps so far.
     EndFrame,
     /// Skip this many frames.
@@ -507,7 +513,10 @@ fn drag_ends(
 pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
     // A drag built in Rust skips parsing, so a missing or doubled end point becomes a failing
     // step, as a hand-built `Expect` with a bad comparison does, instead of expanding to nothing.
-    if let Some(problem) = command.drag_end_problem() {
+    if let Some(problem) = command
+        .drag_end_problem()
+        .or_else(|| command.same_frame_problem())
+    {
         return vec![DriverStep::Check {
             check: command.name().to_owned(),
             arguments: Value::Null,
@@ -575,6 +584,7 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
         } => drag_ends(from, to.as_ref(), *by).map_or_else(Vec::new, |(from, to)| {
             touch_drag_steps(from, to, *id, *frames)
         }),
+        DriverCommand::SameFrame { steps } => same_frame_steps(steps),
         DriverCommand::Pinch { delta } => then_end_frame(DriverStep::Pinch { delta: *delta }),
         DriverCommand::Rotate { delta } => then_end_frame(DriverStep::Rotate { delta: *delta }),
         DriverCommand::Pan { x, y } => then_end_frame(DriverStep::Pan {
@@ -748,6 +758,22 @@ pub fn expand_command(command: &DriverCommand) -> Vec<DriverStep> {
             DriverStep::EndFrame,
         ],
     }
+}
+
+// Every nested step is single-frame input that expands to one input step and an end of frame, so
+// dropping the nested ends and adding one at the last puts all of them in the same frame.
+fn same_frame_steps(steps: &[DriverCommand]) -> Vec<DriverStep> {
+    let mut expanded = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        expanded.push(DriverStep::GroupStep { number: index + 1 });
+        expanded.extend(
+            expand_command(step)
+                .into_iter()
+                .filter(|nested| !matches!(nested, DriverStep::EndFrame)),
+        );
+    }
+    expanded.push(DriverStep::EndFrame);
+    expanded
 }
 
 fn time_steps(action: TimeControlAction) -> Vec<DriverStep> {
@@ -1672,6 +1698,66 @@ mod tests {
             })
         );
         assert_eq!(steps.len(), 6);
+    }
+
+    #[test]
+    fn a_same_frame_group_sends_every_input_before_one_end_of_frame() {
+        let steps = expand(
+            r#"{"command":"same_frame","steps":[
+                {"command":"mouse_move","x":400,"y":300},
+                {"command":"mouse_up"},
+                {"command":"key_down","key":"Space"}]}"#,
+        );
+        assert_eq!(
+            steps,
+            vec![
+                DriverStep::GroupStep { number: 1 },
+                DriverStep::MouseMove {
+                    position: Vec2::new(400.0, 300.0)
+                },
+                DriverStep::GroupStep { number: 2 },
+                DriverStep::MouseUp {
+                    button: MouseButton::Left
+                },
+                DriverStep::GroupStep { number: 3 },
+                DriverStep::KeyDown {
+                    key: KeyCode::Space,
+                    text: None
+                },
+                DriverStep::EndFrame,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_same_frame_group_with_a_target_resolves_before_any_step_runs() {
+        let steps = expand(
+            r#"{"command":"same_frame","steps":[
+                {"command":"mouse_move","at":{"target":"cell","column":1}},
+                {"command":"mouse_up"}]}"#,
+        );
+        assert!(
+            matches!(steps.as_slice(), [DriverStep::ResolveTargets(_)]),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_hand_built_same_frame_group_with_a_wait_expands_to_a_failing_step() {
+        let command = DriverCommand::SameFrame {
+            steps: vec![DriverCommand::WaitFrames { frames: 2 }],
+        };
+        let steps = expand_command(&command);
+        assert!(
+            matches!(
+                steps.as_slice(),
+                [DriverStep::Check {
+                    comparison: Err(_),
+                    ..
+                }]
+            ),
+            "{steps:?}"
+        );
     }
 
     #[test]

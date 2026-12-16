@@ -375,14 +375,33 @@ fn resolve_in_world(world: &mut World, command: DriverCommand, generation: u64) 
         return;
     }
     let name = command.name();
-    match resolve_command(world, command) {
+    let resolved = match command {
+        // Each step resolves on its own so a failure can name the step. Nothing is sent unless
+        // every step resolves.
+        DriverCommand::SameFrame { steps } => resolve_group_steps(world, steps),
+        other => resolve_command(world, other).map_err(|problem| format!("{name}: {problem}")),
+    };
+    match resolved {
         Ok(resolved) => world
             .resource_mut::<DriverQueue>()
             .push_steps_to_front(expand_command(&resolved)),
-        Err(problem) => world
+        Err(message) => world
             .resource_mut::<DriverStatus>()
-            .note_target_failure(truncate_message(&format!("{name}: {problem}"))),
+            .note_target_failure(truncate_message(&message)),
     }
+}
+
+fn resolve_group_steps(
+    world: &mut World,
+    steps: Vec<DriverCommand>,
+) -> Result<DriverCommand, String> {
+    let mut resolved = Vec::with_capacity(steps.len());
+    for (index, step) in steps.into_iter().enumerate() {
+        let step = resolve_command(world, step)
+            .map_err(|problem| format!("same_frame step {}: {problem}", index + 1))?;
+        resolved.push(step);
+    }
+    Ok(DriverCommand::SameFrame { steps: resolved })
 }
 
 /// Queues a world command that resolves the command's targets and puts its steps at the front of
@@ -2375,6 +2394,38 @@ mod tests {
         queue_target_resolution(&mut world.commands(), command, generation);
         world.flush();
         assert_eq!(world.resource::<DriverQueue>().step_count(), 2 + 6);
+    }
+
+    #[test]
+    fn a_same_frame_group_with_an_unresolvable_target_names_the_step_and_queues_nothing() {
+        let mut world = World::new();
+        world.init_resource::<DriverStatus>();
+        world.init_resource::<DriverQueue>();
+        register_driver_target_in_world(&mut world, "cell".to_owned(), cell_position);
+        let command = parse_command_text(
+            r#"{"command":"same_frame","steps":[
+                {"command":"mouse_move","at":{"target":"cell","column":3,"row":5}},
+                {"command":"mouse_move","at":{"target":"ghost"}},
+                {"command":"mouse_up"}]}"#,
+        )
+        .expect("command should parse");
+
+        let generation = world.resource::<DriverQueue>().generation();
+        queue_target_resolution(&mut world.commands(), command, generation);
+        world.flush();
+
+        assert_eq!(world.resource::<DriverQueue>().step_count(), 0);
+        let status = world.resource::<DriverStatus>();
+        assert_eq!(status.targets_failed, 1);
+        assert!(
+            status
+                .errors
+                .iter()
+                .all(|error| error.starts_with("same_frame step 2:")),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(status.errors.len(), 1);
     }
 
     fn name_app() -> App {

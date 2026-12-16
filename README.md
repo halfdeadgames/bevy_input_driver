@@ -55,6 +55,7 @@ One JSON object per command, tagged by `command`. Positions are logical pixels i
 | `scroll` | `{"command":"scroll","y":-3,"unit":"line"}` (`line` or `pixel`) |
 | `touch` | `{"command":"touch","phase":"started","x":50,"y":60,"id":0}` (`started`, `moved`, `ended`, `canceled`; starting a finger that is already held fails) |
 | `touch_drag` | `{"command":"touch_drag","from":[0,0],"to":[100,100],"id":0,"frames":10}` (takes `by` instead of `to`, like `drag`; without `id` it uses finger 0, or the lowest free finger if 0 is already held as the drag starts running; the result value is `{"id": N}`, the finger used) |
+| `same_frame` | `{"command":"same_frame","steps":[{"command":"mouse_move","x":400,"y":300},{"command":"mouse_up"}]}` (sends its steps in one frame, so the game sees a move and a release in the same update; only `mouse_move`, `mouse_down`, `mouse_up`, `touch`, `key_down`, `key_up`, and `scroll` are allowed inside, and waits, drags, `click`, `key_tap`, and a nested `same_frame` are refused; at least one step; each step takes targets like it does alone, and every target resolves before any step is sent; `.jsonl` and `drive/send` only, not `.drive` text scripts) |
 | `pinch` / `rotate` | `{"command":"pinch","delta":0.5}` |
 | `pan` | `{"command":"pan","x":10,"y":0}` |
 | `double_tap` | `{"command":"double_tap"}` |
@@ -123,7 +124,7 @@ Reply:
 
 Call it as `drive/wait`, not `drive/wait+watch`, because the `+watch` form would keep streaming replies. Two clients that wait at the same time with identical params share one start time. `tools/drive.py send --wait` and `send-file --wait` use `drive/wait` with the sent ids. For finished `save_state` and `load_state` commands, they print `ok saved <path>` or `ok loaded <path>`.
 
-Every command is visible to game systems for at least one frame of its own. `key_tap` is down, wait `hold_frames`, up, wait one frame, because a press and release in one frame are invisible to `pressed()`. `drag` moves to `from`, presses, makes `frames` evenly spaced moves ending exactly at `to`, or at `from` plus `by`, and releases.
+Every command is visible to game systems for at least one frame of its own. The one exception is `same_frame`: the steps of one group share a single frame, so a step is not visible alone. A press and a release of the same button or key in one group are invisible to `pressed()` too; only systems that read `just_pressed`, `just_released`, or the raw input messages see them. If a step fails while it is applied (for example a touch that starts a finger already held) or its target does not resolve, the error reads `same_frame step N: ...` and the later steps of the group are not sent. `key_tap` is down, wait `hold_frames`, up, wait one frame, because a press and release in one frame are invisible to `pressed()`. `drag` moves to `from`, presses, makes `frames` evenly spaced moves ending exactly at `to`, or at `from` plus `by`, and releases.
 
 ## Live use over BRP
 

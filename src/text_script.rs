@@ -31,6 +31,7 @@ const CONTAINS_WORD: &str = "contains";
 const OF_WORD: &str = "of";
 const ALWAYS_WORD: &str = "always";
 const READ_COMMAND: &str = "read";
+const SAME_FRAME_COMMAND: &str = "same_frame";
 const INVALID_STRING: &str = "invalid quoted string: the escapes are \\\" \\\\ \\/ \\b \\f \\n \\r \\t \
                               and \\uXXXX, and a raw tab or control character must be escaped";
 
@@ -1715,6 +1716,13 @@ fn read_command_spec(cursor: &mut Cursor) -> ParseResult<&'static CommandSpec> {
             format!("expected a command name such as key_tap, found \"{found}\"{hint}"),
         ));
     }
+    // A group holds a list of commands, which a one-line text command has no way to write.
+    if word == SAME_FRAME_COMMAND {
+        return Err(fail(
+            column,
+            "same_frame is not available in .drive text scripts; use a .jsonl script or drive/send",
+        ));
+    }
     COMMANDS
         .iter()
         .find(|spec| spec.name == word)
@@ -1973,6 +1981,13 @@ mod tests {
                 spec.example
             );
         }
+    }
+
+    #[test]
+    fn same_frame_is_refused_in_text_scripts_with_a_pointer_to_jsonl() {
+        let error = parse_error("same_frame mouse_up");
+        assert_eq!(error.column, Some(1));
+        assert!(error.message.contains(".jsonl"), "{error}");
     }
 
     #[test]

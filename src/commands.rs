@@ -240,6 +240,10 @@ pub enum FailureMode {
 /// The JSON key that marks a command as running even after a failure.
 const ALWAYS_KEY: &str = "always";
 
+/// The commands a `same_frame` group may hold, as the error message lists them.
+const SAME_FRAME_STEP_NAMES: &str =
+    "mouse_move, mouse_down, mouse_up, touch, key_down, key_up, and scroll";
+
 /// One input or control command, as written in JSON.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -380,6 +384,23 @@ pub enum DriverCommand {
         /// Number of moves from `from` to `to`. Must be at least 1.
         #[serde(default = "default_drag_frames")]
         frames: u32,
+    },
+    /// Send several input steps in one frame, so the game sees them in the same update. Use it for
+    /// input that must not be spread over frames, such as a cursor move and a button release that
+    /// picking has to read together.
+    ///
+    /// Only single-frame input is allowed inside: `mouse_move`, `mouse_down`, `mouse_up`,
+    /// `touch`, `key_down`, `key_up`, and `scroll`. Each step takes the same fields as when it is
+    /// written alone, targets included; every target resolves before any step is sent. At least
+    /// one step is required. A press and a release of the same button or key in one group are
+    /// invisible to `pressed()`; only systems that read `just_pressed`, `just_released`, or the
+    /// raw input messages see them. A step that fails while applying, or whose target does not
+    /// resolve, fails the command with `same_frame step N: ...` and drops the later steps.
+    /// Example:
+    /// `{"command":"same_frame","steps":[{"command":"mouse_move","x":400,"y":300},{"command":"mouse_up"}]}`.
+    SameFrame {
+        /// The steps, sent in order within one frame.
+        steps: Vec<DriverCommand>,
     },
     /// Two-finger pinch gesture.
     Pinch {
@@ -1001,8 +1022,89 @@ impl DriverCommand {
                     || matches!(to, Some(PointerPosition::Target(_)))
             }
             Self::Screenshot { region, .. } => matches!(region, Some(RegionSource::Target(_))),
+            Self::SameFrame { steps } => steps.iter().any(Self::has_targets),
             _ => false,
         }
+    }
+
+    /// True for the commands a `same_frame` group may hold: the ones that send one input in one
+    /// frame.
+    fn is_single_frame_input(&self) -> bool {
+        matches!(
+            self,
+            Self::KeyDown { .. }
+                | Self::KeyUp { .. }
+                | Self::MouseMove { .. }
+                | Self::MouseDown { .. }
+                | Self::MouseUp { .. }
+                | Self::Scroll { .. }
+                | Self::Touch { .. }
+        )
+    }
+
+    // Names the commands a `same_frame` group is most likely to be given by mistake.
+    fn same_frame_step_name(&self) -> &'static str {
+        match self {
+            Self::SameFrame { .. } => "same_frame",
+            Self::KeyTap { .. } => "key_tap",
+            Self::TypeText { .. } => "type_text",
+            Self::Click { .. } => "click",
+            Self::Drag { .. } => "drag",
+            Self::TouchDrag { .. } => "touch_drag",
+            Self::Screenshot { .. } => "screenshot",
+            Self::WaitFrames { .. } => "wait_frames",
+            Self::WaitSeconds { .. } => "wait_seconds",
+            Self::WaitUntilDrawn { .. } => "wait_until_drawn",
+            Self::WaitUntil { .. } => "wait_until",
+            Self::Expect { .. } => "expect",
+            Self::SetSeed { .. } => "set_seed",
+            Self::SaveState { .. } => "save_state",
+            Self::LoadState { .. } => "load_state",
+            Self::TimePause {} => "time_pause",
+            Self::TimeResume {} => "time_resume",
+            Self::TimeSpeed { .. } => "time_speed",
+            Self::TimeFixedStep { .. } => "time_fixed_step",
+            Self::TimeReal {} => "time_real",
+            Self::StepFrames { .. } => "step_frames",
+            _ => "a command that is not single-frame input",
+        }
+    }
+
+    /// Why a `same_frame` group cannot run: it has no steps, or holds a step that is not
+    /// single-frame input. Parsing refuses these; a command built in Rust skips parsing, so
+    /// expanding checks again.
+    pub(crate) fn same_frame_problem(&self) -> Option<String> {
+        let Self::SameFrame { steps } = self else {
+            return None;
+        };
+        if steps.is_empty() {
+            return Some("same_frame needs at least one step in \"steps\"".to_owned());
+        }
+        steps
+            .iter()
+            .enumerate()
+            .find(|(_, step)| !step.is_single_frame_input())
+            .map(|(index, step)| {
+                format!(
+                    "same_frame step {} is {}, which cannot share one frame; a group may hold \
+                     only {SAME_FRAME_STEP_NAMES}",
+                    index + 1,
+                    step.same_frame_step_name()
+                )
+            })
+    }
+
+    // The value rules of each step, such as a missing `y`, read as if the step stood alone.
+    fn same_frame_step_value_problem(&self) -> Option<String> {
+        let Self::SameFrame { steps } = self else {
+            return None;
+        };
+        steps.iter().enumerate().find_map(|(index, step)| {
+            step.clone()
+                .validate()
+                .err()
+                .map(|problem| format!("same_frame step {}: {problem}", index + 1))
+        })
     }
 
     /// The check names and target kinds the command refers to, in reading order. A `log` text
@@ -1010,6 +1112,14 @@ impl DriverCommand {
     /// runs.
     pub(crate) fn referenced_names(&self) -> ReferencedNames {
         let mut names = ReferencedNames::default();
+        if let Self::SameFrame { steps } = self {
+            for step in steps {
+                let nested = step.referenced_names();
+                names.targets.extend(nested.targets);
+                names.checks.extend(nested.checks);
+            }
+            return names;
+        }
         let mut add_target = |target: &DriverTarget| names.targets.push(target.target.clone());
         match self {
             Self::MouseMove { at, .. } | Self::Click { at, .. } | Self::Touch { at, .. } => {
@@ -1064,6 +1174,7 @@ impl DriverCommand {
             Self::Drag { .. } => "drag",
             Self::Touch { .. } => "touch",
             Self::TouchDrag { .. } => "touch_drag",
+            Self::SameFrame { .. } => "same_frame",
             Self::Screenshot { .. } => "screenshot",
             _ => "command",
         }
@@ -1078,6 +1189,15 @@ impl DriverCommand {
     pub fn resolve_targets<ErrorType>(
         self,
         mut resolve: impl FnMut(&DriverTarget) -> Result<Vec2, ErrorType>,
+    ) -> Result<Self, ErrorType> {
+        self.resolve_targets_dynamic(&mut resolve)
+    }
+
+    // A `same_frame` group resolves its steps through this same function. Taking a trait object
+    // keeps that recursion from instantiating a new generic type at every level.
+    fn resolve_targets_dynamic<ErrorType>(
+        self,
+        mut resolve: &mut dyn FnMut(&DriverTarget) -> Result<Vec2, ErrorType>,
     ) -> Result<Self, ErrorType> {
         Ok(match self {
             Self::MouseMove { x, y, at } => {
@@ -1134,6 +1254,12 @@ impl DriverCommand {
                 by,
                 id,
                 frames,
+            },
+            Self::SameFrame { steps } => Self::SameFrame {
+                steps: steps
+                    .into_iter()
+                    .map(|step| step.resolve_targets_dynamic(&mut *resolve))
+                    .collect::<Result<_, _>>()?,
             },
             other => other,
         })
@@ -1308,6 +1434,9 @@ impl DriverCommand {
             } => screenshot_region_problem(path, region.as_ref(), *padding),
             Self::Expect { .. } | Self::WaitUntil { .. } => self.expect_comparison().err(),
             Self::Drag { .. } | Self::TouchDrag { .. } => self.drag_end_problem(),
+            Self::SameFrame { .. } => self
+                .same_frame_problem()
+                .or_else(|| self.same_frame_step_value_problem()),
             Self::Log { text } => parse_log_template(text).err(),
             _ => None,
         }
@@ -1721,6 +1850,91 @@ mod tests {
             let problem = parse_command_text(text).expect_err("the command is unusable");
             assert!(problem.to_string().contains(expected), "{text}: {problem}");
         }
+    }
+
+    #[test]
+    fn parses_a_same_frame_group() {
+        let command = parse(
+            r#"{"command":"same_frame","steps":[
+                {"command":"mouse_move","x":400,"y":300},{"command":"mouse_up"}]}"#,
+        );
+        assert_eq!(
+            command,
+            DriverCommand::SameFrame {
+                steps: vec![
+                    DriverCommand::MouseMove {
+                        x: Some(400.0),
+                        y: Some(300.0),
+                        at: None
+                    },
+                    DriverCommand::MouseUp {
+                        button: MouseButton::Left
+                    },
+                ]
+            }
+        );
+        assert_eq!(command.name(), "same_frame");
+    }
+
+    #[test]
+    fn refuses_a_same_frame_group_that_is_empty_or_holds_more_than_one_frame() {
+        for (text, expected) in [
+            (
+                r#"{"command":"same_frame","steps":[]}"#,
+                "needs at least one step",
+            ),
+            (
+                r#"{"command":"same_frame","steps":[{"command":"mouse_up"},{"command":"wait_frames","frames":1}]}"#,
+                "step 2 is wait_frames",
+            ),
+            (
+                r#"{"command":"same_frame","steps":[{"command":"drag","from":[0,0],"to":[1,1]}]}"#,
+                "step 1 is drag",
+            ),
+            (
+                r#"{"command":"same_frame","steps":[{"command":"same_frame","steps":[{"command":"mouse_up"}]}]}"#,
+                "step 1 is same_frame",
+            ),
+            (
+                r#"{"command":"same_frame","steps":[{"command":"mouse_move","x":1}]}"#,
+                "step 1: mouse_move",
+            ),
+        ] {
+            let problem = parse_command_text(text).expect_err("the group is unusable");
+            assert!(problem.to_string().contains(expected), "{text}: {problem}");
+        }
+    }
+
+    #[test]
+    fn same_frame_resolves_the_targets_of_every_step_together() {
+        let command = parse(
+            r#"{"command":"same_frame","steps":[
+                {"command":"mouse_move","at":{"target":"cell","column":3,"row":5}},
+                {"command":"touch","phase":"started","at":{"target":"cell","column":1,"row":1}}]}"#,
+        );
+        assert!(command.has_targets());
+        assert_eq!(command.referenced_names().targets, vec!["cell", "cell"]);
+        let resolved = command
+            .resolve_targets(|_| Ok::<_, String>(Vec2::new(7.0, 8.0)))
+            .expect("every target should resolve");
+        assert!(!resolved.has_targets());
+        let DriverCommand::SameFrame { steps } = resolved else {
+            panic!("the group should stay a group");
+        };
+        assert!(matches!(
+            steps[0],
+            DriverCommand::MouseMove {
+                x: Some(7.0),
+                y: Some(8.0),
+                at: None
+            }
+        ));
+        let failed = parse(
+            r#"{"command":"same_frame","steps":[
+                {"command":"mouse_move","at":{"target":"cell"}},{"command":"mouse_up"}]}"#,
+        )
+        .resolve_targets(|_| Err::<Vec2, _>("no such cell".to_owned()));
+        assert_eq!(failed, Err("no such cell".to_owned()));
     }
 
     #[test]

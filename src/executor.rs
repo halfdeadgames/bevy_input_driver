@@ -258,6 +258,9 @@ pub fn execute_driver_steps(
         && !waiting_to_quit
         && !queue.is_still_waiting(now)
     {
+        // The step of a `same_frame` group being applied. A group runs inside one pass of this
+        // loop, because its only end of frame is its last step.
+        let mut group_step: Option<usize> = None;
         loop {
             if queue.front_is_instant() {
                 // The checks run after this system, so the whole row of them runs there, in this
@@ -270,6 +273,7 @@ pub fn execute_driver_steps(
             };
             match step {
                 DriverStep::EndFrame => break,
+                DriverStep::GroupStep { number } => group_step = Some(number),
                 DriverStep::Quit => {
                     status.quit_reached = true;
                     queue.begin_quit_wait(now);
@@ -411,11 +415,20 @@ pub fn execute_driver_steps(
                         &mut blocking,
                         settings.update_window_cursor_position,
                     ) {
-                        status.note_operation_failure(
-                            FailedOperation::Input,
-                            "input",
-                            &problem.to_string(),
-                        );
+                        let message = match group_step {
+                            Some(number) => format!("same_frame step {number}: {problem}"),
+                            None => problem.to_string(),
+                        };
+                        status.note_operation_failure(FailedOperation::Input, "input", &message);
+                        if group_step.is_some() {
+                            // The later steps of the group are dropped, up to its end of frame.
+                            while let Some(skipped) = queue.pop_next_step() {
+                                if skipped == DriverStep::EndFrame {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -638,6 +651,7 @@ fn apply_step(
         | DriverStep::Gamepad { .. }
         | DriverStep::ReleaseAll
         | DriverStep::EndFrame
+        | DriverStep::GroupStep { .. }
         | DriverStep::ResolveTargets(_)
         | DriverStep::WaitFrames(_)
         | DriverStep::WaitSeconds(_)
@@ -906,6 +920,35 @@ mod tests {
         let (input, _) = &recorded[0];
         assert_eq!(input.pointer_id, PointerId::Mouse);
         assert_eq!(input.location.position, Vec2::new(10.0, 20.0));
+    }
+
+    #[test]
+    fn picking_sees_a_move_and_a_release_from_a_same_frame_group_in_one_update() {
+        let mut app = picking_app();
+        run_command(&mut app, r#"{"command":"mouse_down"}"#);
+        app.world_mut().resource_mut::<PickedInputs>().0.clear();
+        run_command(
+            &mut app,
+            r#"{"command":"same_frame","steps":[
+                {"command":"mouse_move","x":40,"y":50},{"command":"mouse_up"}]}"#,
+        );
+
+        // This proves both inputs arrive in one update, move first. It does not prove which
+        // target the release hits.
+        let recorded = &app.world().resource::<PickedInputs>().0;
+        let moved = recorded.iter().position(|(input, _)| {
+            matches!(input.action, PointerAction::Move { .. })
+                && input.location.position == Vec2::new(40.0, 50.0)
+        });
+        let released = recorded
+            .iter()
+            .position(|(input, _)| matches!(input.action, PointerAction::Release(_)));
+        assert!(
+            moved
+                .zip(released)
+                .is_some_and(|(moved, released)| moved < released),
+            "{recorded:?}"
+        );
     }
 
     #[test]
@@ -1223,6 +1266,17 @@ mod tests {
             .enqueue_sourced_commands(commands)
     }
 
+    // `enqueue_lines` reads `.drive` text, which cannot write a `same_frame` group.
+    fn enqueue_json(app: &mut App, texts: &[&str]) {
+        let commands: Vec<crate::commands::DriverCommand> = texts
+            .iter()
+            .map(|text| parse_command_text(text).expect("command should parse"))
+            .collect();
+        app.world_mut()
+            .resource_mut::<DriverQueue>()
+            .enqueue_commands(&commands);
+    }
+
     fn outcomes(status: &DriverStatus) -> Vec<(u64, CommandOutcome)> {
         status
             .results
@@ -1320,6 +1374,52 @@ mod tests {
         );
         assert_eq!(status.held_touches.len(), 1);
         assert_eq!(status.held_touches[0].position, [100.0, 100.0]);
+    }
+
+    #[test]
+    fn a_same_frame_group_can_start_and_end_the_same_finger() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_json(
+            &mut app,
+            &[r#"{"command":"same_frame","steps":[
+                    {"command":"touch","phase":"started","x":3,"y":4,"id":2},
+                    {"command":"touch","phase":"ended","x":3,"y":4,"id":2}]}"#],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.inputs_failed, 0, "{:?}", status.errors);
+        assert!(status.held_touches.is_empty());
+    }
+
+    #[test]
+    fn a_failed_step_names_its_position_and_drops_the_rest_of_the_group() {
+        let (mut app, _window) = window_app(Window::default());
+        enqueue_json(
+            &mut app,
+            &[
+                r#"{"command":"on_failure","action":"continue"}"#,
+                r#"{"command":"touch","phase":"started","x":100,"y":100}"#,
+                r#"{"command":"same_frame","steps":[
+                    {"command":"mouse_move","x":1,"y":2},
+                    {"command":"touch","phase":"started","x":5,"y":5,"id":0},
+                    {"command":"mouse_move","x":77,"y":88}]}"#,
+            ],
+        );
+        update_until_idle(&mut app);
+
+        let status = app.world().resource::<DriverStatus>();
+        assert_eq!(status.inputs_failed, 1, "{:?}", status.errors);
+        assert!(
+            status
+                .errors
+                .iter()
+                .all(|error| error.contains("same_frame step 2: touch id 0 is already held")),
+            "{:?}",
+            status.errors
+        );
+        assert_eq!(status.cursor(), Some(Vec2::new(1.0, 2.0)));
+        assert_eq!(status.held_touches.len(), 1);
     }
 
     #[test]
